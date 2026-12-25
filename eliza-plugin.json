@@ -1,5 +1,5 @@
 {
-  "name": "@lowlevellogic/plugin-a2a-escrow",
+  "name": "@paylane/plugin-a2a-escrow",
   "description": "Zero-latency micro-escrow signature verification & settlement protocol for AI agents on Base L2.",
   "actions": [
     {

@@ -24,7 +24,26 @@ export async function submitEIP3009Relay(
 
   const account = privateKeyToAccount(env.RELAYER_PRIVATE_KEY as `0x${string}`);
   const targetChain = isMainnet ? base : baseSepolia;
-  const transport = http(env.BASE_RPC_URL || 'https://sepolia.base.org');
+  // Chain/transport consistency, fail closed (2026-12-23): the transport
+  // previously defaulted to the Sepolia RPC regardless of isMainnet, and
+  // a BASE_RPC_URL pointing at the other chain's endpoint would be used
+  // verbatim — a mainnet settlement built for chain 8453 would be thrown
+  // at a testnet endpoint (and vice versa). Mirror the family heuristic
+  // in utils/rpc.ts (URL contains 'sepolia' => Sepolia, else mainnet):
+  // a configured URL whose family contradicts the target chain is a
+  // misconfiguration, not something to silently submit through.
+  let rpcUrl = env.BASE_RPC_URL;
+  if (rpcUrl) {
+    const urlIsSepolia = rpcUrl.includes('sepolia');
+    if (urlIsSepolia === isMainnet) {
+      throw new Error(
+        `BASE_RPC_URL chain mismatch: URL looks ${urlIsSepolia ? 'Sepolia' : 'mainnet'} but this settlement targets ${isMainnet ? 'mainnet' : 'Sepolia'} — refusing to submit`
+      );
+    }
+  } else {
+    rpcUrl = isMainnet ? 'https://mainnet.base.org' : 'https://sepolia.base.org';
+  }
+  const transport = http(rpcUrl);
 
   const walletClient = createWalletClient({ account, chain: targetChain, transport });
 

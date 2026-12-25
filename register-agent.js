@@ -17,7 +17,7 @@ async function registerWithAgentEcosystems() {
 
   // 2. Format Eliza OS Plugin Schema
   const elizaPlugin = {
-    name: '@lowlevellogic/plugin-a2a-escrow',
+    name: '@paylane/plugin-a2a-escrow',
     description: manifest.description,
     actions: [
       {

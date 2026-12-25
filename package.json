@@ -1,13 +1,17 @@
 {
-  "name": "@lowlevellogic/a2a-escrow-worker",
-  "version": "2.0.0",
-  "description": "Agentic Micro-Escrow verification proxy for Low Level Logic Labs LLC",
+  "name": "@paylane/a2a-escrow-worker",
+  "version": "7.1.0",
+  "description": "Agentic Micro-Escrow verification proxy for Paylane",
   "main": "src/index.ts",
   "type": "module",
   "scripts": {
     "dev": "tsx src/dev.ts",
     "build": "echo 'No build step required'",
-    "test": "tsx test/harness.ts"
+    "test": "tsx test/harness.ts",
+    "test:universal": "tsx test/universal.ts",
+    "test:monetization": "tsx test/monetization.ts",
+    "test:limits": "tsx test/limits.ts",
+    "test:discovery": "tsx test/discovery.ts"
   },
   "dependencies": {
     "@hono/node-server": "^1.12.0",

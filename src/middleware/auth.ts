@@ -1,7 +1,19 @@
 import { Context, Next } from 'hono';
-import { Env } from '../types';
 
-export async function hmacAndIdempotencyMiddleware(c: Context<{ Bindings: Env }>, next: Next) {
+// NOTE: this middleware is currently unused (nothing imports it) and was
+// written against an IDEMPOTENCY_KV binding that no longer exists — the
+// worker now uses the IDEMPOTENCY_DO durable object. It is kept type-correct
+// with its own minimal Env so `tsc --noEmit` passes; do not wire it in
+// without reworking the idempotency check for the DO.
+interface AuthEnv {
+  API_SECRET_KEY: string;
+  IDEMPOTENCY_KV: KVNamespace;
+}
+
+export async function hmacAndIdempotencyMiddleware(
+  c: Context<{ Bindings: AuthEnv; Variables: { parsedBody: unknown } }>,
+  next: Next
+) {
   if (!c.env.API_SECRET_KEY) {
     return c.json({ error: 'Server misconfigured: API_SECRET_KEY not bound' }, 500);
   }

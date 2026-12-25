@@ -1,15 +1,19 @@
-import { createPublicClient, http, Address } from 'viem';
-import { base } from 'viem/chains';
+import { Address, parseAbi } from 'viem';
+import { publicClientForEnv, type RpcEnv } from './utils/rpc';
+import { recordRevenue } from './utils/revenue';
 
-interface Env {
+// Same minimal deals() fragment as src/cron.ts. The first five return
+// fields (buyer, provider, amount, expiry, status) have the identical
+// layout in both vaults, so index 4 is the status in either.
+const VAULT_DEALS_ABI = parseAbi([
+  'function deals(bytes32 dealId) external view returns (address payer, address payee, uint256 amount, uint64 expiry, uint8 status)'
+]);
+
+interface Env extends RpcEnv {
   DEALS_KV: KVNamespace;
   DEAL_EXPIRY: DurableObjectNamespace;
+  VAULT_ADDRESS?: Address;
 }
-
-const publicClient = createPublicClient({
-  chain: base,
-  transport: http('https://mainnet.base.org')
-});
 
 const PENDING_DROP_THRESHOLD_SECONDS = 600;
 const RETRY_EXPIRY_EXTENSION_SECONDS = 600;
@@ -25,6 +29,10 @@ async function rescheduleExpiry(env: Env, dealId: string, newExpiresAt: number):
 }
 
 export async function reconcilePendingConfirmations(env: Env): Promise<void> {
+  // Read client built per-run from env: Sepolia by default, mainnet only
+  // via a non-Sepolia VAULT_ADDRESS or an explicit BASE_RPC_URL
+  // (see utils/rpc.ts). The old code hardcoded Base mainnet here.
+  const publicClient = publicClientForEnv(env);
   let cursor: string | undefined;
 
   do {
@@ -51,6 +59,24 @@ export async function reconcilePendingConfirmations(env: Env): Promise<void> {
           const resolvedToFunded = !!deal.fundTxHash && !deal.settlementTxHash;
           deal.status = resolvedToFunded ? 'funded' : 'released';
           deal.reconciledAt = now;
+
+          // A pending INSTANT settle that confirms here is a settlement the
+          // endpoint returned 202 for — record revenue now (after the
+          // on-chain confirmation, never before). recordRevenue is
+          // idempotent on its KV key, so a double-run cannot double-count.
+          // A pending held FUND resolving to 'funded' takes no fee.
+          if (!resolvedToFunded) {
+            await recordRevenue(env, {
+              dealId: deal.dealId,
+              amountRaw: String(deal.amountRaw),
+              mode: 'instant',
+              taskType: deal.taskType,
+              payer: deal.payer,
+              payee: deal.payee,
+              referrer: deal.referrer ?? null,
+              txHash
+            });
+          }
 
           let needsRescheduling = false;
           if (resolvedToFunded && now > originalExpiresAt) {
@@ -116,6 +142,51 @@ export async function reconcilePendingConfirmations(env: Env): Promise<void> {
 
         const submittedAt = deal.pendingSince ?? deal.createdAt;
         if (now - submittedAt > PENDING_DROP_THRESHOLD_SECONDS) {
+          // Before assuming the tx was dropped, ask the vault
+          // (2026-12-23): a missing receipt does not prove the tx
+          // never landed (RPC lag, reorg, mempool divergence). If the
+          // vault already holds/settled/refunded this deal, resetting
+          // KV to 'created' would let a re-signed intent fund the same
+          // KV deal a second time — resolve to the on-chain state
+          // instead. Only a deal the vault has never seen (status 0)
+          // takes the original dropped-tx path.
+          let onChainStatus = 0;
+          try {
+            if (env.VAULT_ADDRESS) {
+              const onChain = (await publicClient.readContract({
+                address: env.VAULT_ADDRESS,
+                abi: VAULT_DEALS_ABI,
+                functionName: 'deals',
+                args: [deal.dealId as `0x${string}`]
+              })) as readonly unknown[];
+              onChainStatus = Number(onChain[4]);
+            }
+          } catch {
+            onChainStatus = 0;
+          }
+
+          if (onChainStatus !== 0) {
+            const resolvedToFunded = !!deal.fundTxHash && !deal.settlementTxHash;
+            deal.status =
+              onChainStatus === 3 ? 'refunded' : resolvedToFunded ? 'funded' : 'released';
+            deal.reconciledAt = now;
+            deal.reconciledFromChain = true;
+            if (!resolvedToFunded && onChainStatus === 2) {
+              await recordRevenue(env, {
+                dealId: deal.dealId,
+                amountRaw: String(deal.amountRaw),
+                mode: 'instant',
+                taskType: deal.taskType,
+                payer: deal.payer,
+                payee: deal.payee,
+                referrer: deal.referrer ?? null,
+                txHash
+              });
+            }
+            await env.DEALS_KV.put(key.name, JSON.stringify(deal));
+            continue;
+          }
+
           deal.status = 'created';
           deal.lastDroppedTxHash = txHash;
           deal.reconciledAt = now;

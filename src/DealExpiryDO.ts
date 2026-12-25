@@ -1,5 +1,7 @@
 import { Address } from 'viem';
 import { RelayerRequest } from './types';
+import { deriveDealId } from './utils/dealIntent';
+import { recordZeroFeeRefund } from './utils/revenue';
 
 interface Env {
   DEALS_KV: KVNamespace;
@@ -17,6 +19,38 @@ export class DealExpiryDO implements DurableObject {
     return new Response(JSON.stringify({ status: 'SCHEDULED', dealId, expiresAt }), { status: 200 });
   }
 
+  /**
+   * Bounded retry for refunds that cannot execute yet (2026-12-23).
+   * The original alarm gave up silently in two common cases: the deal
+   * was not yet in KV status 'funded' when the alarm fired (a settle
+   * still pending confirmation), and the on-chain refund reverted
+   * because the buyer's INTENT expiry — the one the vault enforces —
+   * runs past the worker-side expiry this alarm was scheduled from.
+   * The relayer collapses every revert to 'TX_REVERTED_ON_CHAIN', so
+   * the old error-string checks ('DEAL_NOT_EXPIRED' /
+   * 'INVALID_DEAL_STATUS') could never match anything and every
+   * failure dead-lettered on first sight. Now: reschedule a bounded
+   * number of times, then dead-letter. The hourly cron sweep (which
+   * reads the on-chain deal status) remains the final backstop.
+   * (2026-12-24: the updated vault adds a third bounded-retry case —
+   * the delivery window. The refund opens at refundOpensAt =
+   * max(intent.expiry, fundedAt + MIN_DELIVERY_WINDOW = 1 hour), so a
+   * deal funded near its deadline can need up to an hour of retries
+   * past this alarm; 6 retries x 15 minutes covers it.)
+   */
+  private async rescheduleOrDeadletter(dealId: string, reason: string): Promise<void> {
+    const retries = ((await this.state.storage.get<number>('refundRetries')) ?? 0) + 1;
+    if (retries > 6) {
+      await this.env.DEALS_KV.put(
+        `deadletter:${dealId}`,
+        JSON.stringify({ dealId, error: `REFUND_RETRIES_EXHAUSTED: ${reason}`, failedAt: new Date().toISOString() })
+      );
+      return;
+    }
+    await this.state.storage.put('refundRetries', retries);
+    await this.state.storage.setAlarm(Date.now() + 15 * 60_000);
+  }
+
   async alarm(): Promise<void> {
     const dealId = await this.state.storage.get<`0x${string}`>('dealId');
     if (!dealId) return;
@@ -26,7 +60,27 @@ export class DealExpiryDO implements DurableObject {
     if (!rawData) return;
 
     const deal = JSON.parse(rawData);
-    if (deal.status !== 'funded') return;
+    if (deal.status !== 'funded') {
+      // Terminal states need no refund attempt. A deal still settling
+      // ('created' / 'submitted_pending_confirmation') may become
+      // funded shortly — retry a bounded number of times instead of
+      // silently dropping the refund the buyer was promised.
+      if (deal.status === 'created' || deal.status === 'submitted_pending_confirmation') {
+        await this.rescheduleOrDeadletter(dealId, `DEAL_NOT_YET_FUNDED: ${deal.status}`);
+      }
+      return;
+    }
+
+    // refund() takes the DERIVED on-chain dealId, not the random KV id.
+    const onChainDealId: string | undefined =
+      deal.onChainDealId ?? (deal.intent ? deriveDealId(deal.intent) : undefined);
+    if (!onChainDealId) {
+      await this.env.DEALS_KV.put(
+        `deadletter:${dealId}`,
+        JSON.stringify({ dealId, error: 'ONCHAIN_DEAL_ID_UNKNOWN_REFUND_SKIPPED', failedAt: new Date().toISOString() })
+      );
+      return;
+    }
 
     const relayerId = this.env.RELAYER_QUEUE.idFromName('primary');
     const relayer = this.env.RELAYER_QUEUE.get(relayerId);
@@ -34,7 +88,7 @@ export class DealExpiryDO implements DurableObject {
     try {
       const payload: RelayerRequest = {
         fn: 'refund',
-        params: { dealId }
+        params: { dealId: onChainDealId as `0x${string}` }
       };
 
       const res = await relayer.fetch('https://relayer.internal/submit', {
@@ -49,20 +103,37 @@ export class DealExpiryDO implements DurableObject {
         deal.status = 'refunded';
         deal.refundTxHash = result.txHash;
         await this.env.DEALS_KV.put(kvKey, JSON.stringify(deal));
-      } else {
-        if (result.error?.includes('INVALID_DEAL_STATUS') || result.error?.includes('DEAL_NOT_EXPIRED')) {
-          return;
+        // Normal refund: full principal back, zero fee — recorded
+        // (mode 'refund', feeRaw '0') so it is auditable. The recorded
+        // amount is the UNRELEASED remainder, not the deal total: after
+        // partial milestone releases the vault refunds only what is
+        // still held (the manual refund endpoint already records the
+        // remainder; this path previously overstated it — 2026-12-23).
+        let released = 0n;
+        if (Array.isArray(deal.milestones) && Array.isArray(deal.releasedMilestones)) {
+          for (const i of deal.releasedMilestones) released += BigInt(deal.milestones[i] ?? '0');
         }
-        await this.env.DEALS_KV.put(
-          `deadletter:${dealId}`,
-          JSON.stringify({ dealId, error: result.error, failedAt: new Date().toISOString() })
-        );
+        const remainder = BigInt(deal.amountRaw) - released;
+        await recordZeroFeeRefund(this.env, {
+          dealId,
+          amountRaw: remainder.toString(),
+          taskType: deal.taskType,
+          payer: deal.payer,
+          payee: deal.payee,
+          referrer: deal.referrer ?? null,
+          txHash: result.txHash
+        });
+      } else {
+        // The relayer reports every on-chain revert as
+        // 'TX_REVERTED_ON_CHAIN', so the failure reason cannot be
+        // classified from the error string (the previous checks for
+        // 'DEAL_NOT_EXPIRED' / 'INVALID_DEAL_STATUS' never matched).
+        // The common transient cause is the vault-side intent expiry
+        // not having passed yet — retry with a bound, then dead-letter.
+        await this.rescheduleOrDeadletter(dealId, result.error ?? 'RELAYER_ERROR');
       }
     } catch (err: any) {
-      await this.env.DEALS_KV.put(
-        `deadletter:${dealId}`,
-        JSON.stringify({ dealId, error: err.message, failedAt: new Date().toISOString() })
-      );
+      await this.rescheduleOrDeadletter(dealId, err.message);
     }
   }
 }

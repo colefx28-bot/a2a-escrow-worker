@@ -24,7 +24,7 @@ async function checkRevenue() {
   const usdcBalance = formatUnits(rawBalance, 6);
 
   console.log('====================================================');
-  console.log('   LOW LEVEL LOGIC LABS LLC - REVENUE MONITOR       ');
+  console.log('   PAYLANE - REVENUE MONITOR       ');
   console.log('====================================================');
   console.log(`Fee Recipient Wallet : ${FEE_WALLET}`);
   console.log(`Network               : Base Mainnet (Chain ID 8453)`);

@@ -1,5 +1,5 @@
 /**
- * Low Level Logic Labs LLC - A2A Micro-Escrow Agent Plugin
+ * Paylane - A2A Micro-Escrow Agent Plugin
  * Standard integration export for LangChain, CrewAI, and Eliza OS agents.
  */
 import { verifyTypedData } from 'viem';
