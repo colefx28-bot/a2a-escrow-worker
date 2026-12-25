@@ -28,12 +28,7 @@
   ],
   "triggers": {
     "crons": ["0 * * * *", "*/2 * * * *"]
-  },
-  "migrations": [
-    {
-      "tag": "v1",
-      "new_classes": ["IdempotencyDO"]
-    },
+  }},
     {
       "tag": "v2",
       "new_classes": ["RelayerQueue"]
