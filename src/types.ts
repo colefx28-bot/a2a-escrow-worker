@@ -1,4 +1,4 @@
-// Shared Paylane types — v1 vault (EscrowVault 0xe088BF7A912D546fc250c74535E5Ee66d19b8F2d)
+// Shared Paylane types — v1 vault (EscrowVault 0xdbe6429d7f436Bded3F1e620c7878afe18fD221f)
 // takes a signed EIP-712 DealIntent, NOT the old 10-arg EIP-3009 shape.
 // Verified against repo/src/EscrowVault.sol:
 //   struct DealIntent { address buyer; address provider; uint256 amount;

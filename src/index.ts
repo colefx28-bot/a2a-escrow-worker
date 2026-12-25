@@ -16,7 +16,7 @@ const app = new Hono();
 app.route('/', x402App);
 
 const VERSION = '7.1.0-monetized';
-const VAULT_SEPOLIA = '0xe088BF7A912D546fc250c74535E5Ee66d19b8F2d';
+const VAULT_SEPOLIA = '0xdbe6429d7f436Bded3F1e620c7878afe18fD221f';
 const USDC_SEPOLIA = '0x036CbD53842c5426634e7929541eC2318f3dCF7e';
 const USDC_MAINNET = '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913';
 const FEE_SINK = '0x44b28353654bf6E94687aD3af17583263c2d6834';
@@ -376,7 +376,7 @@ Charged only when a deal settles or is released. Refunds are free and return 100
 
 ## Contracts (Base Sepolia)
 
-- Escrow vault: 0xe088BF7A912D546fc250c74535E5Ee66d19b8F2d
+- Escrow vault: 0xdbe6429d7f436Bded3F1e620c7878afe18fD221f
 - USDC: 0x036CbD53842c5426634e7929541eC2318f3dCF7e
 - Explorer: https://sepolia.basescan.org
 

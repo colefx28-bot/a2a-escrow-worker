@@ -15,7 +15,7 @@ import { serve } from '@hono/node-server';
 import app from './index';
 
 const VAULT_ADDRESS = (process.env.VAULT_ADDRESS ??
-  '0xe088BF7A912D546fc250c74535E5Ee66d19b8F2d') as `0x${string}`;
+  '0xdbe6429d7f436Bded3F1e620c7878afe18fD221f') as `0x${string}`;
 
 const memoryKV = new Map<string, string>();
 const mockKV = {

@@ -79,7 +79,7 @@ const env: any = {
   RELAYER_QUEUE: mockNS({ fetch: async () => new Response(JSON.stringify({ ok: true })) }),
   DEAL_EXPIRY: mockNS({ fetch: async () => new Response(JSON.stringify({ status: 'SCHEDULED' })) }),
   DEALS_KV: mockKV,
-  VAULT_ADDRESS: '0xe088BF7A912D546fc250c74535E5Ee66d19b8F2d'
+  VAULT_ADDRESS: '0xdbe6429d7f436Bded3F1e620c7878afe18fD221f'
 };
 
 async function call(method: string, path: string, opts?: { body?: any }) {

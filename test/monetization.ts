@@ -13,7 +13,7 @@ import { atomicToUsdc, quoteDisputeFee, quoteFee } from '../src/utils/fees';
 import { recordRevenue } from '../src/utils/revenue';
 import { deriveDealId, splitReleaseApprovalMessage, SPLIT_RELEASE_APPROVAL_TYPES } from '../src/utils/dealIntent';
 
-const VAULT = '0xe088BF7A912D546fc250c74535E5Ee66d19b8F2d' as `0x${string}`;
+const VAULT = '0xdbe6429d7f436Bded3F1e620c7878afe18fD221f' as `0x${string}`;
 const USDC_SEPOLIA = '0x036CbD53842c5426634e7929541eC2318f3dCF7e' as `0x${string}`;
 const MOCK_TX = '0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
 const ADMIN_SECRET = 'test-admin-secret';

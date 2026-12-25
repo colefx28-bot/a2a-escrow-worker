@@ -34,7 +34,7 @@ import { quoteFee } from '../utils/fees';
 
 export const USDC_SEPOLIA = '0x036CbD53842c5426634e7929541eC2318f3dCF7e';
 export const USDC_MAINNET = '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913';
-export const VAULT_SEPOLIA = '0xe088BF7A912D546fc250c74535E5Ee66d19b8F2d';
+export const VAULT_SEPOLIA = '0xdbe6429d7f436Bded3F1e620c7878afe18fD221f';
 export const FEE_SINK = '0x44b28353654bf6E94687aD3af17583263c2d6834';
 export const HELD_TIER_THRESHOLD_USDC = 25;
 

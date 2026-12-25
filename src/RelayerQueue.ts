@@ -156,12 +156,12 @@ const VAULT_ABI = [
 // known Sepolia vaults route to Sepolia; mainnet requires the
 // explicit RELAYER_ALLOW_MAINNET=1 opt-in (set only by the mainnet
 // launch configuration); anything else refuses every submission.
-export const V1_SEPOLIA_VAULT = '0xe088bf7a912d546fc250c74535e5ee66d19b8f2d';
-export const V2_SEPOLIA_VAULT = '0xb9c9b3cd1964d2c91b74b31b151514dc14bcebb9';
+export const V1_SEPOLIA_VAULT = '0xdbe6429d7f436Bded3F1e620c7878afe18fD221f';
+export const V2_SEPOLIA_VAULT = '0xcbd4D168De6eD2B4F65F3B43edc3d11e698F91cb';
 
 function chainForVault(vaultAddress: Address, env: Env) {
   const v = vaultAddress.toLowerCase();
-  if (v === V1_SEPOLIA_VAULT || v === V2_SEPOLIA_VAULT) {
+  if (v === V1_SEPOLIA_VAULT.toLowerCase() || v === V2_SEPOLIA_VAULT.toLowerCase()) {
     return { chain: baseSepolia, rpc: 'https://sepolia.base.org' };
   }
   if (env.RELAYER_ALLOW_MAINNET === '1') {

@@ -70,12 +70,12 @@ const DISPUTE_TIMEOUT_SECONDS = 14 * 24 * 60 * 60;
 
 // Live v1 vault (Sepolia). Milestone/split release need the v2 vault;
 // while VAULT_ADDRESS is this address those endpoints 501.
-export const V1_VAULT_ADDRESS = '0xe088bf7a912d546fc250c74535e5ee66d19b8f2d';
+export const V1_VAULT_ADDRESS = '0xdbe6429d7f436Bded3F1e620c7878afe18fD221f';
 // v2 (universal) vault, also on Base Sepolia. chainIdForVault must map
 // it to Sepolia too — the old address-sniffing returned MAINNET for
 // every non-v1 address, which would have computed v2 EIP-712 domains
 // for the wrong chain (audit fix 2026-12-25).
-export const V2_VAULT_ADDRESS = '0xb9c9b3cd1964d2c91b74b31b151514dc14bcebb9';
+export const V2_VAULT_ADDRESS = '0xcbd4D168De6eD2B4F65F3B43edc3d11e698F91cb';
 const USDC_SEPOLIA = '0x036CbD53842c5426634e7929541eC2318f3dCF7e';
 const USDC_MAINNET = '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913';
 const FEE_SINK = '0x44b28353654bf6E94687aD3af17583263c2d6834';
@@ -83,12 +83,12 @@ const CHAIN_SEPOLIA = 84532;
 const CHAIN_MAINNET = 8453;
 
 function isV1Vault(env: { VAULT_ADDRESS: Address }): boolean {
-  return (env.VAULT_ADDRESS ?? '').toLowerCase() === V1_VAULT_ADDRESS;
+  return (env.VAULT_ADDRESS ?? '').toLowerCase() === V1_VAULT_ADDRESS.toLowerCase();
 }
 
 function chainIdForVault(env: { VAULT_ADDRESS: Address }): number {
   const v = (env.VAULT_ADDRESS ?? '').toLowerCase();
-  return v === V1_VAULT_ADDRESS || v === V2_VAULT_ADDRESS ? CHAIN_SEPOLIA : CHAIN_MAINNET;
+  return v === V1_VAULT_ADDRESS.toLowerCase() || v === V2_VAULT_ADDRESS.toLowerCase() ? CHAIN_SEPOLIA : CHAIN_MAINNET;
 }
 
 type RelayerResult = { ok: boolean; txHash?: string; error?: string };
@@ -1157,7 +1157,7 @@ app.post('/deals/:id/release-milestone', async (c) => {
       {
         error: 'VAULT_V2_REQUIRED',
         detail:
-          'Milestone release needs the v2 vault (releaseMilestone). The configured vault is the v1 vault 0xe088BF7A912D546fc250c74535E5Ee66d19b8F2d, which has no such function. No funds moved.'
+          'Milestone release needs the v2 vault (releaseMilestone). The configured vault is the v1 vault 0xdbe6429d7f436Bded3F1e620c7878afe18fD221f, which has no such function. No funds moved.'
       },
       501
     );
@@ -1244,7 +1244,7 @@ app.post('/deals/:id/release-split', async (c) => {
       {
         error: 'VAULT_V2_REQUIRED',
         detail:
-          'Split release needs the v2 vault (releaseSplit). The configured vault is the v1 vault 0xe088BF7A912D546fc250c74535E5Ee66d19b8F2d, which has no such function. No funds moved.'
+          'Split release needs the v2 vault (releaseSplit). The configured vault is the v1 vault 0xdbe6429d7f436Bded3F1e620c7878afe18fD221f, which has no such function. No funds moved.'
       },
       501
     );

@@ -74,10 +74,10 @@ type KVEnv = { DEALS_KV: KVNamespace; VAULT_ADDRESS?: string };
 // base schedule, so on a v1 configuration the v2-only volume/premium/
 // referrer inputs are suppressed inside quoteFee (see fees.ts). Keep
 // this address in sync with V1_VAULT_ADDRESS in src/x402.ts.
-const V1_VAULT_ADDRESS = '0xe088bf7a912d546fc250c74535e5ee66d19b8f2d';
+const V1_VAULT_ADDRESS = '0xdbe6429d7f436Bded3F1e620c7878afe18fD221f';
 
 function vaultVersionOf(env: KVEnv): 'v1' | 'v2' {
-  return (env.VAULT_ADDRESS ?? '').toLowerCase() === V1_VAULT_ADDRESS ? 'v1' : 'v2';
+  return (env.VAULT_ADDRESS ?? '').toLowerCase() === V1_VAULT_ADDRESS.toLowerCase() ? 'v1' : 'v2';
 }
 
 function revenueKey(input: RecordRevenueInput): string {

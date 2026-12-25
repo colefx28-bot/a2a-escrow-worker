@@ -25,7 +25,7 @@ Never claim audited. Never claim mainnet. Test money only, worth $0.
 |---|---|
 | Worker (live, v1 only, `6.6.0-sepolia-free`) | `https://a2a-escrow-worker.colefarrar70.workers.dev` |
 | Worker (branch `universal-agent-escrow`, `7.1.0-monetized`, unified) | run locally: `PORT=8790 npx tsx src/dev.ts` in `~/workspace/paylane/worker` |
-| Vault (v1 Sepolia) | `0xe088BF7A912D546fc250c74535E5Ee66d19b8F2d` |
+| Vault (v1 Sepolia) | `0xdbe6429d7f436Bded3F1e620c7878afe18fD221f` |
 | USDC (Sepolia) | `0x036CbD53842c5426634e7929541eC2318f3dCF7e` (6 decimals) |
 | Fee sink | `0x44b28353654bf6E94687aD3af17583263c2d6834` |
 | Owner / relayer | `0x890598dDD178a78cf840419c9121b412C7CCa0EC` |

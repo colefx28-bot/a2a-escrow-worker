@@ -20,7 +20,7 @@ export const MAINNET_RPC_URL = 'https://mainnet.base.org';
 // Live v1 vault (Sepolia). Same constant as RelayerQueue.ts — the chain
 // is picked from the vault address in both places so the writer and the
 // reader can never disagree about which chain they are on.
-export const V1_SEPOLIA_VAULT = '0xe088bf7a912d546fc250c74535e5ee66d19b8f2d';
+export const V1_SEPOLIA_VAULT = '0xdbe6429d7f436Bded3F1e620c7878afe18fD221f';
 
 export interface RpcEnv {
   VAULT_ADDRESS?: Address | string;
@@ -33,7 +33,7 @@ export interface RpcEnv {
  *  the live system is Sepolia, so unknown means Sepolia. */
 export function chainForVault(vaultAddress?: Address | string) {
   if (vaultAddress === undefined) return baseSepolia;
-  return vaultAddress.toLowerCase() === V1_SEPOLIA_VAULT
+  return vaultAddress.toLowerCase() === V1_SEPOLIA_VAULT.toLowerCase()
     ? baseSepolia
     : base;
 }
