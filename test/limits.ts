@@ -132,7 +132,8 @@ const DEAL_INTENT_TYPES = {
     { name: 'amount', type: 'uint256' },
     { name: 'nonce', type: 'bytes32' },
     { name: 'expiry', type: 'uint64' },
-    { name: 'mode', type: 'uint8' }
+    { name: 'mode', type: 'uint8' },
+    { name: 'deliveryWindow', type: 'uint64' }
   ]
 } as const;
 const ESCROW_DOMAIN = { name: 'A2AEscrowMonopolyEngine', version: '6', chainId: 84532, verifyingContract: VAULT } as const;
@@ -166,13 +167,14 @@ async function createAndFund(env: any, body: any) {
     amount: body.amountRaw,
     nonce: randomNonce(),
     expiry: String(Math.floor(Date.now() / 1000) + 3600),
-    mode: r0.json.mode === 'held' ? 1 : 0 // signed mode must match the deal (2026-12-24)
+    mode: r0.json.mode === 'held' ? 1 : 0, // signed mode must match the deal (2026-12-24)
+    deliveryWindow: '0'
   };
   const sig = await buyer.signTypedData({
     domain: ESCROW_DOMAIN,
     types: DEAL_INTENT_TYPES,
     primaryType: 'DealIntent',
-    message: { buyer: intent.buyer as `0x${string}`, provider: intent.provider as `0x${string}`, amount: BigInt(intent.amount), nonce: intent.nonce, expiry: BigInt(intent.expiry), mode: intent.mode }
+    message: { buyer: intent.buyer as `0x${string}`, provider: intent.provider as `0x${string}`, amount: BigInt(intent.amount), nonce: intent.nonce, expiry: BigInt(intent.expiry), mode: intent.mode, deliveryWindow: BigInt(intent.deliveryWindow ?? '0') }
   });
   const r1 = await call(env, 'POST', '/v2/x402/settle', { body: { dealId: r0.json.dealId, intent, signature: sig } });
   return { create: r0.json, settle: r1 };
@@ -223,13 +225,14 @@ async function x402Settle(env: any, value: string) {
     amount: value,
     nonce: auth.nonce,
     expiry: auth.validBefore,
-    mode: 0 // bare x402 path settles instantly (fundAndSettle)
+    mode: 0,
+    deliveryWindow: '0' // bare x402 path settles instantly (fundAndSettle)
   };
   const intentSig = await buyer.signTypedData({
     domain: ESCROW_DOMAIN,
     types: DEAL_INTENT_TYPES,
     primaryType: 'DealIntent',
-    message: { buyer: intent.buyer as `0x${string}`, provider: intent.provider as `0x${string}`, amount: BigInt(intent.amount), nonce: intent.nonce, expiry: BigInt(intent.expiry), mode: intent.mode }
+    message: { buyer: intent.buyer as `0x${string}`, provider: intent.provider as `0x${string}`, amount: BigInt(intent.amount), nonce: intent.nonce, expiry: BigInt(intent.expiry), mode: intent.mode, deliveryWindow: BigInt(intent.deliveryWindow ?? '0') }
   });
   const xpay = Buffer.from(JSON.stringify({
     x402Version: 1, scheme: 'exact', network: 'base-sepolia',
@@ -451,13 +454,14 @@ async function main_() {
         amount: '5000000',
         nonce: randomNonce(), // fresh nonce per attempt — the retry pattern from H2
         expiry: String(Math.floor(Date.now() / 1000) + 3600),
-        mode: 1 // deal above was created with mode: 'held'
+        mode: 1,
+        deliveryWindow: '0' // deal above was created with mode: 'held'
       };
       const sig = await buyer.signTypedData({
         domain: ESCROW_DOMAIN,
         types: DEAL_INTENT_TYPES,
         primaryType: 'DealIntent',
-        message: { buyer: intent.buyer as `0x${string}`, provider: intent.provider as `0x${string}`, amount: BigInt(intent.amount), nonce: intent.nonce, expiry: BigInt(intent.expiry), mode: intent.mode }
+        message: { buyer: intent.buyer as `0x${string}`, provider: intent.provider as `0x${string}`, amount: BigInt(intent.amount), nonce: intent.nonce, expiry: BigInt(intent.expiry), mode: intent.mode, deliveryWindow: BigInt(intent.deliveryWindow ?? '0') }
       });
       return call(env, 'POST', '/v2/x402/settle', { body: { dealId, intent, signature: sig } });
     };
@@ -523,13 +527,14 @@ async function main_() {
       amount: '5000000',
       nonce: randomNonce(),
       expiry: String(Math.floor(Date.now() / 1000) + 86400), // deal expires in 3600 s
-      mode: 0 // 5 USDC default deal is instant
+      mode: 0,
+      deliveryWindow: '0' // 5 USDC default deal is instant
     };
     const sig = await buyer.signTypedData({
       domain: ESCROW_DOMAIN,
       types: DEAL_INTENT_TYPES,
       primaryType: 'DealIntent',
-      message: { buyer: intent.buyer as `0x${string}`, provider: intent.provider as `0x${string}`, amount: BigInt(intent.amount), nonce: intent.nonce, expiry: BigInt(intent.expiry), mode: intent.mode }
+      message: { buyer: intent.buyer as `0x${string}`, provider: intent.provider as `0x${string}`, amount: BigInt(intent.amount), nonce: intent.nonce, expiry: BigInt(intent.expiry), mode: intent.mode, deliveryWindow: BigInt(intent.deliveryWindow ?? '0') }
     });
     const relBefore = relayerCalls.length;
     const r = await call(env, 'POST', '/v2/x402/settle', { body: { dealId: created.json.dealId, intent, signature: sig } });
@@ -567,6 +572,107 @@ async function main_() {
     });
     eq(atCap.status, 200);
     eq(atCap.json.mode, 'held');
+  });
+
+  await check('CAPS: unsettled in-flight deals count toward the daily cap (committed volume)', async () => {
+    // Audit fix 2026-12-25: caps previously counted settled volume
+    // only — 100 unsettled 100-USDC deals could all settle past the
+    // 500 cap. In-flight deals now reserve against it.
+    const { env } = makeEnv();
+    for (let i = 0; i < 5; i++) {
+      const r = await call(env, 'POST', '/deals', { body: { ...base, amountRaw: '100000000' } });
+      eq(r.status, 200, `create ${i + 1} of 5`);
+    }
+    const sixth = await call(env, 'POST', '/deals', { body: { ...base, amountRaw: '100000000' } });
+    eq(sixth.status, 400);
+    eq(sixth.json.error, 'DAILY_VOLUME_CAP_EXCEEDED');
+    eq(sixth.json.settledLast24hRaw, '0', 'nothing settled — the block is in-flight volume');
+    eq(sixth.json.committedLast24hRaw, '500000000');
+  });
+
+  await check('CAPS: settle-time recheck blocks a settle that would breach the cap', async () => {
+    const { env, kvMap } = makeEnv();
+    const created = await call(env, 'POST', '/deals', { body: { ...base, amountRaw: '100000000' } });
+    eq(created.status, 200);
+    eq(created.json.mode, 'held'); // 100 USDC is at/above the held threshold
+    const nowS = Math.floor(Date.now() / 1000);
+    for (let i = 0; i < 5; i++) {
+      const seedId = `0x${'ee'.repeat(31)}0${i}`;
+      kvMap.set(`deal:${seedId}`, JSON.stringify({
+        dealId: seedId, amountRaw: '100000000', status: 'funded', createdAt: nowS
+      }));
+    }
+    const intent = {
+      buyer: buyer.address.toLowerCase(), provider: seller.address.toLowerCase(),
+      amount: '100000000', nonce: randomNonce(), expiry: String(nowS + 1800),
+      mode: 1, deliveryWindow: '0'
+    };
+    const sig = await buyer.signTypedData({
+      domain: ESCROW_DOMAIN, types: DEAL_INTENT_TYPES, primaryType: 'DealIntent',
+      message: { buyer: intent.buyer as `0x${string}`, provider: intent.provider as `0x${string}`, amount: BigInt(intent.amount), nonce: intent.nonce as `0x${string}`, expiry: BigInt(intent.expiry), mode: intent.mode, deliveryWindow: 0n }
+    });
+    const relBefore = relayerCalls.length;
+    const r = await call(env, 'POST', '/v2/x402/settle', { body: { dealId: created.json.dealId, intent, signature: sig } });
+    eq(r.status, 400);
+    eq(r.json.reason, 'DAILY_VOLUME_CAP_EXCEEDED');
+    eq(relayerCalls.length, relBefore, 'no relayer call may happen past the cap');
+  });
+
+  await check('BARE SETTLE: the same signed payment twice -> second is 409 (idempotency lock)', async () => {
+    const { env } = makeEnv();
+    const auth = {
+      from: buyer.address, to: seller.address, value: '2500000',
+      validAfter: '0', validBefore: String(Math.floor(Date.now() / 1000) + 3600),
+      nonce: randomNonce()
+    };
+    const authSig = await signEIP3009(buyer, auth);
+    const intent = {
+      buyer: buyer.address.toLowerCase(), provider: seller.address.toLowerCase(),
+      amount: auth.value, nonce: auth.nonce, expiry: auth.validBefore,
+      mode: 0, deliveryWindow: '0'
+    };
+    const intentSig = await buyer.signTypedData({
+      domain: ESCROW_DOMAIN, types: DEAL_INTENT_TYPES, primaryType: 'DealIntent',
+      message: { buyer: intent.buyer as `0x${string}`, provider: intent.provider as `0x${string}`, amount: BigInt(intent.amount), nonce: intent.nonce as `0x${string}`, expiry: BigInt(intent.expiry), mode: intent.mode, deliveryWindow: 0n }
+    });
+    const xpay = Buffer.from(JSON.stringify({
+      x402Version: 1, scheme: 'exact', network: 'base-sepolia',
+      payload: { signature: authSig, authorization: auth, intentSignature: intentSig }
+    })).toString('base64');
+    const first = await call(env, 'POST', '/x402/settle', { headers: { 'X-PAYMENT': xpay } });
+    eq(first.status, 200);
+    const second = await call(env, 'POST', '/x402/settle', { headers: { 'X-PAYMENT': xpay } });
+    eq(second.status, 409);
+    eq(second.json.error, 'SETTLE_ALREADY_COMPLETED');
+  });
+
+  await check('BARE SETTLE: not-yet-valid authorization -> 422 PAYMENT_NOT_YET_VALID', async () => {
+    const { env } = makeEnv();
+    const nowS = Math.floor(Date.now() / 1000);
+    const auth = {
+      from: buyer.address, to: seller.address, value: '2500000',
+      validAfter: String(nowS + 600), validBefore: String(nowS + 3600),
+      nonce: randomNonce()
+    };
+    const authSig = await signEIP3009(buyer, auth);
+    const intent = {
+      buyer: buyer.address.toLowerCase(), provider: seller.address.toLowerCase(),
+      amount: auth.value, nonce: auth.nonce, expiry: auth.validBefore,
+      mode: 0, deliveryWindow: '0'
+    };
+    const intentSig = await buyer.signTypedData({
+      domain: ESCROW_DOMAIN, types: DEAL_INTENT_TYPES, primaryType: 'DealIntent',
+      message: { buyer: intent.buyer as `0x${string}`, provider: intent.provider as `0x${string}`, amount: BigInt(intent.amount), nonce: intent.nonce as `0x${string}`, expiry: BigInt(intent.expiry), mode: intent.mode, deliveryWindow: 0n }
+    });
+    const xpay = Buffer.from(JSON.stringify({
+      x402Version: 1, scheme: 'exact', network: 'base-sepolia',
+      payload: { signature: authSig, authorization: auth, intentSignature: intentSig }
+    })).toString('base64');
+    const relBefore = relayerCalls.length;
+    const r = await call(env, 'POST', '/x402/settle', { headers: { 'X-PAYMENT': xpay } });
+    eq(r.status, 422);
+    eq(r.json.error, 'PAYMENT_NOT_YET_VALID');
+    eq(relayerCalls.length, relBefore);
   });
 
   console.log(`\n${passed} passed, ${failed} failed${failed ? ` — FAILED: ${failures.join(', ')}` : ''}`);

@@ -7,6 +7,7 @@ import {
   DISPUTE_RAISE_TYPES,
   MILESTONE_RELEASE_APPROVAL_TYPES,
   RELEASE_APPROVAL_TYPES,
+  SPLIT_RELEASE_APPROVAL_TYPES,
   ZERO_ADDRESS,
   deriveDealId,
   disputeRaiseMessage,
@@ -14,10 +15,11 @@ import {
   intentMessage,
   milestoneReleaseApprovalMessage,
   releaseApprovalMessage,
+  splitReleaseApprovalMessage,
   validateIntentShape
 } from './utils/dealIntent';
 import { atomicToUsdc, quoteFee, quoteZeroFee, usdcToAtomic } from './utils/fees';
-import { getSafetyCaps, getSettledVolumeLast24h } from './utils/limits';
+import { getSafetyCaps, getSettledVolumeLast24h, getCommittedVolumeLast24h } from './utils/limits';
 import {
   bucketize,
   getBuyerVolume,
@@ -51,6 +53,9 @@ const HELD_TIER_THRESHOLD = 25_000_000n;
 const MIN_EXPIRY_SECONDS = 60;
 const MAX_EXPIRY_SECONDS = 7_776_000; // 90 days
 const MAX_MILESTONES = 100;
+// Cap on the serialized expectedSchema accepted at deal creation
+// (audit fix 2026-12-25, see the compile check in POST /deals).
+const MAX_SCHEMA_CHARS = 16_384;
 
 // Settle-time bound on how far past the deal's own expiry a signed
 // intent's expiry may run (security review M6). The SDK defaults intent
@@ -66,6 +71,11 @@ const DISPUTE_TIMEOUT_SECONDS = 14 * 24 * 60 * 60;
 // Live v1 vault (Sepolia). Milestone/split release need the v2 vault;
 // while VAULT_ADDRESS is this address those endpoints 501.
 export const V1_VAULT_ADDRESS = '0xe088bf7a912d546fc250c74535e5ee66d19b8f2d';
+// v2 (universal) vault, also on Base Sepolia. chainIdForVault must map
+// it to Sepolia too — the old address-sniffing returned MAINNET for
+// every non-v1 address, which would have computed v2 EIP-712 domains
+// for the wrong chain (audit fix 2026-12-25).
+export const V2_VAULT_ADDRESS = '0xb9c9b3cd1964d2c91b74b31b151514dc14bcebb9';
 const USDC_SEPOLIA = '0x036CbD53842c5426634e7929541eC2318f3dCF7e';
 const USDC_MAINNET = '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913';
 const FEE_SINK = '0x44b28353654bf6E94687aD3af17583263c2d6834';
@@ -77,7 +87,8 @@ function isV1Vault(env: { VAULT_ADDRESS: Address }): boolean {
 }
 
 function chainIdForVault(env: { VAULT_ADDRESS: Address }): number {
-  return isV1Vault(env) ? CHAIN_SEPOLIA : CHAIN_MAINNET;
+  const v = (env.VAULT_ADDRESS ?? '').toLowerCase();
+  return v === V1_VAULT_ADDRESS || v === V2_VAULT_ADDRESS ? CHAIN_SEPOLIA : CHAIN_MAINNET;
 }
 
 type RelayerResult = { ok: boolean; txHash?: string; error?: string };
@@ -120,8 +131,9 @@ async function submitToRelayer(
 // rejection, on-chain revert). If the handler throws between reserve and
 // finalize/release, the reservation is deliberately left in place (fail
 // closed — the submit state is ambiguous) and self-clears via the DO's
-// 60 s alarm; a retry after that is backstopped by the vault's
-// DEAL_EXISTS check.
+// alarm (10 min for PENDING since the 2026-12-25 audit — it must outlast
+// the worst-case serialized relayer queue wait); a retry after that is
+// backstopped by the vault's DEAL_EXISTS check.
 async function settleLockCall(
   env: Bindings,
   dealId: string,
@@ -199,6 +211,8 @@ function constantTimeEqual(a: Uint8Array, b: Uint8Array): boolean {
  *  fixed-length digests in constant time (security review L3) — a plain
  *  `!==` on the raw secret short-circuits on the first differing byte
  *  and leaks match progress through timing. */
+const ADMIN_FAIL_LIMIT = 20; // failed attempts per IP per minute
+
 async function requireAdminSecret(c: any): Promise<Response | null> {
   const secret = (c.env as Bindings).ADMIN_SECRET as string | undefined;
   if (!secret) {
@@ -211,13 +225,28 @@ async function requireAdminSecret(c: any): Promise<Response | null> {
       503
     );
   }
+  // Failed-attempt throttle (M7 partial fix, 2026-12-25): the secret
+  // comparison itself is constant-time, but nothing stopped unlimited
+  // online guessing. Count FAILED attempts per source IP in KV
+  // (60 s window); past the limit, refuse without comparing. Success
+  // never increments, so legitimate admin use is unaffected.
+  const ip = c.req.header('CF-Connecting-IP') ?? c.req.header('X-Forwarded-For') ?? 'unknown';
+  const failKey = `adminfail:${ip}`;
+  const fails = Number((await c.env.DEALS_KV.get(failKey)) ?? '0') || 0;
+  if (fails >= ADMIN_FAIL_LIMIT) {
+    return c.json({ error: 'ADMIN_RATE_LIMITED' }, 429);
+  }
+  const reject = async () => {
+    await c.env.DEALS_KV.put(failKey, String(fails + 1), { expirationTtl: 60 });
+    return c.json({ error: 'ADMIN_UNAUTHORIZED' }, 403);
+  };
   const provided = c.req.header('X-Admin-Secret');
   if (!provided) {
-    return c.json({ error: 'ADMIN_UNAUTHORIZED' }, 403);
+    return reject();
   }
   const [providedDigest, secretDigest] = await Promise.all([sha256Bytes(provided), sha256Bytes(secret)]);
   if (!constantTimeEqual(providedDigest, secretDigest)) {
-    return c.json({ error: 'ADMIN_UNAUTHORIZED' }, 403);
+    return reject();
   }
   return null;
 }
@@ -282,6 +311,64 @@ async function requireBuyerReleaseApproval(
         error: 'RELEASE_BUYER_SIGNATURE_INVALID',
         detail:
           'releaseSignature does not verify as the deal buyer\'s approval of this release. Only the buyer can authorize a release — the provider cannot release its own deal.'
+      },
+      403
+    );
+  }
+  return null;
+}
+
+/**
+ * Buyer authorization for a SPLIT release (audit fix 2026-12-25): the
+ * plain ReleaseApproval binds only the dealId, so anyone holding one
+ * (e.g. signed for a normal release to the provider) could replay it
+ * against /release-split with attacker-chosen recipients and divert
+ * the whole payout. Split releases therefore require the dedicated
+ * SplitReleaseApproval { dealId, recipientsHash, amountsHash }, which
+ * binds the exact recipients and amounts being paid.
+ */
+async function requireBuyerSplitReleaseApproval(
+  c: any,
+  deal: any,
+  onChainDealId: string,
+  releaseSignature: unknown,
+  recipients: string[],
+  amounts: string[]
+): Promise<Response | null> {
+  if (typeof releaseSignature !== 'string' || !HEX_SIGNATURE.test(releaseSignature)) {
+    return c.json(
+      {
+        error: 'RELEASE_BUYER_SIGNATURE_REQUIRED',
+        detail:
+          'Split release requires the buyer\'s EIP-712 signature over SplitReleaseApproval { dealId, recipientsHash, amountsHash } — hashes of the exact recipients/amounts arrays — under the vault escrow domain, passed as releaseSignature. A plain ReleaseApproval is NOT accepted for a split (it does not bind the payout).'
+      },
+      401
+    );
+  }
+  const domain = escrowDomain(chainIdForVault(c.env), c.env.VAULT_ADDRESS);
+  let valid = false;
+  try {
+    valid = await verifyTypedData({
+      address: deal.payer as Address,
+      domain,
+      types: SPLIT_RELEASE_APPROVAL_TYPES,
+      primaryType: 'SplitReleaseApproval',
+      message: splitReleaseApprovalMessage(
+        onChainDealId as `0x${string}`,
+        recipients.map((r) => r.toLowerCase()),
+        amounts
+      ),
+      signature: releaseSignature as `0x${string}`
+    });
+  } catch {
+    valid = false;
+  }
+  if (!valid) {
+    return c.json(
+      {
+        error: 'RELEASE_BUYER_SIGNATURE_INVALID',
+        detail:
+          'releaseSignature does not verify as the deal buyer\'s SplitReleaseApproval for these exact recipients and amounts. Only the buyer can authorize a split, and only for the payout they signed.'
       },
       403
     );
@@ -355,6 +442,18 @@ app.post('/verify-escrow', async (c) => {
     return c.json({ status: 'INVALID', error: 'SIGNATURE_VERIFICATION_FAILED' }, 422);
   }
 
+  // The authorization's validity window is part of what was signed —
+  // a VERIFIED response for an expired or not-yet-valid authorization
+  // would mislead integrators (audit fix 2026-12-25; display-only
+  // endpoint, no funds move).
+  const nowSec = BigInt(Math.floor(Date.now() / 1000));
+  if (BigInt(validAfter) > nowSec) {
+    return c.json({ status: 'NOT_YET_VALID', error: 'AUTHORIZATION_NOT_YET_VALID', validAfter: String(validAfter) }, 422);
+  }
+  if (BigInt(validBefore) <= nowSec) {
+    return c.json({ status: 'EXPIRED', error: 'AUTHORIZATION_EXPIRED', validBefore: String(validBefore) }, 422);
+  }
+
   const gross = BigInt(value);
   // Fee quoted through the shared fee module (instant schedule; this
   // endpoint has no buyer context, so no volume/premium lookup applies).
@@ -409,6 +508,38 @@ app.post('/deals', async (c) => {
   }
   if (!/^0x[a-fA-F0-9]{40}$/.test(payer) || !/^0x[a-fA-F0-9]{40}$/.test(payee)) {
     return c.json({ error: 'INVALID_ADDRESS_FORMAT' }, 400);
+  }
+  // Zero-address parties and self-deals (audit fix 2026-12-25): a
+  // zero-address buyer/provider can never sign or be paid, and
+  // payer == payee deals are pure volume farming toward the discount
+  // tiers. Both are rejected here instead of failing obscurely later.
+  if (
+    payer.toLowerCase() === ZERO_ADDRESS ||
+    payee.toLowerCase() === ZERO_ADDRESS ||
+    payer.toLowerCase() === payee.toLowerCase()
+  ) {
+    return c.json({ error: 'INVALID_PARTY_ADDRESSES' }, 400);
+  }
+  // Schema must COMPILE at creation (audit fix 2026-12-25): previously
+  // only presence was checked, and every settle/release handler runs
+  // ajv.compile(deal.expectedSchema) inline — an invalid schema made
+  // those endpoints throw 500 forever for that deal (and, on the
+  // settle path, after the idempotency lock was reserved). A schema
+  // that compiles here compiles deterministically at settle time.
+  // Size is capped for the same reason (compile cost per request).
+  {
+    const schemaJson = JSON.stringify(expectedSchema);
+    if (schemaJson.length > MAX_SCHEMA_CHARS) {
+      return c.json(
+        { error: 'SCHEMA_TOO_LARGE', detail: `expectedSchema must serialize to at most ${MAX_SCHEMA_CHARS} characters.`, size: schemaJson.length },
+        400
+      );
+    }
+    try {
+      ajv.compile(expectedSchema);
+    } catch (err: any) {
+      return c.json({ error: 'INVALID_SCHEMA', detail: String(err?.message ?? err) }, 400);
+    }
   }
   // Self-referral earns nothing on-chain (contract treats buyer/provider
   // referrer as no referrer) — normalize it away at creation so the deal,
@@ -536,15 +667,18 @@ app.post('/deals', async (c) => {
   }
   const createdNow = Math.floor(Date.now() / 1000);
   const settledLast24h = await getSettledVolumeLast24h(c.env, createdNow);
-  if (settledLast24h + amountAtomic > caps.dailyVolumeCapAtomic) {
+  const committedLast24h = await getCommittedVolumeLast24h(c.env, createdNow);
+  if (committedLast24h + amountAtomic > caps.dailyVolumeCapAtomic) {
     return c.json(
       {
         error: 'DAILY_VOLUME_CAP_EXCEEDED',
         detail:
-          'Settled volume over the trailing 24h plus this deal would exceed this worker\'s daily safety cap (DAILY_VOLUME_CAP_USDC). Retry after older settlements age out of the window, or ask the operator to raise the cap.',
+          'Committed volume over the trailing 24h (settled plus in-flight deals) plus this deal would exceed this worker\'s daily safety cap (DAILY_VOLUME_CAP_USDC). Retry after older deals settle, refund or age out of the window, or ask the operator to raise the cap.',
         amountRaw,
         settledLast24hRaw: settledLast24h.toString(),
         settledLast24hUsdc: atomicToUsdc(settledLast24h),
+        committedLast24hRaw: committedLast24h.toString(),
+        committedLast24hUsdc: atomicToUsdc(committedLast24h),
         dailyVolumeCapRaw: caps.dailyVolumeCapAtomic.toString(),
         dailyVolumeCapUsdc: atomicToUsdc(caps.dailyVolumeCapAtomic)
       },
@@ -563,7 +697,7 @@ app.post('/deals', async (c) => {
   // Fee quote at creation (buyer volume + premium from KV).
   const buyerVolumeAtCreation = await getBuyerVolume(c.env, payer);
   const premiumAtCreation = await isPremiumBuyer(c.env, payer);
-  const creationQuote = quoteFee(amountRaw, mode === 'held', buyerVolumeAtCreation, premiumAtCreation, !!referrerNorm);
+  const creationQuote = quoteFee(amountRaw, mode === 'held', buyerVolumeAtCreation, premiumAtCreation, !!referrerNorm, undefined, isV1Vault(c.env) ? 'v1' : 'v2');
 
   const dealRecord: Record<string, unknown> = {
     dealId,
@@ -664,7 +798,7 @@ app.post('/v2/x402/settle', async (c) => {
         x402Status: 'SETTLEMENT_FAILED',
         reason: 'PAYMENT_PAYLOAD_DEPRECATED_USE_DEAL_INTENT',
         detail:
-          'The v1 vault settles a signed EIP-712 DealIntent, not an EIP-3009 TransferWithAuthorization. Sign DealIntent{buyer,provider,amount,nonce,expiry,mode} (mode: 0 = instant, 1 = held, matching the deal) under domain {name:"A2AEscrowMonopolyEngine",version:"6",chainId,verifyingContract:VAULT_ADDRESS} and resubmit as {dealId,intent,signature,deliverablePayload}.'
+          'The v1 vault settles a signed EIP-712 DealIntent, not an EIP-3009 TransferWithAuthorization. Sign DealIntent{buyer,provider,amount,nonce,expiry,mode,deliveryWindow} (mode: 0 = instant, 1 = held, matching the deal; deliveryWindow: signed delivery window in seconds from funding, 0 = 1h floor) under domain {name:"A2AEscrowMonopolyEngine",version:"6",chainId,verifyingContract:VAULT_ADDRESS} and resubmit as {dealId,intent,signature,deliverablePayload}.'
       },
       422
     );
@@ -696,6 +830,9 @@ app.post('/v2/x402/settle', async (c) => {
     // Normalized to a number here; validateIntentShape has already
     // rejected anything that is not 0/1 in number or string form.
     mode: Number(intent.mode),
+    // Signed delivery window (2026-12-25): seconds, counted from
+    // funding. Absent normalizes to "0" (the vault's 1h floor).
+    deliveryWindow: String(intent.deliveryWindow ?? '0'),
     // Carried alongside the v1 intent (not part of the v1 signed struct).
     // The v2 Universal builder (dealIntent.ts) carries it inside the
     // signed struct.
@@ -780,6 +917,33 @@ app.post('/v2/x402/settle', async (c) => {
   const onChainDealId = deriveDealId(typedIntent);
   deal.intent = typedIntent;
   deal.onChainDealId = onChainDealId;
+  // Surface the signed delivery window on the deal record itself (it
+  // was previously only implicit inside deal.intent): refundOpensAt on
+  // the vault is fundedAt + max(this window, 1h), and support/debugging
+  // needs it without re-deriving the intent (audit fix 2026-12-25).
+  deal.deliveryWindow = typedIntent.deliveryWindow;
+
+  // Daily-cap recheck at settle (audit fix 2026-12-25): creation
+  // enforces the cap against committed volume, but a deal created
+  // hours ago settles against TODAY's window — without a recheck, a
+  // backlog of created deals could all settle into one window and
+  // blow through the cap. Committed volume excludes this deal (still
+  // in-flight); its own amount is added explicitly.
+  {
+    const caps = getSafetyCaps(c.env);
+    const committed = await getCommittedVolumeLast24h(c.env, Math.floor(Date.now() / 1000), dealId);
+    if (committed + BigInt(typedIntent.amount) > caps.dailyVolumeCapAtomic) {
+      return c.json(
+        {
+          x402Status: 'SETTLEMENT_FAILED',
+          reason: 'DAILY_VOLUME_CAP_EXCEEDED',
+          committedLast24hRaw: committed.toString(),
+          dailyVolumeCapRaw: caps.dailyVolumeCapAtomic.toString()
+        },
+        400
+      );
+    }
+  }
 
   // H2: claim the per-deal settle lock IMMEDIATELY before the relayer
   // submit (see settleLockCall). A conflicting reservation means another
@@ -1090,7 +1254,7 @@ app.post('/deals/:id/release-split', async (c) => {
     deal.onChainDealId ?? (deal.intent ? deriveDealId(deal.intent) : undefined);
   if (!onChainDealId) return c.json({ error: 'ONCHAIN_DEAL_ID_UNKNOWN' }, 409);
 
-  const authErr = await requireBuyerReleaseApproval(c, deal, onChainDealId, releaseSignature);
+  const authErr = await requireBuyerSplitReleaseApproval(c, deal, onChainDealId, releaseSignature, recipients, amounts);
   if (authErr) return authErr;
 
   const validate = ajv.compile(deal.expectedSchema);
@@ -1173,7 +1337,7 @@ app.get('/fees/quote', async (c) => {
   const held = heldParam === 'true';
   const buyerVolume = buyer ? await getBuyerVolume(c.env, buyer) : 0n;
   const premium = buyer ? await isPremiumBuyer(c.env, buyer) : false;
-  const q = quoteFee(amount, held, buyerVolume, premium, !!referrer, dealTotal);
+  const q = quoteFee(amount, held, buyerVolume, premium, !!referrer, dealTotal, isV1Vault(c.env) ? 'v1' : 'v2');
   return c.json({
     amountRaw: amount,
     amountUsdc: atomicToUsdc(amount),
@@ -1192,10 +1356,15 @@ app.get('/fees/quote', async (c) => {
 
 // POST /admin/premium {buyer, premium:boolean} — owner-only.
 // Auth: header X-Admin-Secret must equal env ADMIN_SECRET. Unset secret =>
-// 503 PREMIUM_ADMIN_DISABLED. This endpoint ONLY flips the premium flag in
-// KV (`premium:<buyer>`); the flat monthly premium fee is collected
-// OFF-CHAIN (Stripe/billing) — NOT by this endpoint, NOT on-chain. There
-// is no on-chain subscription payment in this version.
+// 503 PREMIUM_ADMIN_DISABLED. The flat monthly premium fee is collected
+// OFF-CHAIN (Stripe/billing) — NOT by this endpoint. The premium FLAG
+// itself is an on-chain v2-vault property (setPremiumAgent): on a v2
+// configuration this endpoint submits it through the relayer and only
+// then mirrors it into KV (`premium:<buyer>`), so the two can never
+// diverge. On the v1 vault premium does not exist at all — the endpoint
+// 501s instead of writing a KV flag the chain would ignore (M4 fix,
+// 2026-12-25; previously KV-only, which made quotes and revenue records
+// promise 0-fee deals the v1 contract charged in full).
 app.post('/admin/premium', async (c) => {
   const adminErr = await requireAdminSecret(c);
   if (adminErr) return adminErr;
@@ -1206,8 +1375,24 @@ app.post('/admin/premium', async (c) => {
   if (typeof premium !== 'boolean') {
     return c.json({ error: 'INVALID_PREMIUM_FLAG_MUST_BE_BOOLEAN' }, 400);
   }
+  if (isV1Vault(c.env)) {
+    return c.json(
+      {
+        error: 'PREMIUM_NOT_SUPPORTED_ON_V1_VAULT',
+        detail: 'Premium agents exist only on the v2 (universal) vault. The configured v1 vault charges the base fee schedule to every buyer.'
+      },
+      501
+    );
+  }
+  const { result } = await submitToRelayer(c.env, {
+    fn: 'setPremiumAgent',
+    params: { buyer: buyer as `0x${string}`, premium }
+  });
+  if (!result.ok) {
+    return c.json({ error: 'PREMIUM_ONCHAIN_SET_FAILED', details: result.error }, 502);
+  }
   await c.env.DEALS_KV.put(`premium:${buyer.toLowerCase()}`, premium ? '1' : '0');
-  return c.json({ status: 'OK', buyer: buyer.toLowerCase(), premium });
+  return c.json({ status: 'OK', buyer: buyer.toLowerCase(), premium, txHash: result.txHash });
 });
 
 // GET /revenue?range=day|week|month|all&taskType=<optional>&agent=<optional>
@@ -1341,7 +1526,12 @@ app.post('/services', async (c) => {
     expectedSchema,
     createdAt: Math.floor(Date.now() / 1000)
   };
-  await c.env.DEALS_KV.put(`service:${serviceId}`, JSON.stringify(service));
+  // 90-day TTL (M7 partial fix, 2026-12-25): unauthenticated POSTs
+  // could otherwise accumulate unbounded permanent KV entries.
+  // Listings are re-publishable; expiry is the spam bound.
+  await c.env.DEALS_KV.put(`service:${serviceId}`, JSON.stringify(service), {
+    expirationTtl: 90 * 24 * 60 * 60
+  });
 
   const origin = new URL(c.req.url).origin;
   const payUrl =
@@ -1464,14 +1654,17 @@ app.post('/deals/:id/refund', async (c) => {
     params: { dealId: onChainDealId as `0x${string}` }
   });
   if (!result.ok) {
-    // Delivery window (2026-12-24, it44 fix 2): on the updated vault the
-    // refund opens at refundOpensAt = max(intent.expiry, fundedAt +
-    // MIN_DELIVERY_WINDOW) — up to an hour after the deal expiry checked
-    // above for deals funded near their deadline. Surface that as a
-    // clean retryable 409, not a 500. (The relayer collapses most revert
-    // reasons to TX_REVERTED_ON_CHAIN — see DealExpiryDO — and for a
-    // funded held deal past its worker-side expiry, the not-yet-open
-    // refund window is the expected revert.)
+    // Delivery window (2026-12-24, it44 fix 2; formula corrected
+    // 2026-12-25): on the current vaults the refund opens at
+    // refundOpensAt = fundedAt + max(intent.deliveryWindow,
+    // MIN_DELIVERY_WINDOW) — the signed window counted from funding;
+    // intent expiry no longer extends it. For a deal funded near its
+    // deadline the window can still be closed at the worker-side
+    // expiry checked above. Surface that as a clean retryable 409,
+    // not a 500. (The relayer collapses most revert reasons to
+    // TX_REVERTED_ON_CHAIN — see DealExpiryDO — and for a funded held
+    // deal past its worker-side expiry, the not-yet-open refund
+    // window is the expected revert.)
     if (result.error?.includes('NOT_EXPIRED') || result.error?.includes('TX_REVERTED_ON_CHAIN')) {
       return c.json(
         {
@@ -1896,6 +2089,13 @@ app.post('/x402/settle', async (c) => {
   if (BigInt(auth.validBefore) <= BigInt(Math.floor(Date.now() / 1000))) {
     return c.json({ x402Version: 1, success: false, error: 'PAYMENT_EXPIRED' }, 422);
   }
+  // validAfter is part of the signed authorization (audit fix
+  // 2026-12-25): a payer who time-boxed the authorization to start in
+  // the future must not be settled early just because the vault path
+  // keys off validBefore alone.
+  if (BigInt(auth.validAfter) > BigInt(Math.floor(Date.now() / 1000))) {
+    return c.json({ x402Version: 1, success: false, error: 'PAYMENT_NOT_YET_VALID' }, 422);
+  }
 
   // 2. Derive the DealIntent from the authorization. This path only
   // ever settles instantly (fundAndSettle below), so the signed mode is
@@ -1907,7 +2107,8 @@ app.post('/x402/settle', async (c) => {
     amount: String(auth.value),
     nonce: auth.nonce as `0x${string}`,
     expiry: String(auth.validBefore),
-    mode: 0
+    mode: 0,
+    deliveryWindow: '0'
   };
 
   // 3. The v1 vault needs a DealIntent-domain signature, not the EIP-3009
@@ -1937,7 +2138,8 @@ app.post('/x402/settle', async (c) => {
               { name: 'amount', type: 'uint256' },
               { name: 'nonce', type: 'bytes32' },
               { name: 'expiry', type: 'uint64' },
-              { name: 'mode', type: 'uint8' }
+              { name: 'mode', type: 'uint8' },
+              { name: 'deliveryWindow', type: 'uint64' }
             ]
           },
           primaryType: 'DealIntent',
@@ -1947,7 +2149,8 @@ app.post('/x402/settle', async (c) => {
             amount: intent.amount,
             nonce: intent.nonce,
             expiry: intent.expiry,
-            mode: intent.mode
+            mode: intent.mode,
+            deliveryWindow: intent.deliveryWindow
           }
         }
       },
@@ -1992,7 +2195,8 @@ app.post('/x402/settle', async (c) => {
     );
   }
   const settledLast24h = await getSettledVolumeLast24h(c.env, Math.floor(Date.now() / 1000));
-  if (settledLast24h + amountAtomic > caps.dailyVolumeCapAtomic) {
+  const committedLast24h = await getCommittedVolumeLast24h(c.env, Math.floor(Date.now() / 1000));
+  if (committedLast24h + amountAtomic > caps.dailyVolumeCapAtomic) {
     return c.json(
       {
         x402Version: 1,
@@ -2001,10 +2205,31 @@ app.post('/x402/settle', async (c) => {
         amountRaw: intent.amount,
         settledLast24hRaw: settledLast24h.toString(),
         settledLast24hUsdc: atomicToUsdc(settledLast24h),
+        committedLast24hRaw: committedLast24h.toString(),
+        committedLast24hUsdc: atomicToUsdc(committedLast24h),
         dailyVolumeCapRaw: caps.dailyVolumeCapAtomic.toString(),
         dailyVolumeCapUsdc: atomicToUsdc(caps.dailyVolumeCapAtomic)
       },
       429
+    );
+  }
+
+  // Idempotency lock (audit fix 2026-12-25): this path previously had
+  // NO settle lock — a replayed envelope reached the relayer every
+  // time and only the vault's DEAL_EXISTS stopped the duplicate.
+  // Claim the same per-deal lock the /v2 path uses, keyed by the
+  // derived on-chain deal id.
+  const lockDealId = deriveDealId(intent);
+  const reserve = await settleLockCall(c.env, lockDealId, 'reserve');
+  if (!reserve.body || reserve.body.status !== 'RESERVED') {
+    const alreadyCompleted = reserve.body?.existing?.status === 'COMPLETED';
+    return c.json(
+      {
+        x402Version: 1,
+        success: false,
+        error: alreadyCompleted ? 'SETTLE_ALREADY_COMPLETED' : 'SETTLE_IN_PROGRESS'
+      },
+      409
     );
   }
 
@@ -2014,15 +2239,22 @@ app.post('/x402/settle', async (c) => {
   });
   if (!result.ok) {
     if (result.error === 'CONFIRMATION_TIMEOUT_PENDING_UNKNOWN') {
+      // The submit may have landed — finalize the lock (same rule as
+      // the /v2 path) so a blind retry cannot double-submit.
+      await settleLockCall(c.env, lockDealId, 'finalize', { txHash: result.txHash, onChainDealId: lockDealId });
       return c.json(
         { x402Version: 1, success: false, error: 'PENDING_CONFIRMATION', txHash: result.txHash },
         202
       );
     }
+    // Definitive non-submission/revert: release the lock so a
+    // corrected retry is possible.
+    await settleLockCall(c.env, lockDealId, 'release');
     return c.json({ x402Version: 1, success: false, error: 'ON_CHAIN_REVERT', details: result.error }, 500);
   }
+  await settleLockCall(c.env, lockDealId, 'finalize', { txHash: result.txHash, onChainDealId: lockDealId });
 
-  const onChainDealId = deriveDealId(intent);
+  const onChainDealId = lockDealId;
   await c.env.DEALS_KV.put(
     `x402:${onChainDealId}`,
     JSON.stringify({

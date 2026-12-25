@@ -1,13 +1,19 @@
-import { Address } from 'viem';
+import { Address, parseAbi } from 'viem';
 import { RelayerRequest } from './types';
 import { deriveDealId } from './utils/dealIntent';
+import { publicClientForEnv, type RpcEnv } from './utils/rpc';
 import { recordZeroFeeRefund } from './utils/revenue';
 
-interface Env {
+interface Env extends RpcEnv {
   DEALS_KV: KVNamespace;
   RELAYER_QUEUE: DurableObjectNamespace;
   VAULT_ADDRESS: Address;
 }
+
+const VAULT_READ_ABI = parseAbi([
+  'function deals(bytes32 dealId) external view returns (address payer, address payee, uint256 amount, uint64 expiry, uint8 status)',
+  'function refundOpensAt(bytes32 dealId) external view returns (uint64)'
+]);
 
 export class DealExpiryDO implements DurableObject {
   constructor(private state: DurableObjectState, private env: Env) {}
@@ -15,6 +21,10 @@ export class DealExpiryDO implements DurableObject {
   async fetch(request: Request): Promise<Response> {
     const { dealId, expiresAt } = (await request.json()) as { dealId: `0x${string}`; expiresAt: number };
     await this.state.storage.put('dealId', dealId);
+    // A (re)schedule starts a fresh retry budget — inheriting a
+    // previous schedule's count could dead-letter a healthy deal
+    // early (audit fix 2026-12-25).
+    await this.state.storage.delete('refundRetries');
     await this.state.storage.setAlarm(expiresAt * 1000);
     return new Response(JSON.stringify({ status: 'SCHEDULED', dealId, expiresAt }), { status: 200 });
   }
@@ -32,11 +42,14 @@ export class DealExpiryDO implements DurableObject {
    * failure dead-lettered on first sight. Now: reschedule a bounded
    * number of times, then dead-letter. The hourly cron sweep (which
    * reads the on-chain deal status) remains the final backstop.
-   * (2026-12-24: the updated vault adds a third bounded-retry case —
-   * the delivery window. The refund opens at refundOpensAt =
-   * max(intent.expiry, fundedAt + MIN_DELIVERY_WINDOW = 1 hour), so a
-   * deal funded near its deadline can need up to an hour of retries
-   * past this alarm; 6 retries x 15 minutes covers it.)
+   * (2026-12-25 audit: the alarm now reads the on-chain status and
+   * refundOpensAt BEFORE submitting — refundOpensAt = fundedAt +
+   * max(intent.deliveryWindow, MIN_DELIVERY_WINDOW = 1 hour), the
+   * signed window counted from funding. If the window has not opened
+   * the alarm re-arms for refundOpensAt itself instead of burning the
+   * retry budget, so arbitrarily long signed windows are covered;
+   * if the chain says the deal is no longer HELD the alarm stops
+   * instead of submitting refunds against a settled deal.)
    */
   private async rescheduleOrDeadletter(dealId: string, reason: string): Promise<void> {
     const retries = ((await this.state.storage.get<number>('refundRetries')) ?? 0) + 1;
@@ -79,6 +92,56 @@ export class DealExpiryDO implements DurableObject {
         `deadletter:${dealId}`,
         JSON.stringify({ dealId, error: 'ONCHAIN_DEAL_ID_UNKNOWN_REFUND_SKIPPED', failedAt: new Date().toISOString() })
       );
+      return;
+    }
+
+    // Read the chain before submitting (audit fix 2026-12-25): the
+    // old flow submitted refund() on KV state alone, so a release
+    // that had landed on-chain (with its KV write lagging) drew a
+    // reverting refund submission and six pointless retries. Now:
+    // not HELD on-chain -> stop (healing KV if the chain already
+    // refunded); HELD but window closed -> re-arm for refundOpensAt
+    // without burning the retry budget.
+    try {
+      const publicClient = publicClientForEnv(this.env);
+      const onChainDeal = (await publicClient.readContract({
+        address: this.env.VAULT_ADDRESS,
+        abi: VAULT_READ_ABI,
+        functionName: 'deals',
+        args: [onChainDealId as `0x${string}`]
+      } as any)) as readonly [Address, Address, bigint, bigint, number];
+      const onChainStatus = onChainDeal[4];
+
+      if (onChainStatus === 3) {
+        // Already refunded on-chain (e.g. buyer called refund()
+        // directly — it is permissionless). Heal the KV record.
+        deal.status = 'refunded';
+        await this.env.DEALS_KV.put(kvKey, JSON.stringify(deal));
+        return;
+      }
+      if (onChainStatus !== 1) {
+        // SETTLED (release flow owns it), DISPUTED (dispute flow owns
+        // it) or NONE (never funded on-chain despite the KV record):
+        // no refund submission from this alarm.
+        if (onChainStatus === 0) {
+          await this.rescheduleOrDeadletter(dealId, 'ONCHAIN_DEAL_NOT_FOUND');
+        }
+        return;
+      }
+
+      const opensAt = (await publicClient.readContract({
+        address: this.env.VAULT_ADDRESS,
+        abi: VAULT_READ_ABI,
+        functionName: 'refundOpensAt',
+        args: [onChainDealId as `0x${string}`]
+      } as any)) as bigint;
+      const nowSec = BigInt(Math.floor(Date.now() / 1000));
+      if (nowSec <= opensAt) {
+        await this.state.storage.setAlarm(Number(opensAt + 5n) * 1000);
+        return;
+      }
+    } catch (err: any) {
+      await this.rescheduleOrDeadletter(dealId, `ONCHAIN_READ_FAILED: ${err.message}`);
       return;
     }
 

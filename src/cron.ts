@@ -11,7 +11,8 @@ interface Env extends RpcEnv {
 }
 
 const VAULT_ABI = parseAbi([
-  'function deals(bytes32 dealId) external view returns (address payer, address payee, uint256 amount, uint64 expiry, uint8 status)'
+  'function deals(bytes32 dealId) external view returns (address payer, address payee, uint256 amount, uint64 expiry, uint8 status)',
+  'function refundOpensAt(bytes32 dealId) external view returns (uint64)'
 ]);
 
 export async function handleCronSweep(env: Env): Promise<void> {
@@ -32,7 +33,19 @@ export async function handleCronSweep(env: Env): Promise<void> {
       const rawData = await env.DEALS_KV.get(key.name);
       if (!rawData) continue;
 
-      const deal = JSON.parse(rawData);
+      // Parse inside a guard: one corrupt KV value must not abort the
+      // whole sweep (and every future sweep) — deadletter it and move
+      // on (audit fix 2026-12-25).
+      let deal: any;
+      try {
+        deal = JSON.parse(rawData);
+      } catch {
+        await env.DEALS_KV.put(
+          `deadletter:${key.name}`,
+          JSON.stringify({ dealId: key.name, error: 'KV_VALUE_UNPARSEABLE_SWEEP_SKIPPED', loggedBy: 'CRON_RECONCILIATION' })
+        );
+        continue;
+      }
 
       if (deal.mode === 'held' && deal.status === 'funded') {
         const expiresAt = deal.createdAt + deal.expirySeconds;
@@ -59,14 +72,36 @@ export async function handleCronSweep(env: Env): Promise<void> {
               args: [onChainDealId as `0x${string}`]
             } as any)) as readonly [Address, Address, bigint, bigint, number];
 
-            // deals() status enum (both vaults): 0 NONE, 1 HELD, 2 SETTLED,
+            // deals() status enum: 0 NONE, 1 HELD, 2 SETTLED,
             // 3 REFUNDED (v2 adds 4 DISPUTED). A refund is only possible
             // while the vault actually holds the deal (HELD). This check
             // previously tested === 0 (NONE), so the sweep submitted
             // refunds only for deals the vault had never seen (guaranteed
             // NOT_HELD reverts) and never for genuinely held ones — the
             // cron refund backstop never fired. Fixed 2026-12-23.
+            // NOTE: VAULT_ABI above is v1-shaped (5 return fields); the
+            // v2 getter returns additional trailing fields, so extend it
+            // before pointing VAULT_ADDRESS at a v2 vault.
             if (onChainDeal[4] === 1) {
+              // Gate on the ON-CHAIN refundOpensAt, not just the
+              // worker-side expiry (audit fix 2026-12-25): since the
+              // signed deliveryWindow landed, refundOpensAt =
+              // fundedAt + max(deliveryWindow, MIN_DELIVERY_WINDOW)
+              // (1h floor) and can be far later than
+              // createdAt + expirySeconds for a long-window deal.
+              // Without this read the sweep resubmitted a reverting
+              // refund every run (every ~2 minutes) for the whole
+              // window. Skip quietly until the window opens.
+              const opensAt = (await publicClient.readContract({
+                address: env.VAULT_ADDRESS,
+                abi: VAULT_ABI,
+                functionName: 'refundOpensAt',
+                args: [onChainDealId as `0x${string}`]
+              } as any)) as bigint;
+              if (BigInt(now) <= opensAt) {
+                continue;
+              }
+
               const payload: RelayerRequest = {
                 fn: 'refund',
                 params: { dealId: onChainDealId as `0x${string}` }
@@ -92,31 +127,43 @@ export async function handleCronSweep(env: Env): Promise<void> {
                 if (Array.isArray(deal.milestones) && Array.isArray(deal.releasedMilestones)) {
                   for (const i of deal.releasedMilestones) releasedSoFar += BigInt(deal.milestones[i] ?? '0');
                 }
-                await recordZeroFeeRefund(env, {
-                  dealId: deal.dealId,
-                  amountRaw: (BigInt(deal.amountRaw) - releasedSoFar).toString(),
-                  taskType: deal.taskType,
-                  payer: deal.payer,
-                  payee: deal.payee,
-                  referrer: deal.referrer ?? null,
-                  txHash: result.txHash
-                });
+                // Revenue recording gets its own guard (audit fix
+                // 2026-12-25): the refund already succeeded and KV is
+                // already marked 'refunded' above — a malformed
+                // amountRaw throwing here must not deadletter a
+                // completed refund.
+                try {
+                  await recordZeroFeeRefund(env, {
+                    dealId: deal.dealId,
+                    amountRaw: (BigInt(deal.amountRaw) - releasedSoFar).toString(),
+                    taskType: deal.taskType,
+                    payer: deal.payer,
+                    payee: deal.payee,
+                    referrer: deal.referrer ?? null,
+                    txHash: result.txHash
+                  });
+                } catch (revErr: any) {
+                  console.error(`cron: refund ${deal.dealId} succeeded but revenue record failed: ${revErr?.message}`);
+                }
               } else if (
                 result.error?.includes('NOT_EXPIRED') ||
                 result.error?.includes('TX_REVERTED_ON_CHAIN')
               ) {
-                // Delivery window (2026-12-24, it44 fix 2): on the
-                // updated vault the refund opens at refundOpensAt =
-                // max(intent.expiry, fundedAt + MIN_DELIVERY_WINDOW),
-                // which can be up to an hour AFTER the deal expiry this
-                // sweep keys on. The relayer collapses revert reasons
-                // (see DealExpiryDO), so a too-early refund surfaces as
-                // TX_REVERTED_ON_CHAIN — and for a deal the chain still
-                // reports HELD (checked above), that is the only
-                // expected revert. It is temporary: leave the deal
-                // 'funded' so the next sweep retries instead of
-                // deadlettering a refund that will succeed. Once the
-                // deal settles or refunds, it leaves this branch.
+                // Delivery window (2026-12-24, it44 fix 2; formula
+                // corrected 2026-12-25): on the current vaults the
+                // refund opens at refundOpensAt = fundedAt +
+                // max(intent.deliveryWindow, MIN_DELIVERY_WINDOW) —
+                // the signed window counted from FUNDING; intent expiry
+                // no longer extends it. The sweep now reads
+                // refundOpensAt before submitting (above), so reaching
+                // this branch means a race (window opened between the
+                // read and the broadcast) or a revert the relayer
+                // collapsed into TX_REVERTED_ON_CHAIN. For a deal the
+                // chain still reports HELD (checked above) that is
+                // temporary: leave the deal 'funded' so the next sweep
+                // retries instead of deadlettering a refund that will
+                // succeed. Once the deal settles or refunds, it leaves
+                // this branch.
               } else if (!result.error?.includes('INVALID_DEAL_STATUS')) {
                 await env.DEALS_KV.put(
                   `deadletter:${deal.dealId}`,

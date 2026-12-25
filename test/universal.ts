@@ -109,7 +109,8 @@ const DEAL_INTENT_TYPES = {
     { name: 'amount', type: 'uint256' },
     { name: 'nonce', type: 'bytes32' },
     { name: 'expiry', type: 'uint64' },
-    { name: 'mode', type: 'uint8' }
+    { name: 'mode', type: 'uint8' },
+    { name: 'deliveryWindow', type: 'uint64' }
   ]
 } as const;
 
@@ -137,7 +138,8 @@ async function signIntent(signer: any, intent: any) {
       amount: BigInt(intent.amount),
       nonce: intent.nonce,
       expiry: BigInt(intent.expiry),
-      mode: intent.mode
+      mode: intent.mode,
+      deliveryWindow: BigInt(intent.deliveryWindow ?? '0')
     }
   });
 }
@@ -183,7 +185,7 @@ async function signEIP3009(signer: any, auth: any, primaryType = 'TransferWithAu
 
 function deriveDealId(intent: any): string {
   // Mirrors src/utils/dealIntent.ts deriveDealId — includes the signed
-  // mode since 2026-12-24.
+  // mode since 2026-12-24 and the signed deliveryWindow since 2026-12-25.
   return keccak256(
     encodeAbiParameters(
       [
@@ -192,9 +194,10 @@ function deriveDealId(intent: any): string {
         { name: 'amount', type: 'uint256' },
         { name: 'nonce', type: 'bytes32' },
         { name: 'expiry', type: 'uint64' },
-        { name: 'mode', type: 'uint8' }
+        { name: 'mode', type: 'uint8' },
+        { name: 'deliveryWindow', type: 'uint64' }
       ],
-      [intent.buyer, intent.provider, BigInt(intent.amount), intent.nonce, BigInt(intent.expiry), intent.mode]
+      [intent.buyer, intent.provider, BigInt(intent.amount), intent.nonce, BigInt(intent.expiry), intent.mode, BigInt(intent.deliveryWindow ?? '0')]
     )
   );
 }

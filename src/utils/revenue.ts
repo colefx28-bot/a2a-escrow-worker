@@ -67,7 +67,18 @@ export interface RecordRevenueInput {
   settledAt?: number;
 }
 
-type KVEnv = { DEALS_KV: KVNamespace };
+type KVEnv = { DEALS_KV: KVNamespace; VAULT_ADDRESS?: string };
+
+// M4 fix (2026-12-25): revenue must be recorded with the fee the
+// CONFIGURED vault actually charges. The v1 vault implements only the
+// base schedule, so on a v1 configuration the v2-only volume/premium/
+// referrer inputs are suppressed inside quoteFee (see fees.ts). Keep
+// this address in sync with V1_VAULT_ADDRESS in src/x402.ts.
+const V1_VAULT_ADDRESS = '0xe088bf7a912d546fc250c74535e5ee66d19b8f2d';
+
+function vaultVersionOf(env: KVEnv): 'v1' | 'v2' {
+  return (env.VAULT_ADDRESS ?? '').toLowerCase() === V1_VAULT_ADDRESS ? 'v1' : 'v2';
+}
 
 function revenueKey(input: RecordRevenueInput): string {
   if (input.keySuffix !== undefined) return `revenue:${input.dealId}${input.keySuffix}`;
@@ -121,7 +132,7 @@ export async function recordRevenue(env: KVEnv, input: RecordRevenueInput): Prom
       const buyerVolume = await getBuyerVolume(env, input.payer);
       const premium = await isPremiumBuyer(env, input.payer);
       // Tier on the deal total (dealTotalRaw), fee amount on the remainder.
-      const normal = quoteFee(input.amountRaw, true, buyerVolume, premium, false, input.dealTotalRaw);
+      const normal = quoteFee(input.amountRaw, true, buyerVolume, premium, false, input.dealTotalRaw, vaultVersionOf(env));
       const totalFee = BigInt(normal.fee) + BigInt(dFee.fee);
       quote = {
         fee: totalFee.toString(),
@@ -137,7 +148,7 @@ export async function recordRevenue(env: KVEnv, input: RecordRevenueInput): Prom
     const buyerVolume = await getBuyerVolume(env, input.payer);
     const premium = await isPremiumBuyer(env, input.payer);
     // Tier on the deal total when given (milestone slices), else on the amount.
-    quote = quoteFee(input.amountRaw, held, buyerVolume, premium, !!input.referrer, input.dealTotalRaw);
+    quote = quoteFee(input.amountRaw, held, buyerVolume, premium, !!input.referrer, input.dealTotalRaw, vaultVersionOf(env));
   }
 
   const record: RevenueRecord = {

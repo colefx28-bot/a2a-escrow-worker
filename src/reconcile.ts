@@ -1,10 +1,13 @@
 import { Address, parseAbi } from 'viem';
 import { publicClientForEnv, type RpcEnv } from './utils/rpc';
+import { deriveDealId } from './utils/dealIntent';
 import { recordRevenue } from './utils/revenue';
 
-// Same minimal deals() fragment as src/cron.ts. The first five return
-// fields (buyer, provider, amount, expiry, status) have the identical
-// layout in both vaults, so index 4 is the status in either.
+// Same minimal deals() fragment as src/cron.ts. NOTE: this ABI is
+// v1-shaped. The status sits at index 4 in both vaults' Deal structs,
+// but the v2 getter returns additional trailing fields, so this
+// fragment must be extended before VAULT_ADDRESS is pointed at a v2
+// vault (a decode failure here fails closed — see below).
 const VAULT_DEALS_ABI = parseAbi([
   'function deals(bytes32 dealId) external view returns (address payer, address payee, uint256 amount, uint64 expiry, uint8 status)'
 ]);
@@ -150,19 +153,43 @@ export async function reconcilePendingConfirmations(env: Env): Promise<void> {
           // KV deal a second time — resolve to the on-chain state
           // instead. Only a deal the vault has never seen (status 0)
           // takes the original dropped-tx path.
-          let onChainStatus = 0;
-          try {
-            if (env.VAULT_ADDRESS) {
+          //
+          // AUDIT FIX (2026-12-25): the lookup must use the DERIVED
+          // on-chain deal id — the previous code passed deal.dealId
+          // (the random KV id), which the vault has never seen, so the
+          // guard always read status 0 and always reset, re-opening
+          // exactly the double-fund window it was written to close.
+          // And when the check cannot be performed at all (no derived
+          // id, no vault configured, RPC/decode failure) it now fails
+          // CLOSED: the deal stays pending and is deadlettered for
+          // visibility instead of being reset on an unverified guess.
+          const onChainDealId: string | undefined =
+            deal.onChainDealId ?? (deal.intent ? deriveDealId(deal.intent) : undefined);
+          let onChainStatus: number | null = null;
+          if (env.VAULT_ADDRESS && onChainDealId) {
+            try {
               const onChain = (await publicClient.readContract({
                 address: env.VAULT_ADDRESS,
                 abi: VAULT_DEALS_ABI,
                 functionName: 'deals',
-                args: [deal.dealId as `0x${string}`]
+                args: [onChainDealId as `0x${string}`]
               })) as readonly unknown[];
               onChainStatus = Number(onChain[4]);
+            } catch {
+              onChainStatus = null;
             }
-          } catch {
-            onChainStatus = 0;
+          }
+
+          if (onChainStatus === null) {
+            await env.DEALS_KV.put(
+              `deadletter:${deal.dealId}`,
+              JSON.stringify({
+                dealId: deal.dealId,
+                error: 'RECONCILE_CHAIN_CHECK_UNAVAILABLE_NOT_RESET',
+                occurredAt: now
+              })
+            );
+            continue;
           }
 
           if (onChainStatus !== 0) {

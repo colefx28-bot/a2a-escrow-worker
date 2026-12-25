@@ -10,13 +10,17 @@
 // Vars are USDC decimal strings ('100', '250.5') as set in wrangler.jsonc
 // `vars` or the Cloudflare dashboard. The daily cap counts GROSS settled
 // volume from revenue records with settledAt in the trailing 24h — the
-// same records GET /revenue aggregates. Refunds and dispute-resolutions
-// that refunded the buyer are excluded (that money went back; it is not
-// settled volume — mirrors the countVolume rule in revenue.ts).
-// Milestone/split partial records carry their slice amount, so summing
-// records yields true settled volume. Enforcement happens at CREATION:
-// a new deal is rejected when settledLast24h + its amount would exceed
-// the cap. No reservation is written for a created-but-unsettled deal.
+// same records GET /revenue aggregates — PLUS in-flight commitments
+// (deals created in the window that have not settled or refunded yet;
+// see getCommittedVolumeLast24h, added 2026-12-25 after the settled-only
+// count proved bypassable by create-then-flood). Refunds and
+// dispute-resolutions that refunded the buyer are excluded from the
+// settled part (that money went back; it is not settled volume —
+// mirrors the countVolume rule in revenue.ts). Milestone/split partial
+// records carry their slice amount, so summing records yields true
+// settled volume. Enforcement happens at CREATION and is RE-CHECKED at
+// settle: a deal is rejected when committedLast24h + its amount would
+// exceed the cap.
 
 import { usdcToAtomic } from './fees';
 import { listRevenueRecords } from './revenue';
@@ -67,5 +71,56 @@ export async function getSettledVolumeLast24h(env: CapsEnv, nowSeconds: number):
     if (r.mode === 'dispute' && r.resolution === 'refund') continue;
     total += BigInt(r.amountRaw);
   }
+  return total;
+}
+
+const IN_FLIGHT_STATUSES = new Set(['created', 'submitted_pending_confirmation', 'funded']);
+
+/**
+ * Committed volume (audit fix 2026-12-25): settled volume PLUS the
+ * amounts of deals created in the trailing 24h that are still in
+ * flight (created / submitted_pending_confirmation / funded). The
+ * settled-only count was bypassable: an attacker could create any
+ * number of max-size deals while settled volume was 0 (creation
+ * checked settled only) and then settle them all — 100 x 100 USDC
+ * created deals = 10,000 USDC settled against a 500 USDC daily cap.
+ * Counting in-flight commitments at creation AND re-checking at
+ * settle closes the create-then-flood route. Over-counting is
+ * possible in a narrow race (a deal whose revenue record landed while
+ * its KV status still reads in-flight); that fails CLOSED (a deal
+ * near the cap is rejected), never open. `excludeDealId` removes one
+ * deal from the in-flight sum (the settle recheck passes the deal
+ * being settled, whose amount the caller adds explicitly).
+ */
+export async function getCommittedVolumeLast24h(
+  env: CapsEnv,
+  nowSeconds: number,
+  excludeDealId?: string
+): Promise<bigint> {
+  let total = await getSettledVolumeLast24h(env, nowSeconds);
+  const cutoff = nowSeconds - 86400;
+  let cursor: string | undefined;
+  do {
+    const listResult = await env.DEALS_KV.list({ prefix: 'deal:0x', cursor, limit: 1000 });
+    cursor = listResult.list_complete ? undefined : listResult.cursor;
+    for (const key of listResult.keys) {
+      if (excludeDealId && key.name === `deal:${excludeDealId}`) continue;
+      const raw = await env.DEALS_KV.get(key.name);
+      if (!raw) continue;
+      let deal: any;
+      try {
+        deal = JSON.parse(raw);
+      } catch {
+        continue;
+      }
+      if (!IN_FLIGHT_STATUSES.has(deal.status)) continue;
+      if (typeof deal.createdAt !== 'number' || deal.createdAt < cutoff) continue;
+      try {
+        total += BigInt(deal.amountRaw);
+      } catch {
+        continue;
+      }
+    }
+  } while (cursor);
   return total;
 }

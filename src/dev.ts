@@ -67,10 +67,20 @@ function makeIdempotencyStub(): any {
         return new Response(JSON.stringify({ status: 'RESERVED' }), { status: 200 });
       }
       if (action === 'finalize') {
+        // Mirrors prod (2026-12-25): only PENDING/COMPLETED may finalize.
+        const existing = storage.get(key);
+        if (!existing || (existing.status !== 'PENDING' && existing.status !== 'COMPLETED')) {
+          return new Response(JSON.stringify({ status: 'NOT_RESERVED' }), { status: 409 });
+        }
         storage.set(key, { status: 'COMPLETED', receipt });
         return new Response(JSON.stringify({ status: 'SUCCESS' }), { status: 200 });
       }
       if (action === 'release') {
+        // Mirrors prod (2026-12-25): release never deletes a COMPLETED record.
+        const existing = storage.get(key);
+        if (existing && existing.status !== 'PENDING') {
+          return new Response(JSON.stringify({ status: 'LOCKED', existing }), { status: 409 });
+        }
         storage.delete(key);
         return new Response(JSON.stringify({ status: 'RELEASED' }), { status: 200 });
       }

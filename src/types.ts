@@ -2,10 +2,11 @@
 // takes a signed EIP-712 DealIntent, NOT the old 10-arg EIP-3009 shape.
 // Verified against repo/src/EscrowVault.sol:
 //   struct DealIntent { address buyer; address provider; uint256 amount;
-//                        bytes32 nonce; uint64 expiry; uint8 mode; }
+//                        bytes32 nonce; uint64 expiry; uint8 mode;
+//                        uint64 deliveryWindow; }
 //   EIP712("A2AEscrowMonopolyEngine", "6")
 //   fundAndSettle(DealIntent, bytes signature) / fund(DealIntent, bytes signature)
-//   dealId (on-chain) = keccak256(abi.encode(buyer, provider, amount, nonce, expiry, mode))
+//   dealId (on-chain) = keccak256(abi.encode(buyer, provider, amount, nonce, expiry, mode, deliveryWindow))
 //   release(bytes32 dealId) / refund(bytes32 dealId) take the DERIVED dealId.
 //
 // MODE (2026-12-24, it44 fix 1): `mode` is part of the SIGNED struct —
@@ -14,8 +15,13 @@
 // for held escrow could be settled instantly by anyone holding it. The
 // branch vault requires the mode to match the entry point
 // (MODE_MISMATCH / INVALID_SIGNATURE otherwise). NOTE: the LIVE Sepolia
-// vault is still the old 5-field build — this 6-field shape goes live
-// only when the updated contract is deployed.
+// vault is still the old 5-field build — this shape goes live only when
+// the updated contract is deployed.
+//
+// DELIVERY WINDOW (2026-12-25, it44 round 2): `deliveryWindow` is part
+// of the signed struct — seconds, counted from FUNDING. The vault sets
+// refundOpensAt = fundedAt + max(deliveryWindow, MIN_DELIVERY_WINDOW);
+// expiry is only the funding deadline. 0 = the 1h floor applies.
 
 export interface DealIntent {
   buyer: `0x${string}`;
@@ -24,6 +30,7 @@ export interface DealIntent {
   nonce: `0x${string}`; // bytes32
   expiry: string; // unix seconds, decimal string (uint64 on-chain)
   mode: number; // uint8 on-chain: 0 = instant, 1 = held (signed — see above)
+  deliveryWindow: string; // uint64 on-chain: signed delivery window in seconds, counted from funding; "0" = 1h floor (2026-12-25)
   // Referrer recorded on the deal (POST /deals `referrer`). It is carried
   // in the intent object the buyer is asked to sign and in the Universal
   // (v2) intent builder — but it is NOT part of the v1 signed struct.
@@ -76,6 +83,14 @@ export type RelayerRequest =
       // the party's EIP-712 DisputeRaise signature on-chain instead.
       fn: 'raiseDisputeWithSig';
       params: { dealId: `0x${string}`; raiser: `0x${string}`; signature: `0x${string}` };
+    }
+  | {
+      // v2 vault only: owner sets/clears a premium agent on-chain
+      // (UniversalEscrowVault.setPremiumAgent). Submitted by
+      // POST /admin/premium so the KV flag and the chain flag can
+      // never diverge (M4 fix, 2026-12-25).
+      fn: 'setPremiumAgent';
+      params: { buyer: `0x${string}`; premium: boolean };
     };
 
 // EIP-3009 TransferWithAuthorization payload (USDC domain). Kept for

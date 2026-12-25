@@ -21,11 +21,21 @@ const USDC_SEPOLIA = '0x036CbD53842c5426634e7929541eC2318f3dCF7e';
 const USDC_MAINNET = '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913';
 const FEE_SINK = '0x44b28353654bf6E94687aD3af17583263c2d6834';
 
+// M4 fix (2026-12-25): discovery surfaces must not advertise the
+// v2-only fee features (volume discounts, premium, referrer split) as
+// live while the configured vault is v1 — the v1 vault charges the
+// base schedule to every buyer. Gate the blocks below on the actual
+// configured VAULT_ADDRESS.
+function configuredVaultIsV1(env: any): boolean {
+  return String(env?.VAULT_ADDRESS ?? VAULT_SEPOLIA).toLowerCase() === VAULT_SEPOLIA.toLowerCase();
+}
+
 // Agent discovery: agents (and test-live.js / register-agent.js) look here
 // first. This was 404 on the live worker — every adapter that advertised
 // discovery was pointing at a dead URL.
 app.get('/.well-known/agent.json', (c) => {
   const caps = getSafetyCaps((c.env as any) ?? {});
+  const v1Configured = configuredVaultIsV1(c.env as any);
   return c.json({
     name: 'Paylane — Stripe for AI agents',
     description:
@@ -99,26 +109,45 @@ app.get('/.well-known/agent.json', (c) => {
         held: { under100UsdcBps: 200, atOrAbove100UsdcBps: 150, tierThresholdUsdc: 100 },
         instantMinimumFeeAtomic: '1000',
         heldMinimumFeeAtomic: '10000',
-        minimumFeeNote: 'Minimum fee: 0.001 USDC on instant settlements, 0.01 USDC on held settlements, capped at the settled amount either way; premium agents pay 0.',
+        minimumFeeNote: v1Configured
+          ? 'Minimum fee: 0.001 USDC on instant settlements, 0.01 USDC on held settlements, capped at the settled amount either way.'
+          : 'Minimum fee: 0.001 USDC on instant settlements, 0.01 USDC on held settlements, capped at the settled amount either way; premium agents pay 0.',
         milestone: 'per-slice, held schedule on the slice amount',
         split: 'once on the deal total, held schedule',
         dispute: { bps: 100, note: 'charged ONLY on dispute resolution (POST /deals/:id/dispute/resolve); normal refunds are free' },
         refund: { bps: 0 }
       },
-      volumeTiers: {
-        discount10kUsdcLifetimeBps: -50,
-        discount100kUsdcLifetimeBps: -100,
-        floorBps: 25,
-        note: 'Discount applies to the instant/held base rate, on lifetime gross settled volume measured before the current deal.'
-      },
-      premium: {
-        feeBps: 0,
-        note: 'Owner sets the flag via POST /admin/premium (ADMIN_SECRET). The flat monthly fee is collected off-chain; this worker takes no subscription payment.'
-      },
-      referral: {
-        referrerShareOfFeeBps: 2000,
-        note: 'One referrer per deal (POST /deals referrer), recorded on the deal and in the DealIntent. 20% of the fee to the referrer, 80% to the fee sink. No referral chains.'
-      },
+      ...(v1Configured
+        ? {
+            volumeTiers: {
+              available: false,
+              note: 'v2 (universal) vault only. The configured v1 vault charges the base schedule to every buyer — no volume discounts.'
+            },
+            premium: {
+              available: false,
+              note: 'v2 (universal) vault only. The configured v1 vault has no premium agents; every buyer pays the base schedule.'
+            },
+            referral: {
+              available: false,
+              note: 'v2 (universal) vault only. The configured v1 vault pays the full fee to the fee sink — there is no referrer split.'
+            }
+          }
+        : {
+            volumeTiers: {
+              discount10kUsdcLifetimeBps: -50,
+              discount100kUsdcLifetimeBps: -100,
+              floorBps: 25,
+              note: 'Discount applies to the instant/held base rate, on lifetime gross settled volume measured before the current deal.'
+            },
+            premium: {
+              feeBps: 0,
+              note: 'Owner sets the flag via POST /admin/premium (ADMIN_SECRET). The flat monthly fee is collected off-chain; this worker takes no subscription payment.'
+            },
+            referral: {
+              referrerShareOfFeeBps: 2000,
+              note: 'One referrer per deal (POST /deals referrer), recorded on the deal and in the DealIntent. 20% of the fee to the referrer, 80% to the fee sink. No referral chains.'
+            }
+          }),
       revenue: {
         dashboard: 'GET /revenue?range=day|week|month|all&taskType=&agent=',
         byDeal: 'GET /revenue/:dealId',
@@ -152,6 +181,7 @@ app.get('/.well-known/agent.json', (c) => {
 // all derived from config. No DB.
 app.get('/registry', (c) => {
   const caps = getSafetyCaps((c.env as any) ?? {});
+  const v1Configured = configuredVaultIsV1(c.env as any);
   return c.json({
     name: 'Paylane registry',
     version: VERSION,
@@ -174,11 +204,14 @@ app.get('/registry', (c) => {
       heldUnder100UsdcBps: 200,
       heldAtOrAbove100UsdcBps: 150,
       disputeBps: 100,
-      volumeDiscount10kBps: 50,
-      volumeDiscount100kBps: 100,
-      volumeDiscountFloorBps: 25,
-      premiumBps: 0,
-      referrerShareOfFeeBps: 2000
+      // v2-vault-only fee features (M4 fix, 2026-12-25): zeroed while
+      // the configured vault is v1, which implements none of them.
+      volumeDiscount10kBps: v1Configured ? 0 : 50,
+      volumeDiscount100kBps: v1Configured ? 0 : 100,
+      volumeDiscountFloorBps: v1Configured ? 0 : 25,
+      premiumBps: v1Configured ? null : 0,
+      referrerShareOfFeeBps: v1Configured ? 0 : 2000,
+      configuredVaultVersion: v1Configured ? 'v1' : 'v2'
     },
     thresholds: {
       heldTierAtomic: '25000000',
@@ -306,7 +339,7 @@ Charged only when a deal settles or is released. Refunds are free and return 100
 - Held escrow: 2% under 100 USDC; 1.5% at or above 100 USDC
 - Minimum fee: 0.001 USDC on instant settlements, 0.01 USDC on held settlements, never more than the settled amount
 - Dispute resolution (v2 vault): 1%, charged only on resolution (a dispute the owner lets time out refunds in full with no dispute fee)
-- Volume discounts and a 20% referrer share of the fee are built in (see the discovery document)
+- Volume discounts, premium zero-fee deals and a 20% referrer share of the fee exist ONLY on the v2 (universal) vault, which is not yet deployed. The currently configured v1 vault charges the base schedule above to every buyer — none of those features apply.
 
 ## Safety properties
 
@@ -390,8 +423,17 @@ const VAULT_ABI = parseAbi([
 // with ready:false and the failure listed in problems[] — a down RPC must
 // never turn /health itself into a 500. The in-process tests only assert
 // version, so this stays green offline.
+// /health is unauthenticated and makes ~6 live RPC calls per hit —
+// a free RPC-amplification lever (M7 partial fix, 2026-12-25). Cache
+// the computed body for 30 s per vault; health status does not need
+// to be fresher than that.
+let healthCache: { at: number; vault: string; body: Record<string, unknown> } | null = null;
+
 app.get('/health', async (c) => {
   const vault = (((c.env as any)?.VAULT_ADDRESS as string) || VAULT_SEPOLIA) as `0x${string}`;
+  if (healthCache && healthCache.vault === vault && Date.now() - healthCache.at < 30_000) {
+    return c.json(healthCache.body);
+  }
   const rpc = 'https://sepolia.base.org';
   const problems: string[] = [];
   const checks: Record<string, unknown> = {};
@@ -428,9 +470,12 @@ app.get('/health', async (c) => {
     checks.relayerEthWei = relayerBal.toString();
     if (relayerBal === 0n) problems.push('RELAYER_HAS_NO_ETH');
   } catch (e: any) {
-    problems.push(`RPC_UNAVAILABLE: ${e?.message ?? String(e)}`);
+    // Do not echo the raw RPC exception to unauthenticated callers
+    // (endpoint internals); log it and report the fixed code.
+    console.error('health RPC check failed:', e?.message ?? String(e));
+    problems.push('RPC_UNAVAILABLE');
   }
-  return c.json({
+  const body = {
     status: 'active',
     protocol: 'A2A Escrow Monopoly Engine',
     version: VERSION,
@@ -443,7 +488,9 @@ app.get('/health', async (c) => {
     ready: problems.length === 0,
     problems,
     checks
-  });
+  };
+  healthCache = { at: Date.now(), vault, body };
+  return c.json(body);
 });
 
 export default {

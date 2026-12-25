@@ -1,15 +1,20 @@
 // DealIntent helpers shared by the HTTP layer, the relayer and the cron.
 // Source of truth: repo/src/EscrowVault.sol —
 //   DEAL_INTENT_TYPEHASH =
-//     keccak256("DealIntent(address buyer,address provider,uint256 amount,bytes32 nonce,uint64 expiry,uint8 mode)")
-//   deriveDealId(intent) = keccak256(abi.encode(buyer, provider, amount, nonce, expiry, mode))
+//     keccak256("DealIntent(address buyer,address provider,uint256 amount,bytes32 nonce,uint64 expiry,uint8 mode,uint64 deliveryWindow)")
+//   deriveDealId(intent) = keccak256(abi.encode(buyer, provider, amount, nonce, expiry, mode, deliveryWindow))
 //   EIP712("A2AEscrowMonopolyEngine", "6")
 //
 // MODE (2026-12-24, it44 fix 1): the settlement mode is part of the
 // signed struct — MODE_INSTANT (0) for fundAndSettle, MODE_HELD (1) for
 // fund. A signature for one path is invalid on the other. The LIVE
-// Sepolia vault still verifies the old 5-field struct; this 6-field
+// Sepolia vault still verifies the old 5-field struct; this 7-field
 // shape matches the updated branch contract and goes live with it.
+//
+// DELIVERY WINDOW (2026-12-25, it44 round 2): `deliveryWindow` (uint64
+// seconds, counted from FUNDING) is part of the signed struct. The
+// vault sets refundOpensAt = fundedAt + max(deliveryWindow,
+// MIN_DELIVERY_WINDOW); expiry is only the funding deadline.
 import { encodeAbiParameters, keccak256 } from 'viem';
 import type { DealIntent } from '../types';
 
@@ -19,6 +24,16 @@ export const ESCROW_DOMAIN_VERSION = '6';
 export const MODE_INSTANT = 0;
 export const MODE_HELD = 1;
 
+// Upper bound for the signed deliveryWindow (audit fix 2026-12-25):
+// the window is buyer-chosen at signing time and the vault sets
+// refundOpensAt = fundedAt + max(window, 1h) with no on-chain cap. An
+// unbounded window (months/years — or near uint64 max, which overflows
+// the vault's refundOpensAt addition and makes fund() itself revert)
+// would strand the provider's payout and every worker-side refund
+// timer for that whole period. 30 days is the longest delivery window
+// the worker will settle.
+export const MAX_DELIVERY_WINDOW_SECONDS = 30 * 24 * 60 * 60;
+
 export const DEAL_INTENT_TYPES = {
   DealIntent: [
     { name: 'buyer', type: 'address' },
@@ -26,7 +41,8 @@ export const DEAL_INTENT_TYPES = {
     { name: 'amount', type: 'uint256' },
     { name: 'nonce', type: 'bytes32' },
     { name: 'expiry', type: 'uint64' },
-    { name: 'mode', type: 'uint8' }
+    { name: 'mode', type: 'uint8' },
+    { name: 'deliveryWindow', type: 'uint64' }
   ]
 } as const;
 
@@ -41,8 +57,7 @@ export function escrowDomain(chainId: number, vaultAddress: `0x${string}`) {
 }
 
 /** On-chain dealId for a DealIntent — the id release()/refund() take. */
-export function deriveDealId(intent: DealIntent): `0x${string}` {
-  return keccak256(
+export function deriveDealId(intent: DealIntent): `0x${string}` {  return keccak256(
     encodeAbiParameters(
       [
         { name: 'buyer', type: 'address' },
@@ -50,7 +65,8 @@ export function deriveDealId(intent: DealIntent): `0x${string}` {
         { name: 'amount', type: 'uint256' },
         { name: 'nonce', type: 'bytes32' },
         { name: 'expiry', type: 'uint64' },
-        { name: 'mode', type: 'uint8' }
+        { name: 'mode', type: 'uint8' },
+        { name: 'deliveryWindow', type: 'uint64' }
       ],
       [
         intent.buyer,
@@ -58,7 +74,8 @@ export function deriveDealId(intent: DealIntent): `0x${string}` {
         BigInt(intent.amount),
         intent.nonce,
         BigInt(intent.expiry),
-        intent.mode
+        intent.mode,
+        BigInt(intent.deliveryWindow ?? '0')
       ]
     )
   );
@@ -72,7 +89,8 @@ export function intentMessage(intent: DealIntent) {
     amount: BigInt(intent.amount),
     nonce: intent.nonce,
     expiry: BigInt(intent.expiry),
-    mode: intent.mode
+    mode: intent.mode,
+    deliveryWindow: BigInt(intent.deliveryWindow ?? '0')
   };
 }
 
@@ -94,6 +112,18 @@ export function validateIntentShape(intent: any): string | null {
   if (!(intent.mode === 0 || intent.mode === 1 || intent.mode === '0' || intent.mode === '1')) {
     return 'INVALID_INTENT_MODE';
   }
+  // Delivery window is signed (2026-12-25): seconds, counted from
+  // funding. Optional in the JSON body — an absent field normalizes to
+  // "0" (the vault's MIN_DELIVERY_WINDOW floor) — but when present it
+  // must be a non-negative integer in number or decimal-string form.
+  if (intent.deliveryWindow !== undefined) {
+    const dw = intent.deliveryWindow;
+    const ok =
+      (typeof dw === 'string' && /^\d+$/.test(dw)) ||
+      (typeof dw === 'number' && Number.isInteger(dw) && dw >= 0);
+    if (!ok) return 'INVALID_INTENT_DELIVERY_WINDOW';
+    if (BigInt(dw as any) > BigInt(MAX_DELIVERY_WINDOW_SECONDS)) return 'INVALID_INTENT_DELIVERY_WINDOW';
+  }
   // Referrer is carried alongside the v1 intent (not part of the v1 signed
   // struct). If present it must be a valid address; a mismatch against the
   // deal's recorded referrer is checked by the caller (x402.ts).
@@ -103,14 +133,18 @@ export function validateIntentShape(intent: any): string | null {
 
 // ---------------------------------------------------------------------------
 // Universal (v2) DealIntent — RECONCILED 2026-11-06 against
-// repo/src/UniversalEscrowVault.sol (UNIVERSAL_DEAL_INTENT_V2_TYPEHASH):
-//   "UniversalDealIntentV2(address buyer,address provider,uint256 amount,
+// repo/src/UniversalEscrowVault.sol, UPDATED 2026-12-25 (it44 round 2)
+// to the V3 typehash (UNIVERSAL_DEAL_INTENT_V3_TYPEHASH):
+//   "UniversalDealIntentV3(address buyer,address provider,uint256 amount,
 //    bytes32 nonce,uint64 expiry,bytes32 taskType,bytes32 schemaHash,
-//    bytes32 parentDealId,uint256[] milestones,address referrer)"
-// The type NAME is V2 (not V1's "UniversalDealIntent") and referrer is the
-// LAST field — both verified against the contract source. The live vault is
-// v1, so the v1 settle path in x402.ts does NOT use any of this — it keeps
-// signing/verifying the 5-field v1 DealIntent above.
+//    bytes32 parentDealId,uint256[] milestones,address referrer,
+//    uint64 deliveryWindow)"
+// The type NAME is V3 (V2 retired when `deliveryWindow` was appended,
+// the same versioning rule as the V1->V2 referrer bump) — verified
+// against the contract source and cross-checked in
+// repo/test/UniversalCrossCheck.t.sol. The live vault is v1, so the v1
+// settle path in x402.ts does NOT use any of this — it keeps
+// signing/verifying the v1 DealIntent above.
 // ---------------------------------------------------------------------------
 export interface UniversalDealIntent {
   buyer: `0x${string}`;
@@ -123,16 +157,17 @@ export interface UniversalDealIntent {
   parentDealId: `0x${string}`; // bytes32, 0x0 for root deals
   milestones: string[]; // atomic amounts, must sum to amount
   referrer: `0x${string}`; // address; zero address = no referrer
+  deliveryWindow: string; // uint64 seconds, counted from funding; "0" = 1h floor
 }
 
 export const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000' as `0x${string}`;
 export const ZERO_BYTES32 = '0x0000000000000000000000000000000000000000000000000000000000000000' as `0x${string}`;
 
 export const UNIVERSAL_DEAL_INTENT_TYPEHASH_STRING =
-  'UniversalDealIntentV2(address buyer,address provider,uint256 amount,bytes32 nonce,uint64 expiry,bytes32 taskType,bytes32 schemaHash,bytes32 parentDealId,uint256[] milestones,address referrer)';
+  'UniversalDealIntentV3(address buyer,address provider,uint256 amount,bytes32 nonce,uint64 expiry,bytes32 taskType,bytes32 schemaHash,bytes32 parentDealId,uint256[] milestones,address referrer,uint64 deliveryWindow)';
 
 export const UNIVERSAL_DEAL_INTENT_TYPES = {
-  UniversalDealIntentV2: [
+  UniversalDealIntentV3: [
     { name: 'buyer', type: 'address' },
     { name: 'provider', type: 'address' },
     { name: 'amount', type: 'uint256' },
@@ -142,7 +177,8 @@ export const UNIVERSAL_DEAL_INTENT_TYPES = {
     { name: 'schemaHash', type: 'bytes32' },
     { name: 'parentDealId', type: 'bytes32' },
     { name: 'milestones', type: 'uint256[]' },
-    { name: 'referrer', type: 'address' }
+    { name: 'referrer', type: 'address' },
+    { name: 'deliveryWindow', type: 'uint64' }
   ]
 } as const;
 
@@ -158,14 +194,16 @@ export function universalIntentMessage(intent: UniversalDealIntent) {
     schemaHash: intent.schemaHash,
     parentDealId: intent.parentDealId,
     milestones: intent.milestones.map((m) => BigInt(m)),
-    referrer: intent.referrer
+    referrer: intent.referrer,
+    deliveryWindow: BigInt(intent.deliveryWindow ?? '0')
   };
 }
 
 /** On-chain dealId for a Universal intent — mirrors the v2 contract's
  *  deriveDealId (keccak256 of abi.encode of all fields, milestones as
- *  keccak256 of the packed array), with referrer appended — matches the
- *  contract's deriveDealId exactly (verified 2026-11-06). */
+ *  keccak256 of the packed array), with referrer and deliveryWindow
+ *  appended — matches the contract's deriveDealId exactly (verified
+ *  2026-11-06; V3 shape cross-checked 2026-12-25). */
 export function deriveUniversalDealId(intent: UniversalDealIntent): `0x${string}` {
   return keccak256(
     encodeAbiParameters(
@@ -179,7 +217,8 @@ export function deriveUniversalDealId(intent: UniversalDealIntent): `0x${string}
         { name: 'schemaHash', type: 'bytes32' },
         { name: 'parentDealId', type: 'bytes32' },
         { name: 'milestonesHash', type: 'bytes32' },
-        { name: 'referrer', type: 'address' }
+        { name: 'referrer', type: 'address' },
+        { name: 'deliveryWindow', type: 'uint64' }
       ],
       [
         intent.buyer,
@@ -196,7 +235,8 @@ export function deriveUniversalDealId(intent: UniversalDealIntent): `0x${string}
             intent.milestones.map((m) => BigInt(m))
           )
         ),
-        intent.referrer
+        intent.referrer,
+        BigInt(intent.deliveryWindow ?? '0')
       ]
     )
   );
@@ -232,6 +272,21 @@ export const MILESTONE_RELEASE_APPROVAL_TYPES = {
   ]
 } as const;
 
+// SplitReleaseApproval (audit fix 2026-12-25): the plain
+// ReleaseApproval binds ONLY the dealId — replaying one against
+// /release-split let whoever held a buyer's generic release approval
+// redirect the ENTIRE payout to arbitrary recipients/amounts. The
+// split approval additionally binds keccak256 hashes of the exact
+// recipients array and amounts array being paid, so an approval is
+// valid for one specific split and nothing else.
+export const SPLIT_RELEASE_APPROVAL_TYPES = {
+  SplitReleaseApproval: [
+    { name: 'dealId', type: 'bytes32' },
+    { name: 'recipientsHash', type: 'bytes32' },
+    { name: 'amountsHash', type: 'bytes32' }
+  ]
+} as const;
+
 export const DISPUTE_RAISE_TYPES = {
   DisputeRaise: [
     { name: 'dealId', type: 'bytes32' },
@@ -245,6 +300,28 @@ export function releaseApprovalMessage(onChainDealId: `0x${string}`) {
 
 export function milestoneReleaseApprovalMessage(onChainDealId: `0x${string}`, milestoneIndex: number | bigint) {
   return { dealId: onChainDealId, milestoneIndex: BigInt(milestoneIndex) };
+}
+
+/** Hash of the recipients array, as bound into SplitReleaseApproval. */
+export function splitRecipientsHash(recipients: string[]): `0x${string}` {
+  return keccak256(encodeAbiParameters([{ type: 'address[]' }], [recipients as `0x${string}`[]]));
+}
+
+/** Hash of the amounts array (atomic decimal strings), as bound into SplitReleaseApproval. */
+export function splitAmountsHash(amounts: string[]): `0x${string}` {
+  return keccak256(encodeAbiParameters([{ type: 'uint256[]' }], [amounts.map((a) => BigInt(a))]));
+}
+
+export function splitReleaseApprovalMessage(
+  onChainDealId: `0x${string}`,
+  recipients: string[],
+  amounts: string[]
+) {
+  return {
+    dealId: onChainDealId,
+    recipientsHash: splitRecipientsHash(recipients),
+    amountsHash: splitAmountsHash(amounts)
+  };
 }
 
 export function disputeRaiseMessage(onChainDealId: `0x${string}`, raiser: `0x${string}`) {
@@ -264,6 +341,7 @@ export function buildUniversalDealIntent(deal: {
   parentDealId?: string;
   milestones?: string[];
   referrer?: string | null;
+  deliveryWindow?: string;
   expiry?: string;
   nonce?: `0x${string}`;
 }): UniversalDealIntent {
@@ -281,6 +359,7 @@ export function buildUniversalDealIntent(deal: {
     schemaHash: (deal.schemaHash ?? ZERO_BYTES32) as `0x${string}`,
     parentDealId: (deal.parentDealId ?? ZERO_BYTES32) as `0x${string}`,
     milestones: deal.milestones ?? [deal.amountRaw],
-    referrer: (deal.referrer ?? ZERO_ADDRESS) as `0x${string}`
+    referrer: (deal.referrer ?? ZERO_ADDRESS) as `0x${string}`,
+    deliveryWindow: deal.deliveryWindow ?? '0'
   };
 }

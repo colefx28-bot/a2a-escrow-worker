@@ -165,6 +165,16 @@ function splitFee(fee: bigint, hasReferrer: boolean): { referrerShare: bigint; f
  * given, otherwise from `amount`. Pass the DEAL TOTAL as `tierAmount`
  * when quoting a milestone slice or a dispute remainder of a larger
  * deal — the fee is computed on `amount`, the rate comes from the total.
+ *
+ * VAULT VERSION (M4 fix, 2026-12-25): volume discounts, premium and
+ * the referrer split exist ONLY in the v2 vault
+ * (UniversalEscrowVault). The v1 vault (EscrowVault) implements the
+ * base schedule alone — its computeFee has no volume, premium or
+ * referrer inputs. Callers MUST pass vaultVersion 'v1' whenever the
+ * configured VAULT_ADDRESS is the v1 vault; the v2-only inputs are
+ * then ignored entirely, so a quote or revenue record can never
+ * diverge from what the v1 contract will actually charge. Default
+ * stays 'v2' for direct/unit use of the full schedule.
  */
 export function quoteFee(
   amount: string | bigint,
@@ -172,10 +182,16 @@ export function quoteFee(
   buyerVolume?: string | bigint,
   isPremium?: boolean,
   hasReferrer?: boolean,
-  tierAmount?: string | bigint
+  tierAmount?: string | bigint,
+  vaultVersion: 'v1' | 'v2' = 'v2'
 ): FeeQuote {
   const gross = toBigInt(amount as any);
   if (gross <= 0n) throw new Error('INVALID_AMOUNT_MUST_BE_POSITIVE');
+  if (vaultVersion === 'v1') {
+    isPremium = false;
+    buyerVolume = undefined;
+    hasReferrer = false;
+  }
   if (isPremium) {
     return { fee: '0', net: gross.toString(), referrerShare: '0', feeSinkShare: '0', bpsCharged: 0 };
   }

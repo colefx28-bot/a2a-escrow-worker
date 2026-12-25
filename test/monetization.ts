@@ -11,7 +11,7 @@ import { privateKeyToAccount, generatePrivateKey } from 'viem/accounts';
 import app from '../src/index';
 import { atomicToUsdc, quoteDisputeFee, quoteFee } from '../src/utils/fees';
 import { recordRevenue } from '../src/utils/revenue';
-import { deriveDealId } from '../src/utils/dealIntent';
+import { deriveDealId, splitReleaseApprovalMessage, SPLIT_RELEASE_APPROVAL_TYPES } from '../src/utils/dealIntent';
 
 const VAULT = '0xe088BF7A912D546fc250c74535E5Ee66d19b8F2d' as `0x${string}`;
 const USDC_SEPOLIA = '0x036CbD53842c5426634e7929541eC2318f3dCF7e' as `0x${string}`;
@@ -151,7 +151,8 @@ const DEAL_INTENT_TYPES = {
     { name: 'amount', type: 'uint256' },
     { name: 'nonce', type: 'bytes32' },
     { name: 'expiry', type: 'uint64' },
-    { name: 'mode', type: 'uint8' }
+    { name: 'mode', type: 'uint8' },
+    { name: 'deliveryWindow', type: 'uint64' }
   ]
 } as const;
 const ESCROW_DOMAIN = { name: 'A2AEscrowMonopolyEngine', version: '6', chainId: 84532, verifyingContract: VAULT } as const;
@@ -173,7 +174,8 @@ async function signIntent(signer: any, intent: any) {
       amount: BigInt(intent.amount),
       nonce: intent.nonce,
       expiry: BigInt(intent.expiry),
-      mode: intent.mode
+      mode: intent.mode,
+      deliveryWindow: BigInt(intent.deliveryWindow ?? '0')
     }
   });
 }
@@ -493,11 +495,21 @@ async function main() {
     eq(m.feeSchedule.instantMinimumFeeAtomic, '1000');
     eq(m.feeSchedule.heldMinimumFeeAtomic, '10000');
     eq(m.feeSchedule.dispute.bps, 100);
-    eq(m.volumeTiers.discount10kUsdcLifetimeBps, -50);
-    eq(m.volumeTiers.discount100kUsdcLifetimeBps, -100);
-    eq(m.volumeTiers.floorBps, 25);
-    eq(m.premium.feeBps, 0);
-    eq(m.referral.referrerShareOfFeeBps, 2000);
+    // M4 (2026-12-25): on the v1-configured default env the v2-only
+    // fee features must be advertised as UNAVAILABLE — the v1 vault
+    // charges the base schedule to everyone.
+    eq(m.volumeTiers.available, false);
+    eq(m.premium.available, false);
+    eq(m.referral.available, false);
+    // The same document served under a v2-vault env carries the full
+    // monetization blocks.
+    const r2 = await call('GET', '/.well-known/agent.json', { env: envV2Admin });
+    const m2 = r2.json.monetization;
+    eq(m2.volumeTiers.discount10kUsdcLifetimeBps, -50);
+    eq(m2.volumeTiers.discount100kUsdcLifetimeBps, -100);
+    eq(m2.volumeTiers.floorBps, 25);
+    eq(m2.premium.feeBps, 0);
+    eq(m2.referral.referrerShareOfFeeBps, 2000);
     eq(r.json.endpoints.feeQuote, 'GET /fees/quote');
     eq(r.json.endpoints.revenue, 'GET /revenue');
     eq(r.json.endpoints.revenueByDeal, 'GET /revenue/:dealId');
@@ -517,11 +529,20 @@ async function main() {
     eq(r.json.fees.instantMinimumFeeAtomic, '1000');
     eq(r.json.fees.heldMinimumFeeAtomic, '10000');
     eq(r.json.fees.disputeBps, 100);
-    eq(r.json.fees.volumeDiscount10kBps, 50);
-    eq(r.json.fees.volumeDiscount100kBps, 100);
-    eq(r.json.fees.volumeDiscountFloorBps, 25);
-    eq(r.json.fees.premiumBps, 0);
-    eq(r.json.fees.referrerShareOfFeeBps, 2000);
+    // M4: v1-configured env zeroes the v2-only fee fields.
+    eq(r.json.fees.volumeDiscount10kBps, 0);
+    eq(r.json.fees.volumeDiscount100kBps, 0);
+    eq(r.json.fees.volumeDiscountFloorBps, 0);
+    eq(r.json.fees.premiumBps, null);
+    eq(r.json.fees.referrerShareOfFeeBps, 0);
+    eq(r.json.fees.configuredVaultVersion, 'v1');
+    const r2 = await call('GET', '/registry', { env: envV2Admin });
+    eq(r2.json.fees.volumeDiscount10kBps, 50);
+    eq(r2.json.fees.volumeDiscount100kBps, 100);
+    eq(r2.json.fees.volumeDiscountFloorBps, 25);
+    eq(r2.json.fees.premiumBps, 0);
+    eq(r2.json.fees.referrerShareOfFeeBps, 2000);
+    eq(r2.json.fees.configuredVaultVersion, 'v2');
   });
 
   // --- HTTP: /fees/quote --------------------------------------------------
@@ -568,11 +589,16 @@ async function main() {
 
   await check('GET /fees/quote reflects KV-tracked volume discount', async () => {
     await mockKV.put(`volume:${volumeBuyer.address.toLowerCase()}`, '10000000000'); // 10k USDC
-    const r = await call('GET', `/fees/quote?amount=100000000&buyer=${volumeBuyer.address}`);
+    const r = await call('GET', `/fees/quote?amount=100000000&buyer=${volumeBuyer.address}`, { env: envV2Admin });
     eq(r.status, 200);
     eq(r.json.bpsCharged, 100);
     eq(r.json.feeUsdc, '1.000000');
     eq(r.json.buyerVolumeUsdc, '10000.000000');
+    // M4: the SAME buyer/volume under the v1-configured env quotes the
+    // base rate — the v1 vault has no volume discount to honor.
+    const r1 = await call('GET', `/fees/quote?amount=100000000&buyer=${volumeBuyer.address}`);
+    eq(r1.json.bpsCharged, 150);
+    eq(r1.json.feeUsdc, '1.500000');
   });
 
   // --- HTTP: premium admin ------------------------------------------------
@@ -587,31 +613,42 @@ async function main() {
   });
 
   await check('POST /admin/premium auth + validation, quote reflects premium', async () => {
-    const noSecret = await call('POST', '/admin/premium', { body: { buyer: premiumBuyer.address, premium: true } });
+    // Premium lives on the v2 vault: this whole flow runs on envV2Admin
+    // (M4 fix, 2026-12-25). The set/unset now also submit
+    // setPremiumAgent through the relayer (mock returns ok).
+    const noSecret = await call('POST', '/admin/premium', { body: { buyer: premiumBuyer.address, premium: true }, env: envV2Admin });
     eq(noSecret.status, 403);
     const wrongSecret = await call('POST', '/admin/premium', {
       body: { buyer: premiumBuyer.address, premium: true },
-      headers: { 'X-Admin-Secret': 'wrong' }
+      headers: { 'X-Admin-Secret': 'wrong' },
+      env: envV2Admin
     });
     eq(wrongSecret.status, 403);
     const badBuyer = await call('POST', '/admin/premium', {
       body: { buyer: '0x123', premium: true },
-      headers: { 'X-Admin-Secret': ADMIN_SECRET }
+      headers: { 'X-Admin-Secret': ADMIN_SECRET },
+      env: envV2Admin
     });
     eq(badBuyer.status, 400);
     const badFlag = await call('POST', '/admin/premium', {
       body: { buyer: premiumBuyer.address, premium: 'yes' },
-      headers: { 'X-Admin-Secret': ADMIN_SECRET }
+      headers: { 'X-Admin-Secret': ADMIN_SECRET },
+      env: envV2Admin
     });
     eq(badFlag.status, 400);
 
+    const relayerBefore = relayerCalls.length;
     const set = await call('POST', '/admin/premium', {
       body: { buyer: premiumBuyer.address, premium: true },
-      headers: { 'X-Admin-Secret': ADMIN_SECRET }
+      headers: { 'X-Admin-Secret': ADMIN_SECRET },
+      env: envV2Admin
     });
     eq(set.status, 200);
     eq(set.json.premium, true);
-    const q = await call('GET', `/fees/quote?amount=100000000&buyer=${premiumBuyer.address}`);
+    // The flag went ON-CHAIN via the relayer, not just into KV.
+    eq(relayerCalls.length, relayerBefore + 1);
+    eq(relayerCalls[relayerCalls.length - 1].fn, 'setPremiumAgent');
+    const q = await call('GET', `/fees/quote?amount=100000000&buyer=${premiumBuyer.address}`, { env: envV2Admin });
     eq(q.json.premium, true);
     eq(q.json.bpsCharged, 0);
     eq(q.json.feeUsdc, '0.000000');
@@ -619,12 +656,23 @@ async function main() {
 
     const unset = await call('POST', '/admin/premium', {
       body: { buyer: premiumBuyer.address, premium: false },
-      headers: { 'X-Admin-Secret': ADMIN_SECRET }
+      headers: { 'X-Admin-Secret': ADMIN_SECRET },
+      env: envV2Admin
     });
     eq(unset.json.premium, false);
-    const q2 = await call('GET', `/fees/quote?amount=100000000&buyer=${premiumBuyer.address}`);
+    const q2 = await call('GET', `/fees/quote?amount=100000000&buyer=${premiumBuyer.address}`, { env: envV2Admin });
     eq(q2.json.premium, false);
     eq(q2.json.bpsCharged, 150);
+  });
+
+  await check('POST /admin/premium on v1 vault -> 501, no KV flag written', async () => {
+    const r = await call('POST', '/admin/premium', {
+      body: { buyer: premiumBuyer.address, premium: true },
+      headers: { 'X-Admin-Secret': ADMIN_SECRET }
+    });
+    eq(r.status, 501);
+    eq(r.json.error, 'PREMIUM_NOT_SUPPORTED_ON_V1_VAULT');
+    eq(await mockKV.get(`premium:${premiumBuyer.address.toLowerCase()}`), '0');
   });
 
   // --- POST /deals: fee quote + referrer ----------------------------------
@@ -640,13 +688,30 @@ async function main() {
     eq(r.json.bpsCharged, 150);
     eq(r.json.feeQuote.feeRaw, '30000');
     eq(r.json.feeQuote.netRaw, '1970000');
-    eq(r.json.feeQuote.referrerShareRaw, '6000');
-    eq(r.json.feeQuote.feeSinkShareRaw, '24000');
+    // M4: default env is the v1 vault — it has NO referrer split, so
+    // the quote must show the full fee to the sink even though the
+    // referrer is recorded on the deal.
+    eq(r.json.feeQuote.referrerShareRaw, '0');
+    eq(r.json.feeQuote.feeSinkShareRaw, '30000');
     eq(r.json.referrer, referrer.address.toLowerCase());
     const g = await call('GET', `/deals/${r.json.dealId}`);
     eq(g.json.deal.referrer, referrer.address.toLowerCase());
     (globalThis as any).__refDealId = r.json.dealId;
+
+    // Under a v2-vault env the same creation quotes the 80/20 split.
+    const r2 = await call('POST', '/deals', {
+      body: {
+        payer: buyer.address, payee: seller.address, amountRaw: '2000000',
+        expectedSchema: SCHEMA, taskType: 'code-review', referrer: referrer.address
+      },
+      env: envV2Admin
+    });
+    eq(r2.status, 200);
+    eq(r2.json.feeQuote.referrerShareRaw, '6000');
+    eq(r2.json.feeQuote.feeSinkShareRaw, '24000');
+    (globalThis as any).__refDealIdV2 = r2.json.dealId;
   });
+
 
   await check('POST /deals invalid referrer -> 400', async () => {
     const r = await call('POST', '/deals', {
@@ -661,15 +726,39 @@ async function main() {
 
   // --- Instant settle: referrer 80/20 revenue record ----------------------
   await check('instant settle records revenue with 80/20 referrer split', async () => {
-    const dealId = (globalThis as any).__refDealId;
+    // Full v2 flow (M4): deal created under envV2Admin above, settled
+    // under the same env with an intent signed for the v2 domain.
+    const dealId = (globalThis as any).__refDealIdV2;
     const before = relayerCalls.length;
-    const r = await settleInstant(dealId, '2000000', buyer, { referrer: referrer.address });
+    const intent = {
+      buyer: buyer.address.toLowerCase(),
+      provider: seller.address.toLowerCase(),
+      amount: '2000000', nonce: randomNonce(),
+      expiry: String(now() + 3600),
+      mode: 0,
+      deliveryWindow: '0',
+      referrer: referrer.address.toLowerCase()
+    };
+    const sig = await buyer.signTypedData({
+      domain: ESCROW_DOMAIN_V2,
+      types: DEAL_INTENT_TYPES,
+      primaryType: 'DealIntent',
+      message: {
+        buyer: intent.buyer as `0x${string}`, provider: intent.provider as `0x${string}`,
+        amount: BigInt(intent.amount), nonce: intent.nonce as `0x${string}`,
+        expiry: BigInt(intent.expiry), mode: intent.mode, deliveryWindow: 0n
+      }
+    });
+    const r = await call('POST', '/v2/x402/settle', {
+      body: { dealId, intent, signature: sig, deliverablePayload: { taskStatus: 'COMPLETED' } },
+      env: envV2Admin
+    });
     eq(r.status, 200);
     eq(r.json.x402Status, 'SETTLED');
     eq(r.json.fee.feeRaw, '30000');
     eq(relayerCalls.length, before + 1);
 
-    const rev = await call('GET', `/revenue/${dealId}`);
+    const rev = await call('GET', `/revenue/${dealId}`, { env: envV2Admin });
     eq(rev.status, 200);
     eq(rev.json.feeRaw, '30000');
     eq(rev.json.referrerShare, '6000');
@@ -791,6 +880,55 @@ async function main() {
     eq(s.status, 501);
     const rev = await call('GET', `/revenue/${dealId}`);
     eq(rev.status, 404, 'a 501 must not record revenue');
+  });
+
+  await check('release-split on v2 requires SplitReleaseApproval bound to recipients+amounts', async () => {
+    // Audit fix 2026-12-25: a plain ReleaseApproval (dealId only) must
+    // NOT authorize a split — it doesn't bind the payout.
+    const deal = await seedFundedHeldDeal({ taskType: 'split-auth' });
+    const recipients = [seller.address.toLowerCase(), other.address.toLowerCase()];
+    const amounts = ['20000000', '10000000'];
+
+    const plainSig = await buyer.signTypedData({
+      domain: ESCROW_DOMAIN_V2,
+      types: RELEASE_APPROVAL_TYPES,
+      primaryType: 'ReleaseApproval',
+      message: { dealId: deal.onChainDealId as `0x${string}` }
+    });
+    const replayed = await call('POST', `/deals/${deal.dealId}/release-split`, {
+      body: { recipients, amounts, deliverablePayload: { taskStatus: 'DONE' }, releaseSignature: plainSig },
+      env: envV2Admin
+    });
+    eq(replayed.status, 403);
+    eq(replayed.json.error, 'RELEASE_BUYER_SIGNATURE_INVALID');
+
+    // A SplitReleaseApproval for DIFFERENT amounts must not verify either.
+    const wrongAmountsSig = await buyer.signTypedData({
+      domain: ESCROW_DOMAIN_V2,
+      types: SPLIT_RELEASE_APPROVAL_TYPES,
+      primaryType: 'SplitReleaseApproval',
+      message: splitReleaseApprovalMessage(deal.onChainDealId as `0x${string}`, recipients, ['10000000', '20000000'])
+    });
+    const wrongAmounts = await call('POST', `/deals/${deal.dealId}/release-split`, {
+      body: { recipients, amounts, deliverablePayload: { taskStatus: 'DONE' }, releaseSignature: wrongAmountsSig },
+      env: envV2Admin
+    });
+    eq(wrongAmounts.status, 403);
+
+    // The exact split signed -> releases.
+    const splitSig = await buyer.signTypedData({
+      domain: ESCROW_DOMAIN_V2,
+      types: SPLIT_RELEASE_APPROVAL_TYPES,
+      primaryType: 'SplitReleaseApproval',
+      message: splitReleaseApprovalMessage(deal.onChainDealId as `0x${string}`, recipients, amounts)
+    });
+    const ok = await call('POST', `/deals/${deal.dealId}/release-split`, {
+      body: { recipients, amounts, deliverablePayload: { taskStatus: 'DONE' }, releaseSignature: splitSig },
+      env: envV2Admin
+    });
+    eq(ok.status, 200);
+    eq(ok.json.status, 'SPLIT_RELEASED');
+    eq(relayerCalls[relayerCalls.length - 1].fn, 'releaseSplit');
   });
 
   // --- Dispute vs refund ---------------------------------------------------

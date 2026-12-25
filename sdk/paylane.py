@@ -146,19 +146,32 @@ def compute_dispute_fee(amount_raw, has_referrer=False):
             "fee_sink_share": str(fee - referrer_share), "bps_charged": 100}
 
 
+def _nonce_bytes(nonce):
+    """Nonce as raw bytes, validated to exactly 32 bytes (audit fix
+    2026-12-25): the TS side enforces HEX32; a short/long nonce here
+    previously produced a silently wrong deal id."""
+    raw = bytes.fromhex(nonce[2:] if nonce.startswith("0x") else nonce)
+    if len(raw) != 32:
+        raise ValueError(f"nonce must be 32 bytes, got {len(raw)}")
+    return raw
+
+
 def derive_deal_id(intent):
-    """On-chain deal id: keccak256(abi.encode(buyer, provider, amount, nonce, expiry, mode)).
+    """On-chain deal id: keccak256(abi.encode(buyer, provider, amount, nonce, expiry, mode, deliveryWindow)).
 
     mode (2026-12-24) is part of the signed DealIntent: 0 = instant,
-    1 = held. See worker src/utils/dealIntent.ts.
+    1 = held. deliveryWindow (2026-12-25) is the signed delivery window
+    in seconds, counted from funding; absent = 0 (the vault's 1h floor).
+    See worker src/utils/dealIntent.ts.
     """
     encoded = b"".join([
         bytes.fromhex(intent["buyer"][2:].rjust(64, "0")),
         bytes.fromhex(intent["provider"][2:].rjust(64, "0")),
         int(intent["amount"]).to_bytes(32, "big"),
-        bytes.fromhex(intent["nonce"][2:]),
+        _nonce_bytes(intent["nonce"]),
         int(intent["expiry"]).to_bytes(32, "big"),
         int(intent["mode"]).to_bytes(32, "big"),
+        int(intent.get("deliveryWindow") or 0).to_bytes(32, "big"),
     ])
     return "0x" + keccak_256(encoded).hex()
 
@@ -253,6 +266,10 @@ class PaylaneClient:
             # taken from the deal's mode. The vault rejects a signature
             # used on the wrong path.
             "mode": 1 if deal.get("mode") == "held" else 0,
+            # Signed delivery window (2026-12-25): seconds, counted
+            # from funding. Taken from the deal's deliveryWindowSeconds
+            # when present; "0" = the vault's 1h floor.
+            "deliveryWindow": str(deal.get("deliveryWindowSeconds") or 0),
         }
         # Carried in the intent object (Universal v2 shape); NOT part of the
         # v1 signed struct. See worker src/utils/dealIntent.ts.
@@ -291,7 +308,8 @@ class PaylaneClient:
                 {"name": "amount", "type": "uint256"},
                 {"name": "nonce", "type": "bytes32"},
                 {"name": "expiry", "type": "uint64"},
-                {"name": "mode", "type": "uint8"}]},
+                {"name": "mode", "type": "uint8"},
+                {"name": "deliveryWindow", "type": "uint64"}]},
             "primaryType": "DealIntent",
             "message": {
                 "buyer": intent["buyer"],
@@ -300,10 +318,16 @@ class PaylaneClient:
                 "nonce": intent["nonce"],
                 "expiry": int(intent["expiry"]),
                 "mode": int(intent["mode"]),
+                "deliveryWindow": int(intent.get("deliveryWindow") or 0),
             },
         }
         encoded = encode_typed_data(full_message=typed_data)
-        return Account.sign_message(encoded, private_key=private_key).signature.hex()
+        sig = Account.sign_message(encoded, private_key=private_key).signature.hex()
+        # Normalize to 0x-prefixed like _sign_typed_data does (audit fix
+        # 2026-12-25): the worker's settle endpoint requires
+        # /^0x[a-fA-F0-9]+$/ and some eth_account/hexbytes versions
+        # return an unprefixed .hex().
+        return sig if sig.startswith("0x") else "0x" + sig
 
     def _sign_typed_data(self, private_key, primary_type, types, message):
         """Generic EIP-712 sign under the vault escrow domain (same
@@ -332,9 +356,10 @@ class PaylaneClient:
 
     def sign_release_approval(self, on_chain_deal_id, private_key):
         """Buyer's EIP-712 ReleaseApproval over the ON-CHAIN deal id.
-        Required by release()/release_split() since the H1 fix
-        (2026-12-24): a schema-valid deliverable alone no longer
-        releases, so the provider cannot release its own deal."""
+        Required by release() since the H1 fix (2026-12-24): a
+        schema-valid deliverable alone no longer releases, so the
+        provider cannot release its own deal. release_split() takes
+        sign_split_release_approval() instead (2026-12-25)."""
         return self._sign_typed_data(
             private_key, "ReleaseApproval",
             {"ReleaseApproval": [{"name": "dealId", "type": "bytes32"}]},
@@ -349,6 +374,37 @@ class PaylaneClient:
                 {"name": "dealId", "type": "bytes32"},
                 {"name": "milestoneIndex", "type": "uint256"}]},
             {"dealId": on_chain_deal_id, "milestoneIndex": int(milestone_index)})
+
+    def sign_split_release_approval(self, on_chain_deal_id, recipients,
+                                    amounts, private_key):
+        """Buyer's SplitReleaseApproval for ONE specific split payout.
+
+        Required by release_split() since the 2026-12-25 audit: the
+        signature binds keccak256(abi.encode(recipients)) and
+        keccak256(abi.encode(amounts)), so a plain ReleaseApproval can
+        no longer be replayed to redirect a split to other recipients.
+        Hash computation mirrors worker src/utils/dealIntent.ts
+        (encodeAbiParameters of a single dynamic array = offset word +
+        length + elements)."""
+        recipients_hash = "0x" + keccak_256(
+            (32).to_bytes(32, "big")
+            + len(recipients).to_bytes(32, "big")
+            + b"".join(bytes.fromhex(r[2:].rjust(64, "0")) for r in recipients)
+        ).hex()
+        amounts_hash = "0x" + keccak_256(
+            (32).to_bytes(32, "big")
+            + len(amounts).to_bytes(32, "big")
+            + b"".join(int(a).to_bytes(32, "big") for a in amounts)
+        ).hex()
+        return self._sign_typed_data(
+            private_key, "SplitReleaseApproval",
+            {"SplitReleaseApproval": [
+                {"name": "dealId", "type": "bytes32"},
+                {"name": "recipientsHash", "type": "bytes32"},
+                {"name": "amountsHash", "type": "bytes32"}]},
+            {"dealId": on_chain_deal_id,
+             "recipientsHash": recipients_hash,
+             "amountsHash": amounts_hash})
 
     def sign_dispute_raise(self, on_chain_deal_id, private_key):
         """A deal party's EIP-712 DisputeRaise (raiser = the signer's

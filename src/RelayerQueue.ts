@@ -1,4 +1,4 @@
-import { createWalletClient, createPublicClient, http, Address } from 'viem';
+import { createWalletClient, createPublicClient, http, Address, encodeFunctionData } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 import { base, baseSepolia } from 'viem/chains';
 import { RelayerRequest } from './types';
@@ -6,6 +6,8 @@ import { RelayerRequest } from './types';
 interface Env {
   RELAYER_PRIVATE_KEY: `0x${string}`;
   VAULT_ADDRESS: Address;
+  BASE_RPC_URL?: string;
+  RELAYER_ALLOW_MAINNET?: string;
 }
 
 // v1 vault ABI — verified against repo/src/EscrowVault.sol.
@@ -15,14 +17,17 @@ interface Env {
 //   so every relayer settlement reverted / failed ABI encoding.
 // AFTER: fundAndSettle/fund take (DealIntent tuple, bytes signature) where
 //   DealIntent = (address buyer, address provider, uint256 amount,
-//                 bytes32 nonce, uint64 expiry, uint8 mode).
+//                 bytes32 nonce, uint64 expiry, uint8 mode,
+//                 uint64 deliveryWindow).
 //   mode (2026-12-24, it44 fix 1) is part of the signed struct:
 //   0 = instant (fundAndSettle), 1 = held (fund); the updated vault
-//   rejects a signature used on the wrong path. The LIVE Sepolia vault
-//   still has the 5-field tuple — this ABI matches the updated branch
-//   contract and goes live with its deployment.
+//   rejects a signature used on the wrong path. deliveryWindow
+//   (2026-12-25, it44 round 2) is the signed delivery window in
+//   seconds, counted from funding. The LIVE Sepolia vault still has
+//   the 5-field tuple — this ABI matches the updated branch contract
+//   and goes live with its deployment.
 // release/refund take the DERIVED on-chain dealId
-//   keccak256(abi.encode(buyer, provider, amount, nonce, expiry, mode)).
+//   keccak256(abi.encode(buyer, provider, amount, nonce, expiry, mode, deliveryWindow)).
 // releaseMilestone/releaseSplit are v2-vault functions: the ABI entries are
 // here so the queue can forward them once VAULT_ADDRESS points at a v2
 // vault; the HTTP layer 501s them while the v1 vault is configured.
@@ -40,7 +45,8 @@ const VAULT_ABI = [
           { name: 'amount', type: 'uint256' },
           { name: 'nonce', type: 'bytes32' },
           { name: 'expiry', type: 'uint64' },
-          { name: 'mode', type: 'uint8' }
+          { name: 'mode', type: 'uint8' },
+          { name: 'deliveryWindow', type: 'uint64' }
         ]
       },
       { name: 'signature', type: 'bytes' }
@@ -61,7 +67,8 @@ const VAULT_ABI = [
           { name: 'amount', type: 'uint256' },
           { name: 'nonce', type: 'bytes32' },
           { name: 'expiry', type: 'uint64' },
-          { name: 'mode', type: 'uint8' }
+          { name: 'mode', type: 'uint8' },
+          { name: 'deliveryWindow', type: 'uint64' }
         ]
       },
       { name: 'signature', type: 'bytes' }
@@ -124,18 +131,45 @@ const VAULT_ABI = [
     ],
     outputs: [],
     stateMutability: 'nonpayable'
+  },
+  {
+    // v2 vault only (M4 fix, 2026-12-25): POST /admin/premium submits
+    // this so the on-chain premium flag and the worker KV flag agree.
+    type: 'function',
+    name: 'setPremiumAgent',
+    inputs: [
+      { name: 'agent', type: 'address' },
+      { name: 'flag', type: 'bool' }
+    ],
+    outputs: [],
+    stateMutability: 'nonpayable'
   }
 ] as const;
 
-// The live vault is on Base Sepolia; the old code hardcoded Base mainnet
-// chain + mainnet.base.org, so even a correctly-shaped call would have
-// been sent to the wrong chain. Pick the chain from the vault address.
+// Chain selection (audit fix 2026-12-25 — FAIL CLOSED). The old code
+// routed by exclusion: the one hardcoded Sepolia v1 address meant
+// Sepolia, and EVERY other address — a typo, a redeployed Sepolia
+// vault, the v2 Sepolia vault — silently meant Base MAINNET with the
+// relayer's real key. The bytecode check below only refused when the
+// address had no code on mainnet, which a same-address contract on
+// both chains (or any unrelated mainnet contract) defeats. Now:
+// known Sepolia vaults route to Sepolia; mainnet requires the
+// explicit RELAYER_ALLOW_MAINNET=1 opt-in (set only by the mainnet
+// launch configuration); anything else refuses every submission.
 export const V1_SEPOLIA_VAULT = '0xe088bf7a912d546fc250c74535e5ee66d19b8f2d';
+export const V2_SEPOLIA_VAULT = '0xb9c9b3cd1964d2c91b74b31b151514dc14bcebb9';
 
-function chainForVault(vaultAddress: Address) {
-  return vaultAddress.toLowerCase() === V1_SEPOLIA_VAULT
-    ? { chain: baseSepolia, rpc: 'https://sepolia.base.org' }
-    : { chain: base, rpc: 'https://mainnet.base.org' };
+function chainForVault(vaultAddress: Address, env: Env) {
+  const v = vaultAddress.toLowerCase();
+  if (v === V1_SEPOLIA_VAULT || v === V2_SEPOLIA_VAULT) {
+    return { chain: baseSepolia, rpc: 'https://sepolia.base.org' };
+  }
+  if (env.RELAYER_ALLOW_MAINNET === '1') {
+    return { chain: base, rpc: env.BASE_RPC_URL ?? 'https://mainnet.base.org' };
+  }
+  throw new Error(
+    `UNKNOWN_VAULT_CHAIN: VAULT_ADDRESS ${vaultAddress} is not a known Sepolia vault and RELAYER_ALLOW_MAINNET is not set — refusing to guess a chain for the relayer key.`
+  );
 }
 
 export class RelayerQueue implements DurableObject {
@@ -144,12 +178,29 @@ export class RelayerQueue implements DurableObject {
   private walletClient;
   private publicClient;
   private cachedNonce: number | null = null;
+  private configError: string | null = null;
 
   constructor(private state: DurableObjectState, private env: Env) {
     this.account = privateKeyToAccount(env.RELAYER_PRIVATE_KEY);
-    const { chain, rpc } = chainForVault(env.VAULT_ADDRESS);
-    this.publicClient = createPublicClient({ chain, transport: http(rpc) });
-    this.walletClient = createWalletClient({ account: this.account, chain, transport: http(rpc) });
+    try {
+      const { chain, rpc } = chainForVault(env.VAULT_ADDRESS, env);
+      this.publicClient = createPublicClient({ chain, transport: http(rpc) });
+      this.walletClient = createWalletClient({ account: this.account, chain, transport: http(rpc) });
+    } catch (err: any) {
+      // Fail closed: keep the DO alive so submissions get a clean,
+      // explicit refusal instead of an opaque constructor crash.
+      this.configError = err.message;
+      this.publicClient = createPublicClient({ chain: baseSepolia, transport: http('https://sepolia.base.org') });
+      this.walletClient = createWalletClient({ account: this.account, chain: baseSepolia, transport: http('https://sepolia.base.org') });
+    }
+    // Persist the nonce across DO eviction (audit fix 2026-12-25):
+    // memory-only state meant an evicted instance re-read the pending
+    // count — usually right, but the storage copy makes the resume
+    // deterministic and survives hibernation.
+    this.state.blockConcurrencyWhile(async () => {
+      const stored = await this.state.storage.get<number>('cachedNonce');
+      if (typeof stored === 'number') this.cachedNonce = stored;
+    });
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -168,7 +219,8 @@ export class RelayerQueue implements DurableObject {
             amount: BigInt(i.amount),
             nonce: i.nonce,
             expiry: BigInt(i.expiry),
-            mode: i.mode
+            mode: i.mode,
+            deliveryWindow: BigInt(i.deliveryWindow ?? '0')
           },
           req.params.signature
         ];
@@ -182,7 +234,8 @@ export class RelayerQueue implements DurableObject {
             amount: BigInt(i.amount),
             nonce: i.nonce,
             expiry: BigInt(i.expiry),
-            mode: i.mode
+            mode: i.mode,
+            deliveryWindow: BigInt(i.deliveryWindow ?? '0')
           },
           req.params.signature
         ];
@@ -203,11 +256,19 @@ export class RelayerQueue implements DurableObject {
           req.params.recipients,
           req.params.amounts.map((a) => BigInt(a))
         ];
+      case 'setPremiumAgent':
+        return [req.params.buyer, req.params.premium];
     }
   }
 
   private async handle(request: Request): Promise<Response> {
     try {
+      if (this.configError) {
+        return new Response(
+          JSON.stringify({ ok: false, error: 'RELAYER_MISCONFIGURED', detail: this.configError }),
+          { status: 500 }
+        );
+      }
       const req = (await request.json()) as RelayerRequest;
       const args = this.buildArgs(req);
 
@@ -223,11 +284,11 @@ export class RelayerQueue implements DurableObject {
       // relayer is pointed at. A contract call to an address with no code
       // SUCCEEDS on-chain (it is just a call to an EOA), so without this
       // check a chain/vault misconfiguration — e.g. VAULT_ADDRESS set to a
-      // vault that lives on the OTHER chain, which chainForVault() would
-      // silently route by address comparison — would make the relayer
+      // vault that lives on the OTHER chain — would make the relayer
       // report ok:true for fund/settle calls that never touched a vault,
       // and the worker would mark deals funded/released and record
-      // revenue for settlements that never happened. (2026-12-23)
+      // revenue for settlements that never happened. (2026-12-23;
+      // chainForVault itself now also fails closed — see above.)
       const vaultCode = await this.publicClient.getBytecode({ address: this.env.VAULT_ADDRESS });
       if (!vaultCode || vaultCode === '0x') {
         return new Response(
@@ -255,6 +316,7 @@ export class RelayerQueue implements DurableObject {
       });
 
       this.cachedNonce = nonce + 1;
+      await this.state.storage.put('cachedNonce', nonce + 1);
 
       const receipt = await this.publicClient
         .waitForTransactionReceipt({
@@ -271,6 +333,15 @@ export class RelayerQueue implements DurableObject {
         });
 
       if (receipt === null) {
+        // Confirmation unknown (audit fix 2026-12-25): do NOT keep the
+        // incremented nonce cached. If the tx was actually dropped,
+        // the next submission would carry nonce+1 and stall behind
+        // the gap indefinitely. Resync from the pending count on the
+        // next call instead: a still-pending tx is counted there (so
+        // the next nonce steps over it), and a dropped tx's nonce is
+        // correctly reused.
+        this.cachedNonce = null;
+        await this.state.storage.delete('cachedNonce');
         return new Response(
           JSON.stringify({ ok: false, txHash, nonce, error: 'CONFIRMATION_TIMEOUT_PENDING_UNKNOWN' }),
           { status: 202 }
@@ -278,8 +349,32 @@ export class RelayerQueue implements DurableObject {
       }
 
       if (receipt.status !== 'success') {
+        // Decode the revert reason with an eth_call replay so callers
+        // can distinguish NOT_EXPIRED / NOT_HELD / DEAL_EXISTS instead
+        // of guessing from a collapsed code (audit fix 2026-12-25).
+        // Best-effort: state may have moved since the reverted tx, so
+        // the reason is advisory; the bare code remains the fallback
+        // and stays a prefix of the enriched error string, so existing
+        // `error.includes('TX_REVERTED_ON_CHAIN')` checks still match.
+        let reason: string | undefined;
+        try {
+          await this.publicClient.call({
+            account: this.account.address,
+            to: this.env.VAULT_ADDRESS,
+            data: encodeFunctionData({ abi: VAULT_ABI, functionName: req.fn, args: args as any })
+          });
+        } catch (callErr: any) {
+          const msg = String(callErr?.message ?? '');
+          const m = msg.match(/reverted with the following reason:\s*\n?\s*([A-Za-z_][A-Za-z0-9_]*)/)
+            ?? msg.match(/\b([A-Z][A-Z_]{3,})\b/);
+          reason = m?.[1];
+        }
         return new Response(
-          JSON.stringify({ ok: false, txHash, error: 'TX_REVERTED_ON_CHAIN' }),
+          JSON.stringify({
+            ok: false,
+            txHash,
+            error: reason ? `TX_REVERTED_ON_CHAIN:${reason}` : 'TX_REVERTED_ON_CHAIN'
+          }),
           { status: 200 }
         );
       }
@@ -287,6 +382,7 @@ export class RelayerQueue implements DurableObject {
       return new Response(JSON.stringify({ ok: true, txHash, nonce }), { status: 200 });
     } catch (err: any) {
       this.cachedNonce = null;
+      await this.state.storage.delete('cachedNonce');
       return new Response(JSON.stringify({ ok: false, error: err.message }), { status: 500 });
     }
   }

@@ -177,7 +177,8 @@ def create_deal(payer: str, payee: str, expected_schema: dict,
                 schema_hash: str | None = None,
                 parent_deal_id: str | None = None,
                 milestones: list[str] | None = None,
-                referrer: str | None = None) -> dict:
+                referrer: str | None = None,
+                mode: str | None = None) -> dict:
     """Create (pre-register) a Paylane escrow deal. POST /deals.
 
     payer = buyer address (the signer), payee = provider address (gets paid).
@@ -185,6 +186,9 @@ def create_deal(payer: str, payee: str, expected_schema: dict,
     amount_usdc (e.g. 2.5). Under 25 USDC the deal is "instant" (deliverable
     is schema-validated before funds move); 25 USDC and up is "held"
     (on-chain hold, release or full refund after expiry).
+    mode (optional) = "instant" | "held": overrides the amount-based
+    default — "held" is honored at ANY amount (parity with the TS/Python
+    SDKs; added 2026-12-25).
     expected_schema is the JSON Schema the provider's deliverable must
     satisfy; schemas that accept anything are rejected by the worker.
 
@@ -213,6 +217,8 @@ def create_deal(payer: str, payee: str, expected_schema: dict,
         body["milestones"] = milestones
     if referrer is not None:
         body["referrer"] = referrer
+    if mode is not None:
+        body["mode"] = mode
     return _req("/deals", method="POST", body=body)
 
 
@@ -241,7 +247,11 @@ def settle_deal(deal_id: str, signature: str,
     nothing is submitted on-chain). For held deals the settle funds the
     vault and the deliverable goes to release_deal instead.
     intent (optional) = the DealIntent object, passed through for SDK
-    compatibility.
+    compatibility. The intent the buyer signs includes `deliveryWindow`
+    (seconds, counted from funding; 0 = the vault's 1-hour floor) — it
+    is part of the signed struct, so a custom delivery window is chosen
+    by the buyer at signing time and must match between the signed
+    typed data and the intent passed here.
     Returns x402Status SETTLED | FUNDED_PENDING_RELEASE | PENDING_CONFIRMATION
     with txHash and explorerUrl."""
     payment_payload = {"signature": signature}

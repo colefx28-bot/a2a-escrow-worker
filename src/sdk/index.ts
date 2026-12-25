@@ -22,11 +22,13 @@ import {
   DISPUTE_RAISE_TYPES,
   MILESTONE_RELEASE_APPROVAL_TYPES,
   RELEASE_APPROVAL_TYPES,
+  SPLIT_RELEASE_APPROVAL_TYPES,
   deriveDealId,
   disputeRaiseMessage,
   escrowDomain,
   milestoneReleaseApprovalMessage,
-  releaseApprovalMessage
+  releaseApprovalMessage,
+  splitReleaseApprovalMessage
 } from '../utils/dealIntent';
 import { quoteFee } from '../utils/fees';
 
@@ -55,6 +57,10 @@ export interface CreateDealParams {
   parentDealId?: `0x${string}`;
   milestones?: string[];
   referrer?: `0x${string}`;
+  /** Signed delivery window in seconds, counted from funding
+   *  (2026-12-25). Carried into the DealIntent the buyer signs.
+   *  Omitted = "0" = the vault's 1h MIN_DELIVERY_WINDOW floor. */
+  deliveryWindowSeconds?: number;
 }
 
 export interface Deal {
@@ -157,7 +163,7 @@ export class PaylaneClient {
    *  part of the v1 signed struct. */
   buildDealIntent(
     deal: Deal,
-    opts?: { nonce?: `0x${string}`; expiry?: number }
+    opts?: { nonce?: `0x${string}`; expiry?: number; deliveryWindow?: number | string }
   ): DealIntent {
     const now = Math.floor(Date.now() / 1000);
     // Default the intent expiry to the deal's own expiry (the worker's
@@ -171,6 +177,10 @@ export class PaylaneClient {
       nonce: opts?.nonce ?? this.randomNonce(),
       expiry: String(opts?.expiry ?? (deal as any).expiresAt ?? now + 3600),
       mode: deal.mode === 'held' ? 1 : 0,
+      // Signed delivery window (2026-12-25): seconds from funding.
+      // Falls back to the deal's own deliveryWindowSeconds, then "0"
+      // (the vault's MIN_DELIVERY_WINDOW floor).
+      deliveryWindow: String(opts?.deliveryWindow ?? (deal as any).deliveryWindowSeconds ?? '0'),
       ...(deal.referrer ? { referrer: deal.referrer as `0x${string}` } : {})
     };
   }
@@ -187,7 +197,8 @@ export class PaylaneClient {
         amount: BigInt(intent.amount),
         nonce: intent.nonce,
         expiry: BigInt(intent.expiry),
-        mode: intent.mode
+        mode: intent.mode,
+        deliveryWindow: BigInt(intent.deliveryWindow ?? '0')
       }
     });
   }
@@ -206,7 +217,8 @@ export class PaylaneClient {
           amount: BigInt(intent.amount),
           nonce: intent.nonce,
           expiry: BigInt(intent.expiry),
-          mode: intent.mode
+          mode: intent.mode,
+          deliveryWindow: BigInt(intent.deliveryWindow ?? '0')
         },
         signature
       });
@@ -254,6 +266,24 @@ export class PaylaneClient {
       types: MILESTONE_RELEASE_APPROVAL_TYPES,
       primaryType: 'MilestoneReleaseApproval',
       message: milestoneReleaseApprovalMessage(onChainDealId, milestoneIndex)
+    });
+  }
+
+  /** Sign a SplitReleaseApproval: the buyer's approval of ONE specific
+   *  split payout (recipients + amounts are hash-bound into the
+   *  signature; required by release-split since the 2026-12-25 audit —
+   *  a plain ReleaseApproval is not accepted there). */
+  async signSplitReleaseApproval(
+    account: PrivateKeyAccount,
+    onChainDealId: `0x${string}`,
+    recipients: `0x${string}`[],
+    amounts: string[]
+  ): Promise<`0x${string}`> {
+    return account.signTypedData({
+      domain: escrowDomain(this.chainId, this.vaultAddress),
+      types: SPLIT_RELEASE_APPROVAL_TYPES,
+      primaryType: 'SplitReleaseApproval',
+      message: splitReleaseApprovalMessage(onChainDealId, recipients, amounts)
     });
   }
 
