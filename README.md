@@ -1,6 +1,6 @@
 # Paylane worker — a2a-escrow-worker (`7.1.0-monetized`, branch `main`)
 
-**Paylane is the flagship product** — the face of the work, ahead of CAST, FieldTradr, and TheTrades (separate products, not part of Paylane). Website: https://paylane-site.colefx28.workers.dev (pay-lane.com pending DNS). Dashboard: https://a2a-escrow-worker.colefarrar70.workers.dev/dashboard. Discovery: `GET /.well-known/agent.json` on the worker. Operator: Low Level Logic Labs.
+**Paylane is the flagship product** — the face of the work, ahead of CAST, FieldTradr, and TheTrades (separate products, not part of Paylane). Website: https://pay-lane.com. Dashboard: https://a2a-escrow-worker.colefarrar70.workers.dev/dashboard. Discovery: `GET /.well-known/agent.json` on the worker. Operator: Low Level Logic Labs.
 
 Cloudflare Worker (Hono) fronting the Paylane escrow vaults: deal creation,
 schema-gated settlement, standard x402 pay/settle, discovery, revenue
