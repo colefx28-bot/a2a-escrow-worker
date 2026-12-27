@@ -164,7 +164,7 @@ app.get('/.well-known/agent.json', (c) => {
         ? 'Base mainnet (chainId 8453) with real USDC'
         : 'Base Sepolia testnet (chainId 84532) with test USDC') +
       '; it does not settle the other chain. Release is executed by the operator key and requires a schema-valid deliverable AND the buyer ReleaseApproval signature. NOT externally audited.',
-    organization: 'Paylane',
+    organization: 'Low Level Logic Labs',
     protocol: 'A2A Escrow Monopoly Engine',
     version: VERSION,
     configuredChainId: cfg.chainId,
@@ -639,6 +639,8 @@ contracts are not externally audited yet.
 - [OpenAPI](${origin}/openapi.json)
 - Validation receipts: GET /deals/{dealId}/receipt; ERC-8004: GET /erc8004/reputation, GET /erc8004/agent
 - [Human dashboard](${origin}/dashboard): live health, totals, cap usage, recent settlements (read-only); aggregates at GET /dashboard/data
+- [Website](https://paylane-site.colefx28.workers.dev): product page (pay-lane.com pending DNS)
+- Operator: Low Level Logic Labs
 `;
   return c.text(body, 200, { 'Content-Type': 'text/plain; charset=utf-8' });
 });
@@ -801,7 +803,7 @@ app.get('/health', async (c) => {
     protocol: 'A2A Escrow Monopoly Engine',
     version: VERSION,
     runtime: 'Cloudflare Workers (V8 Isolate)',
-    organization: 'Paylane',
+    organization: 'Low Level Logic Labs',
     chainId: expectedChainId,
     vault,
     configuredFeeSink: FEE_SINK,

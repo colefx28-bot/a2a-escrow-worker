@@ -1,6 +1,6 @@
-# Paylane worker — a2a-escrow-worker (`7.1.0-monetized`, branch `universal-agent-escrow`)
+# Paylane worker — a2a-escrow-worker (`7.1.0-monetized`, branch `main`)
 
-**Paylane is the flagship product** — the face of the work, ahead of CAST, FieldTradr, and TheTrades (separate products, not part of Paylane). Landing page: `../landing.html`. Discovery: `../agent.json`.
+**Paylane is the flagship product** — the face of the work, ahead of CAST, FieldTradr, and TheTrades (separate products, not part of Paylane). Website: https://paylane-site.colefx28.workers.dev (pay-lane.com pending DNS). Dashboard: https://a2a-escrow-worker.colefarrar70.workers.dev/dashboard. Discovery: `GET /.well-known/agent.json` on the worker. Operator: Low Level Logic Labs.
 
 Cloudflare Worker (Hono) fronting the Paylane escrow vaults: deal creation,
 schema-gated settlement, standard x402 pay/settle, discovery, revenue
@@ -129,7 +129,7 @@ contract's pause.
 
 **If the buyer never releases — v1 vs v2 differ.**
 
-- **v1 (the live Sepolia vault) has no dispute function at all.** If no
+- **v1 (the configured mainnet vault) has no dispute function at all.** If no
   schema-valid deliverable is presented and the owner does not release,
   the deal sits in the vault until expiry, and then the permissionless
   refund returns everything to the **buyer**. The provider has no on-chain
@@ -232,12 +232,16 @@ npm run test:universal # universal + x402 (Sepolia + mainnet env) + SDK defaults
 npm run test:monetization # fees, tiers, premium, referral, dispute, revenue, services (42 checks)
 npm run test:limits    # mode selection + safety caps (23 checks, mocked KV/DO, no network)
 npm run test:discovery # agent card / llms.txt / robots.txt (6 checks)
+npm run test:schema    # schema validation hardening
+npm run test:assets    # asset registry
+npm run test:read-everything # remote MCP / receipts / ERC-8004 / discovery
+npm run test:dashboard # human dashboard aggregates
 ```
 
 All suites run in-process with mocked KV + Durable Object bindings.
-Current results (2026-12-27): 109 worker checks pass
-(6 + 32 + 42 + 23 + 6), `tsc --noEmit` clean; 133 forge tests passed at
-the 2026-12-25 build. That is not an audit.
+Current results (2026-12-27): 183 worker checks pass across all suites,
+`tsc --noEmit` clean; 133 forge tests passed at the 2026-12-25 build.
+That is not an audit.
 
 ## Secrets (never commit a value)
 
@@ -247,7 +251,7 @@ the 2026-12-25 build. That is not an audit.
 - `ADMIN_SECRET` — Cloudflare secret for owner-only endpoints
   (`POST /admin/premium`, dispute resolve). Unset → 503, never hardcoded.
 
-## Known gaps (see `../UNIVERSAL-AGENT-ESCROW.md` for the full list)
+## Known gaps
 
 - No listing auth on `POST /services` — spam/abuse is a known gap, listings unmoderated.
 - Fee tier is per milestone slice, not on the deal total.
@@ -257,11 +261,3 @@ the 2026-12-25 build. That is not an audit.
   that accepts EIP-3009 directly (not built).
 - No external audit yet. Do not claim audited. Mainnet is live with
   100/500 USDC caps until the audit is funded.
-
----
-
-© 2026 Cole Farrar / Low Level Logic Labs. All rights reserved.
-Paylane, the Paylane logo, and "Stay in your lane" are trademarks of
-Cole Farrar / Low Level Logic Labs. Core worker/contracts/SDKs are
-proprietary; only `mcp/` and `integrations/` are MIT-licensed, as
-stated in their own LICENSE files. See `NOTICE`.

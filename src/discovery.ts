@@ -146,6 +146,7 @@ package (paylane-mcp) with the same tools ships in the repo under mcp/.
 - GET /registry, GET /revenue, GET /revenue/{dealId}
 - POST /services, GET /services, GET /services/{id}
 - GET /erc8004/reputation, GET /erc8004/agent, GET /erc8004/feedback/{dealId}[/calldata]
+- GET /dashboard — human read-only status page; GET /dashboard/data — public aggregates
 
 ## Contracts
 
@@ -166,6 +167,9 @@ ${LIMITATIONS.map((l) => `- ${l}`).join('\n')}
 
 - Worker + MCP + integrations: https://github.com/colefx28-bot/a2a-escrow-worker
 - Contracts: https://github.com/colefx28-bot/paylane
+- Website: https://paylane-site.colefx28.workers.dev (pay-lane.com pending DNS)
+- Dashboard: ${origin}/dashboard
+- Operator: Low Level Logic Labs
 `;
     return c.text(body, 200, { 'Content-Type': 'text/plain; charset=utf-8' });
   });
@@ -175,6 +179,7 @@ ${LIMITATIONS.map((l) => `- ${l}`).join('\n')}
     const ctx = ctxForEnv(c.env as any);
     return c.json({
       name: 'paylane',
+      organization: 'Low Level Logic Labs',
       manifestSchema: 'paylane.sdk-manifest/v1',
       version: ctx.version,
       status: 'live',
@@ -193,6 +198,8 @@ ${LIMITATIONS.map((l) => `- ${l}`).join('\n')}
       caps: { maxDealUsdc: ctx.maxDealUsdc, dailyVolumeCapUsdc: ctx.dailyVolumeCapUsdc },
       surfaces: {
         rest: { baseUrl: origin, discovery: `${origin}/.well-known/agent.json`, openapi: `${origin}/openapi.json` },
+        dashboard: { url: `${origin}/dashboard`, data: `${origin}/dashboard/data`, auth: 'none', readOnly: true },
+        website: { url: 'https://paylane-site.colefx28.workers.dev', domain: 'pay-lane.com (pending DNS)' },
         mcpRemote: { url: `${origin}/mcp`, transport: 'streamable-http', auth: 'none', tools: 10 },
         mcpStdio: { package: 'paylane-mcp', registry: 'pypi', repoPath: 'mcp/', tools: 10 },
         sdkTypescript: { repoPath: 'sdk/', note: 'In-repo SDK (worker/sdk), not yet on npm.' },
@@ -278,6 +285,7 @@ ${LIMITATIONS.map((l) => `- ${l}`).join('\n')}
       },
       servers: [{ url: origin }],
       paths: {
+        '/dashboard/data': { get: { operationId: 'dashboardData', summary: 'Public aggregates: totals, cap usage, recent settlements (no payer/payee)', responses: { '200': json('Dashboard aggregates') } } },
         '/health': { get: { operationId: 'health', summary: 'Worker readiness (assert ready === true)', responses: { '200': json('Health body; ready:false means degraded') } } },
         '/.well-known/agent.json': { get: { operationId: 'discover', summary: 'Full discovery + signing spec', responses: { '200': json('Discovery document') } } },
         '/fees/quote': {

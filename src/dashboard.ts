@@ -113,8 +113,16 @@ function dashboardHtml(cfg: DashboardConfig): string {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Paylane Dashboard — Low Level Logic Labs</title>
 <meta name="description" content="Live read-only status for Paylane, USDC escrow for AI-agent payments on Base. Silence settles there. Schema settles here.">
+<meta name="color-scheme" content="dark">
+<meta property="og:title" content="Paylane Dashboard — Low Level Logic Labs">
+<meta property="og:description" content="Live health, totals, cap usage and recent settlements. Read-only.">
+<meta property="og:image" content="https://raw.githubusercontent.com/colefx28-bot/paylane/main/assets/paylane-logo.svg">
+<link rel="icon" href="https://raw.githubusercontent.com/colefx28-bot/paylane/main/assets/paylane-logo.svg">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
 <style>
-:root{--bg:#07111f;--card:#0c1c30;--line:#1b3550;--text:#e8f2fb;--muted:#8fb0c9;--aqua:#2dd4bf;--bad:#f87171;--warn:#fbbf24}
+:root{--bg:#050b14;--card:#0a1a30;--line:#16304f;--text:#e8f1fb;--muted:#93a9c4;--aqua:#2dd4d8;--bad:#f87171;--warn:#fbbf24}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font-family:Manrope,system-ui,sans-serif}
 main{max-width:1080px;margin:0 auto;padding:24px 16px 48px}
 h1{font-size:28px;margin:0}h2{font-size:16px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em;margin:28px 0 12px}
@@ -130,6 +138,8 @@ table{width:100%;border-collapse:collapse;background:var(--card);border:1px soli
 th,td{padding:10px 12px;text-align:left;font-size:14px;border-bottom:1px solid var(--line)}
 th{color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.06em}
 a{color:var(--aqua);text-decoration:none}a:hover{text-decoration:underline}
+:focus-visible{outline:2px solid var(--aqua);outline-offset:2px;border-radius:4px}
+.wrap{overflow-x:auto;border-radius:12px}
 footer{color:var(--muted);font-size:13px;margin-top:32px}
 @media(max-width:640px){th:nth-child(5),td:nth-child(5){display:none}}
 </style>
@@ -137,7 +147,7 @@ footer{color:var(--muted);font-size:13px;margin-top:32px}
 <body>
 <main>
 <h1>Paylane Dashboard</h1>
-<p class="sub">USDC escrow for AI-agent payments on Base · Low Level Logic Labs · read-only, refreshes every 30s · <span id="updated">loading…</span></p>
+<p class="sub">USDC escrow for AI-agent payments on Base · Low Level Logic Labs · read-only, refreshes every 30s · <span id="updated" aria-live="polite">loading…</span></p>
 
 <h2>Status</h2>
 <div class="grid">
@@ -164,21 +174,23 @@ footer{color:var(--muted);font-size:13px;margin-top:32px}
 </div>
 
 <h2>Recent settlements</h2>
-<table><thead><tr><th>Deal</th><th>Amount</th><th>Fee</th><th>Status</th><th>When</th><th>Proof</th></tr></thead>
-<tbody id="recent"><tr><td colspan="6">loading…</td></tr></tbody></table>
+<div class="wrap"><table><thead><tr><th>Deal</th><th>Amount</th><th>Fee</th><th>Status</th><th>When</th><th>Proof</th></tr></thead>
+<tbody id="recent"><tr><td colspan="6">loading…</td></tr></tbody></table></div>
 
 <footer>
 <p><a href="${explorer}/address/${cfg.vault}">v1 vault on Basescan</a> ·
 <a href="${explorer}/address/${cfg.vaultV2}">v2 vault</a> ·
 <a href="https://repo.sourcify.dev/8453/${cfg.vault}">Sourcify verification</a> ·
 <a href="/health">/health</a> · <a href="/.well-known/agent-card.json">agent card</a> ·
-<a href="/llms.txt">llms.txt</a> · <a href="https://paylane-site.colefx28.workers.dev">paylane site</a></p>
+<a href="/llms.txt">llms.txt</a> · <a href="https://paylane-site.colefx28.workers.dev">Paylane site</a></p>
 <p>Not externally audited yet — caps stay $100/deal, $500/day until the audit is funded. © 2026 Cole Farrar / Low Level Logic Labs.</p>
 </footer>
 </main>
 <script>
 const $=id=>document.getElementById(id);
 const short=s=>s?s.slice(0,10)+'…'+s.slice(-6):'—';
+const money=v=>'$'+parseFloat(v).toFixed(parseFloat(v)<1&&parseFloat(v)>0?4:2);
+const human=w=>w==='ADMIN_SECRET_NOT_SET_ADMIN_ENDPOINTS_DISABLED'?'admin endpoints disabled (no ADMIN_SECRET set)':w;
 async function refresh(){
   try{
     const [h,d,r]=await Promise.all([
@@ -188,21 +200,21 @@ async function refresh(){
     ]);
     $('health').textContent=h.ready?'Ready':'Degraded';
     $('health').className='value '+(h.ready?'ok':'bad');
-    $('healthDetail').textContent=(h.problems||[]).concat(h.warnings||[]).join(' · ')||'all checks passing';
+    $('healthDetail').textContent=(h.problems||[]).concat(h.warnings||[]).map(human).join(' · ')||'all checks passing';
     $('chain').textContent=h.chainId===8453?'Base mainnet':'Chain '+h.chainId;
     $('vault').textContent='vault '+short(h.vault);
     const wei=BigInt(h.checks?.relayerEthWei||'0');
     $('float').textContent=(Number(wei)/1e18).toFixed(5)+' ETH';
-    if(r)$('reputation').textContent='reputation: '+(r.feedbackCount??0)+' feedback';
+    $('reputation').textContent=r?'reputation: '+(r.feedbackCount??0)+' feedback':'reputation: unavailable';
     $('deals').textContent=d.totals.dealsSettled;
-    $('volume').textContent='$'+d.totals.volumeUsdc;
-    $('fees').textContent='$'+d.totals.feesUsdc;
-    $('feeSink').textContent='fee sink $'+d.totals.feeSinkUsdc;
+    $('volume').textContent=money(d.totals.volumeUsdc);
+    $('fees').textContent=money(d.totals.feesUsdc);
+    $('feeSink').textContent='fee sink '+money(d.totals.feeSinkUsdc);
     const used=parseFloat(d.caps.committedLast24hUsdc),cap=parseFloat(d.caps.dailyVolumeCapUsdc);
     $('capUse').textContent='$'+used.toFixed(2)+' / $'+cap.toFixed(0);
     $('capBar').style.width=Math.min(100,cap?used/cap*100:0)+'%';
-    $('capDetail').textContent='$'+d.caps.remainingTodayUsdc+' remaining today (rolling 24h)';
-    $('caps').textContent='$'+d.caps.maxDealUsdc+' / $'+d.caps.dailyVolumeCapUsdc;
+    $('capDetail').textContent=money(d.caps.remainingTodayUsdc)+' remaining today (rolling 24h)';
+    $('caps').textContent=money(d.caps.maxDealUsdc)+' / '+money(d.caps.dailyVolumeCapUsdc);
     $('recent').innerHTML=d.recent.length?d.recent.map(x=>'<tr><td class="mono">'+short(x.dealId)+'</td><td>$'+x.amountUsdc+'</td><td>$'+x.feeUsdc+'</td><td>'+x.status+' ('+x.mode+')</td><td>'+new Date(x.settledAt*1000).toLocaleString()+'</td><td>'+(x.txHash?'<a href="${explorer}/tx/'+x.txHash+'">tx</a> · ':'')+'<a href="'+x.receiptPath+'">receipt</a></td></tr>').join(''):'<tr><td colspan="6">No settlements yet.</td></tr>';
     $('updated').textContent='updated '+new Date().toLocaleTimeString();
   }catch(e){$('updated').textContent='refresh failed, retrying…';}
