@@ -2,7 +2,10 @@ import { Hono } from 'hono';
 import { createPublicClient, parseAbi } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 import { base, baseSepolia } from 'viem/chains';
-import x402App from './x402';
+import x402App, { loadDeal, rateLimit } from './x402';
+import { createMcpApp } from './mcp';
+import { createErc8004App } from './erc8004';
+import { createDiscoveryApp } from './discovery';
 import { handleCronSweep } from './cron';
 import { reconcilePendingConfirmations } from './reconcile';
 import { failoverTransport, rpcUrlsForChain } from './utils/rpc';
@@ -14,6 +17,32 @@ export { RelayerQueue } from './RelayerQueue';
 export { DealExpiryDO } from './DealExpiryDO';
 
 const app = new Hono();
+
+// CORS (read-everything build, 2026-12-27): browser-based agents and
+// x402 clients need cross-origin reads plus access to the payment
+// headers. The API is keyless and signature-authorized, so a wildcard
+// origin grants nothing a direct caller does not already have;
+// state-changing routes still require buyer signatures. Expose the
+// x402 v1 + v2 payment headers so browser clients can read
+// challenges/responses (PAYMENT-REQUIRED is the v2 name; this worker
+// speaks v1 today and exposes both for forward compatibility).
+app.use('*', async (c, next) => {
+  if (c.req.method === 'OPTIONS') {
+    return c.body(null, 204, {
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+      'Access-Control-Allow-Headers':
+        'Content-Type, Authorization, X-PAYMENT, PAYMENT-SIGNATURE, MCP-Protocol-Version, Mcp-Session-Id',
+      'Access-Control-Max-Age': '86400'
+    });
+  }
+  await next();
+  c.header('Access-Control-Allow-Origin', '*');
+  c.header(
+    'Access-Control-Expose-Headers',
+    'PAYMENT-REQUIRED, PAYMENT-RESPONSE, X-PAYMENT-RESPONSE, Mcp-Session-Id'
+  );
+});
 
 app.route('/', x402App);
 
@@ -64,6 +93,43 @@ function configuredChain(env: any): { chainId: number; vault: string; network: s
     ? { chainId: 84532, vault: v, network: 'base-sepolia' }
     : { chainId: 8453, vault: v, network: 'base' };
 }
+
+// Read-everything surfaces (2026-12-27): remote MCP, ERC-8004 read
+// hooks, discovery truth-ledger. Tool dispatch re-enters this app so
+// MCP calls hit the real routes/env/rate limits.
+app.use('/mcp', rateLimit(120));
+app.route(
+  '/',
+  createMcpApp(async (req, env) => app.fetch(req, env))
+);
+app.route(
+  '/',
+  createErc8004App(
+    (env, dealId) => loadDeal(env, dealId),
+    (env) => {
+      const cfg = configuredChain(env);
+      return { chainId: cfg.chainId, vault: cfg.vault };
+    }
+  )
+);
+app.route(
+  '/',
+  createDiscoveryApp((env) => {
+    const caps = getSafetyCaps(env ?? {});
+    const cfg = configuredChain(env);
+    const xc = configuredX402(env);
+    return {
+      version: VERSION,
+      chainId: cfg.chainId,
+      vault: cfg.vault,
+      network: xc.network,
+      usdc: xc.asset,
+      maxDealUsdc: atomicToUsdc(caps.maxDealAtomic),
+      dailyVolumeCapUsdc: atomicToUsdc(caps.dailyVolumeCapAtomic),
+      v1Configured: configuredVaultIsV1(env)
+    };
+  })
+);
 
 // Agent discovery: agents (and test-live.js / register-agent.js) look here
 // first. This was 404 on the live worker — every adapter that advertised
@@ -116,7 +182,17 @@ app.get('/.well-known/agent.json', (c) => {
       createService: 'POST /services',
       listServices: 'GET /services',
       getService: 'GET /services/:id',
-      registry: 'GET /registry'
+      registry: 'GET /registry',
+      mcp: 'POST /mcp (remote MCP, streamable HTTP, keyless)',
+      dealReceipt: 'GET /deals/:id/receipt',
+      erc8004Reputation: 'GET /erc8004/reputation',
+      erc8004Agent: 'GET /erc8004/agent',
+      erc8004Feedback: 'GET /erc8004/feedback/:dealId',
+      erc8004FeedbackCalldata: 'GET /erc8004/feedback/:dealId/calldata',
+      llmsFull: 'GET /llms-full.txt',
+      sdkManifest: 'GET /sdk-manifest.json',
+      openapi: 'GET /openapi.json',
+      x402Discovery: 'GET /.well-known/x402'
     },
     x402: {
       payEndpoint: 'GET /x402/pay',
@@ -437,7 +513,8 @@ app.get('/.well-known/agent-registration.json', (c) => {
       },
       {
         name: 'MCP',
-        endpoint: 'https://github.com/colefx28-bot/a2a-escrow-worker'
+        endpoint: `${origin}/mcp`,
+        version: '2025-06-18'
       }
     ],
     x402Support: true,
@@ -487,6 +564,19 @@ Charged only when a deal settles or is released. Refunds are free and return 100
 - v1 vault: there is no dispute function (the API returns 501 VAULT_V1_NO_DISPUTES). A held deal that is never released simply sits until expiry, after which the permissionless refund returns the full amount to the buyer — a stalled v1 deal resolves in the buyer's favor, and the provider has no on-chain recourse.
 - v2 vault (deployed, not the configured vault): buyer or provider can raise a dispute once while the deal is held (via the API with an EIP-712 DisputeRaise signature; the worker submits raiseDisputeWithSig on-chain), freezing it — no release or refund, even after expiry — and starting a 14-day resolution deadline. Resolution is owner-only and binary — release the amount still held to the provider or refund it to the buyer; there is no split. The dispute fee is 1% of the amount still held, charged on resolution either way and deducted from the payout. If the owner does not resolve within 14 days, resolution closes and anyone can call refund(): the buyer recovers the full amount still held with NO dispute fee. The arbiter is the contract owner, a single key; ownership transfer is two-step (the new owner must accept).
 
+## How Paylane differs
+
+Silence settles there. Schema settles here. Comparable agent escrow
+(AGIRAILS/ACTP) declares accepts/returns as free text and its docs state
+undisputed delivery settles after the dispute window "without on-chain
+proof verification" — the buyer must notice bad work in ~48h and post a
+bond to fight it. Paylane machine-validates the deliverable against the
+buyer's committed JSON Schema before any funds move: no valid output, no
+release, no vigilance tax. Fee honesty: on a $1 deal Paylane takes
+$0.015 vs their $0.05 minimum-fee floor; above $5 their 1% beats our
+1.5% and we do not claim otherwise. Caps are $100/$500 because the
+contracts are not externally audited yet.
+
 ## How a deal works
 
 1. POST /deals with payer (buyer), payee (provider), amountRaw (atomic USDC string, 6 decimals) and expectedSchema — returns the dealId plus the exact DealIntent/permit typed data to sign
@@ -524,7 +614,11 @@ Charged only when a deal settles or is released. Refunds are free and return 100
 - [Registry](${origin}/registry)
 - [Worker source and framework adapters (GitHub)](https://github.com/colefx28-bot/a2a-escrow-worker): LangChain, Vercel AI SDK, Eliza, and A2A tool definitions, plus TypeScript and Python SDKs
 - [Contract source (GitHub)](https://github.com/colefx28-bot/paylane): EscrowVault contracts and test suite
-- MCP server: a stdio MCP wrapper for this API ships in the project source (mcp/ directory); any MCP client can drive Paylane through it
+- MCP server: remote keyless streamable-HTTP at POST ${origin}/mcp (10 tools); a stdio wrapper (paylane-mcp) also ships in the project source (mcp/ directory)
+- [Full document (llms-full.txt)](${origin}/llms-full.txt)
+- [SDK manifest / truth ledger](${origin}/sdk-manifest.json)
+- [OpenAPI](${origin}/openapi.json)
+- Validation receipts: GET /deals/{dealId}/receipt; ERC-8004: GET /erc8004/reputation, GET /erc8004/agent
 `;
   return c.text(body, 200, { 'Content-Type': 'text/plain; charset=utf-8' });
 });
@@ -542,6 +636,10 @@ User-agent: *
 Allow: /.well-known/agent.json
 Allow: /.well-known/agent-card.json
 Allow: /llms.txt
+Allow: /llms-full.txt
+Allow: /sdk-manifest.json
+Allow: /openapi.json
+Allow: /.well-known/x402
 Allow: /registry
 Allow: /health
 Disallow: /admin/

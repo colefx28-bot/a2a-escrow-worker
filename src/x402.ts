@@ -20,6 +20,8 @@ import {
 } from './utils/dealIntent';
 import { atomicToUsdc, quoteFee, quoteZeroFee, usdcToAtomic } from './utils/fees';
 import { deliverableErrors, schemaProblem } from './utils/schema';
+import { canonicalHash } from './utils/canonical';
+import { buildReceipt, dealHasReceipt } from './utils/receipt';
 import { getSafetyCaps, getSettledVolumeLast24h, getCommittedVolumeLast24h } from './utils/limits';
 import {
   bucketize,
@@ -64,7 +66,7 @@ app.use('*', bodyLimit({ maxSize: 1024 * 1024 }));
 // Requests without the header (local dev / in-process tests) are not
 // limited here.
 const rateWindows = new Map<string, { count: number; windowStart: number }>();
-function rateLimit(limitPerMinute: number) {
+export function rateLimit(limitPerMinute: number) {
   return async (c: any, next: any) => {
     const ip = c.req.header('CF-Connecting-IP');
     if (!ip) return next();
@@ -308,7 +310,7 @@ function publicRelayerError(error: string | undefined): string {
   return 'RELAYER_SUBMISSION_FAILED';
 }
 
-async function loadDeal(env: Bindings, dealId: string): Promise<any | null> {
+export async function loadDeal(env: Bindings, dealId: string): Promise<any | null> {
   const raw = await env.DEALS_KV.get(`deal:${dealId}`);
   return raw ? JSON.parse(raw) : null;
 }
@@ -986,6 +988,32 @@ app.get('/deals/:id', async (c) => {
   return c.json({ status: 'OK', deal });
 });
 
+// GET /deals/:id/receipt — validation receipt for a schema-validated
+// settlement (read-everything build, 2026-12-27). Unsigned canonical
+// receipt + receiptHash; see utils/receipt.ts for the signing
+// decision. 409 until the deal actually settles/releases.
+app.get('/deals/:id/receipt', async (c) => {
+  const deal = await loadDeal(c.env, c.req.param('id'));
+  if (!deal) return c.json({ error: 'UNKNOWN_DEAL' }, 404);
+  if (!dealHasReceipt(deal)) {
+    return c.json(
+      {
+        error: 'RECEIPT_NOT_AVAILABLE',
+        detail: `Deal status is ${deal.status}; receipts anchor to schema-validated settlements only.`
+      },
+      409
+    );
+  }
+  const origin = new URL(c.req.url).origin;
+  return c.json(
+    buildReceipt(deal, {
+      chainId: chainIdForVault(c.env),
+      vault: String(c.env.VAULT_ADDRESS ?? V1_VAULT_ADDRESS),
+      origin
+    })
+  );
+});
+
 // ---------------------------------------------------------------------------
 // POST /v2/x402/settle — settle a pre-registered deal with a signed
 // EIP-712 DealIntent. Body: { dealId, intent, signature, deliverablePayload,
@@ -1208,6 +1236,11 @@ app.post('/v2/x402/settle', async (c) => {
 
     deal.status = 'released';
     deal.settlementTxHash = result.txHash;
+    // Validation receipt anchor (2026-12-27): hash of the canonical
+    // deliverable that just validated. The deliverable itself is
+    // never stored.
+    deal.deliverableHash = canonicalHash(deliverablePayload ?? null);
+    deal.validatedAt = Math.floor(Date.now() / 1000);
     await saveDeal(c.env, deal);
     // Revenue is recorded AFTER the relayer confirms success, never before.
     const revenue = await recordRevenue(c.env, {
@@ -1326,6 +1359,8 @@ app.post('/deals/:id/release', async (c) => {
 
   deal.status = 'released';
   deal.releaseTxHash = result.txHash;
+  deal.deliverableHash = canonicalHash(deliverablePayload ?? null);
+  deal.validatedAt = Math.floor(Date.now() / 1000);
   await saveDeal(c.env, deal);
   // Held fee (200/150 schedule, tier on the deal total) is taken at release, not at fund time.
   const revenue = await recordRevenue(c.env, {

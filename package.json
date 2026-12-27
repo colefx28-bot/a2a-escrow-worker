@@ -12,7 +12,9 @@
     "test:monetization": "tsx test/monetization.ts",
     "test:limits": "tsx test/limits.ts",
     "test:discovery": "tsx test/discovery.ts",
-    "test:schema": "tsx test/schema.ts"
+    "test:schema": "tsx test/schema.ts",
+    "test:assets": "tsx test/assets.ts",
+    "test:read-everything": "tsx test/read-everything.ts"
   },
   "dependencies": {
     "@cfworker/json-schema": "^4.2.0",

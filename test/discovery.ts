@@ -235,7 +235,7 @@ async function main_() {
     eq(services.A2A?.endpoint, 'http://test/.well-known/agent-card.json');
     eq(services.A2A?.version, '1.0');
     eq(services.web?.endpoint, 'http://test/.well-known/agent.json');
-    eq(services.MCP?.endpoint, 'https://github.com/colefx28-bot/a2a-escrow-worker');
+    eq(services.MCP?.endpoint, 'http://test/mcp'); // callable remote MCP (2026-12-27), not the repo URL
   });
 
   await check('llms.txt: 200 text/plain with the locked fee schedule', async () => {
