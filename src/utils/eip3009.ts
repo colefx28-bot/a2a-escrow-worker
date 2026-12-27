@@ -1,7 +1,8 @@
-import { createWalletClient, createPublicClient, http, parseAbi } from 'viem';
+import { createWalletClient, parseAbi } from 'viem';
 import { baseSepolia, base } from 'viem/chains';
 import { privateKeyToAccount } from 'viem/accounts';
 import { EIP3009Authorization, Env } from '../types';
+import { failoverTransport, rpcUrlsForChain, RPC_WRITE_ATTEMPT_TIMEOUT_MS } from './rpc';
 
 const USDC_ABI = parseAbi([
   'function transferWithAuthorization(address from, address to, uint256 value, uint256 validAfter, uint256 validBefore, bytes32 nonce, uint8 v, bytes32 r, bytes32 s) external'
@@ -32,7 +33,7 @@ export async function submitEIP3009Relay(
   // in utils/rpc.ts (URL contains 'sepolia' => Sepolia, else mainnet):
   // a configured URL whose family contradicts the target chain is a
   // misconfiguration, not something to silently submit through.
-  let rpcUrl = env.BASE_RPC_URL;
+  const rpcUrl = env.BASE_RPC_URL;
   if (rpcUrl) {
     const urlIsSepolia = rpcUrl.includes('sepolia');
     if (urlIsSepolia === isMainnet) {
@@ -40,10 +41,14 @@ export async function submitEIP3009Relay(
         `BASE_RPC_URL chain mismatch: URL looks ${urlIsSepolia ? 'Sepolia' : 'mainnet'} but this settlement targets ${isMainnet ? 'mainnet' : 'Sepolia'} — refusing to submit`
       );
     }
-  } else {
-    rpcUrl = isMainnet ? 'https://base-rpc.publicnode.com' : 'https://sepolia.base.org';
   }
-  const transport = http(rpcUrl);
+  // Ordered RPC failover for the target chain (utils/rpc.ts): the
+  // configured URL first, built-in endpoints for the same chain
+  // family after it. All endpoints down still throws — fail closed.
+  const transport = failoverTransport(
+    rpcUrlsForChain(isMainnet, rpcUrl),
+    RPC_WRITE_ATTEMPT_TIMEOUT_MS
+  );
 
   const walletClient = createWalletClient({ account, chain: targetChain, transport });
 

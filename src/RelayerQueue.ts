@@ -1,7 +1,13 @@
-import { createWalletClient, createPublicClient, http, Address, encodeFunctionData } from 'viem';
+import { createWalletClient, createPublicClient, Address, encodeFunctionData } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 import { base, baseSepolia } from 'viem/chains';
 import { RelayerRequest } from './types';
+import {
+  failoverTransport,
+  rpcUrlsForChain,
+  RPC_READ_ATTEMPT_TIMEOUT_MS,
+  RPC_WRITE_ATTEMPT_TIMEOUT_MS
+} from './utils/rpc';
 
 interface Env {
   RELAYER_PRIVATE_KEY: `0x${string}`;
@@ -164,12 +170,22 @@ export const V2_MAINNET_VAULT = '0xf40892457D2540388287fE1DDDB0f738F0E3A0d7';
 function chainForVault(vaultAddress: Address, env: Env) {
   const v = vaultAddress.toLowerCase();
   if (v === V1_SEPOLIA_VAULT.toLowerCase() || v === V2_SEPOLIA_VAULT.toLowerCase()) {
-    return { chain: baseSepolia, rpc: 'https://sepolia.base.org' };
+    return { chain: baseSepolia, rpcUrls: rpcUrlsForChain(false) };
   }
   // Known mainnet vaults (deployed 2026-12-27) and any other explicit
   // address still require the RELAYER_ALLOW_MAINNET=1 opt-in.
   if (env.RELAYER_ALLOW_MAINNET === '1') {
-    return { chain: base, rpc: env.BASE_RPC_URL ?? 'https://base-rpc.publicnode.com' };
+    // A Sepolia-family BASE_RPC_URL with a mainnet vault is a
+    // misconfiguration, not an endpoint to submit through (same
+    // fail-closed family check as utils/eip3009.ts). The configured
+    // mainnet URL, if any, is primary; built-in mainnet endpoints
+    // follow it as failover (utils/rpc.ts).
+    if (env.BASE_RPC_URL?.includes('sepolia')) {
+      throw new Error(
+        'BASE_RPC_URL_CHAIN_MISMATCH: BASE_RPC_URL looks like Sepolia but VAULT_ADDRESS routes to mainnet — refusing to submit.'
+      );
+    }
+    return { chain: base, rpcUrls: rpcUrlsForChain(true, env.BASE_RPC_URL) };
   }
   throw new Error(
     `UNKNOWN_VAULT_CHAIN: VAULT_ADDRESS ${vaultAddress} is not a known Sepolia vault and RELAYER_ALLOW_MAINNET is not set — refusing to guess a chain for the relayer key.`
@@ -187,15 +203,32 @@ export class RelayerQueue implements DurableObject {
   constructor(private state: DurableObjectState, private env: Env) {
     this.account = privateKeyToAccount(env.RELAYER_PRIVATE_KEY);
     try {
-      const { chain, rpc } = chainForVault(env.VAULT_ADDRESS, env);
-      this.publicClient = createPublicClient({ chain, transport: http(rpc) });
-      this.walletClient = createWalletClient({ account: this.account, chain, transport: http(rpc) });
+      const { chain, rpcUrls } = chainForVault(env.VAULT_ADDRESS, env);
+      // Ordered RPC failover (utils/rpc.ts): reads abandon a hanging
+      // endpoint after the short attempt timeout; submissions get the
+      // longer write timeout. All endpoints down still throws.
+      this.publicClient = createPublicClient({
+        chain,
+        transport: failoverTransport(rpcUrls, RPC_READ_ATTEMPT_TIMEOUT_MS)
+      });
+      this.walletClient = createWalletClient({
+        account: this.account,
+        chain,
+        transport: failoverTransport(rpcUrls, RPC_WRITE_ATTEMPT_TIMEOUT_MS)
+      });
     } catch (err: any) {
       // Fail closed: keep the DO alive so submissions get a clean,
       // explicit refusal instead of an opaque constructor crash.
       this.configError = err.message;
-      this.publicClient = createPublicClient({ chain: baseSepolia, transport: http('https://sepolia.base.org') });
-      this.walletClient = createWalletClient({ account: this.account, chain: baseSepolia, transport: http('https://sepolia.base.org') });
+      this.publicClient = createPublicClient({
+        chain: baseSepolia,
+        transport: failoverTransport(rpcUrlsForChain(false))
+      });
+      this.walletClient = createWalletClient({
+        account: this.account,
+        chain: baseSepolia,
+        transport: failoverTransport(rpcUrlsForChain(false), RPC_WRITE_ATTEMPT_TIMEOUT_MS)
+      });
     }
     // Persist the nonce across DO eviction (audit fix 2026-12-25):
     // memory-only state meant an evicted instance re-read the pending

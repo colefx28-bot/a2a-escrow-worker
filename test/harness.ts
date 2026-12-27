@@ -19,7 +19,16 @@
 // (No @types/node in this repo: Buffer/process are declared locally.)
 declare const process: { exit(code: number): never };
 import { privateKeyToAccount, generatePrivateKey } from 'viem/accounts';
+import { createPublicClient } from 'viem';
+import { base } from 'viem/chains';
 import app from '../src/index';
+import {
+  failoverTransport,
+  rpcUrlsForChain,
+  rpcUrlsForEnv,
+  MAINNET_RPC_URLS,
+  SEPOLIA_RPC_URLS
+} from '../src/utils/rpc';
 
 const USDC_SEPOLIA = '0x036CbD53842c5426634e7929541eC2318f3dCF7e' as `0x${string}`;
 
@@ -194,6 +203,62 @@ async function main() {
     const r = await call('POST', '/verify-escrow', { body: { from: buyer.address, to: seller.address } });
     eq(r.status, 400);
     eq(r.json.error, 'MISSING_REQUIRED_SIGNATURE_PARAMETERS');
+  });
+
+  // --- RPC failover (2026-12-27): ordered endpoints, configured URL
+  // first, chain family never widened, fallthrough on endpoint
+  // failure, throw (fail closed) when every endpoint is down.
+  await check('TEST 5: rpc failover list ordering + chain-family isolation', async () => {
+    eq(JSON.stringify(rpcUrlsForEnv({})), JSON.stringify(SEPOLIA_RPC_URLS));
+    eq(
+      JSON.stringify(rpcUrlsForEnv({ VAULT_ADDRESS: '0xe088BF7A912D546fc250c74535E5Ee66d19b8F2d' })),
+      JSON.stringify(MAINNET_RPC_URLS)
+    );
+    // Configured mainnet URL first, built-ins follow, no duplicates.
+    const custom = rpcUrlsForChain(true, 'https://rpc.example.com');
+    eq(custom[0], 'https://rpc.example.com');
+    eq(custom.length, MAINNET_RPC_URLS.length + 1);
+    const dup = rpcUrlsForChain(true, MAINNET_RPC_URLS[1]);
+    eq(dup[0], MAINNET_RPC_URLS[1]);
+    eq(dup.length, MAINNET_RPC_URLS.length);
+    // A Sepolia configured URL never gains mainnet fallbacks.
+    const sep = rpcUrlsForEnv({ BASE_RPC_URL: 'https://sepolia.example.com' });
+    if (sep.some((u) => MAINNET_RPC_URLS.includes(u))) throw new Error('sepolia env gained mainnet endpoints');
+  });
+
+  await check('TEST 6: rpc failover falls through a dead endpoint; all-down throws', async () => {
+    const realFetch = (globalThis as any).fetch;
+    const seen: string[] = [];
+    (globalThis as any).fetch = async (url: string, init: any) => {
+      seen.push(String(url));
+      if (String(url).includes('dead.example')) throw new Error('connect ECONNREFUSED');
+      const body = JSON.parse(init.body);
+      return new Response(
+        JSON.stringify({ jsonrpc: '2.0', id: body.id, result: '0x2105' }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    };
+    try {
+      const client = createPublicClient({
+        chain: base,
+        transport: failoverTransport(['https://dead.example', 'https://alive.example'], 1000)
+      });
+      eq(await client.getChainId(), 8453);
+      if (!seen[0].includes('dead.example')) throw new Error(`first attempt not dead endpoint: ${seen[0]}`);
+      if (!seen[1].includes('alive.example')) throw new Error(`second attempt not alive endpoint: ${seen[1]}`);
+
+      const downClient = createPublicClient({
+        chain: base,
+        transport: failoverTransport(['https://dead.example', 'https://dead2.example'], 1000)
+      });
+      // dead2.example would succeed under the stub above; make it fail too.
+      (globalThis as any).fetch = async () => { throw new Error('connect ECONNREFUSED'); };
+      let threw = false;
+      try { await downClient.getChainId(); } catch { threw = true; }
+      if (!threw) throw new Error('all-endpoints-down did not throw (must fail closed)');
+    } finally {
+      (globalThis as any).fetch = realFetch;
+    }
   });
 
   console.log(`\n${passed} passed, ${failed} failed${failed ? ` — FAILED: ${failures.join(', ')}` : ''}`);

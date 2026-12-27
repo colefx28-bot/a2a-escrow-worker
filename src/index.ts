@@ -1,9 +1,10 @@
 import { Hono } from 'hono';
-import { createPublicClient, http, parseAbi } from 'viem';
+import { createPublicClient, parseAbi } from 'viem';
 import { base, baseSepolia } from 'viem/chains';
 import x402App from './x402';
 import { handleCronSweep } from './cron';
 import { reconcilePendingConfirmations } from './reconcile';
+import { failoverTransport, rpcUrlsForChain } from './utils/rpc';
 import { getSafetyCaps } from './utils/limits';
 import { atomicToUsdc } from './utils/fees';
 
@@ -433,43 +434,63 @@ const VAULT_ABI = parseAbi([
 // version, so this stays green offline.
 // /health is unauthenticated and makes ~6 live RPC calls per hit —
 // a free RPC-amplification lever (M7 partial fix, 2026-12-25). Cache
-// the computed body for 30 s per vault; health status does not need
-// to be fresher than that.
+// the computed body per vault; health status does not need to be
+// fresher than that. Ready bodies cache 30 s; NOT-ready bodies only
+// 5 s, so one flaky RPC moment does not stick as a false alarm for
+// half a minute (2026-12-27 mainnet RPC flakiness).
 let healthCache: { at: number; vault: string; body: Record<string, unknown> } | null = null;
 
 app.get('/health', async (c) => {
   const vault = (((c.env as any)?.VAULT_ADDRESS as string) || VAULT_SEPOLIA) as `0x${string}`;
-  if (healthCache && healthCache.vault === vault && Date.now() - healthCache.at < 30_000) {
+  if (
+    healthCache &&
+    healthCache.vault === vault &&
+    Date.now() - healthCache.at < (healthCache.body.ready ? 30_000 : 5_000)
+  ) {
     return c.json(healthCache.body);
   }
   // Chain follows the configured deployment: BASE_RPC_URL decides the
   // endpoint (sepolia in the URL => Sepolia, else mainnet); without it,
   // a mainnet vault address means mainnet and anything else Sepolia.
+  // Calls go through the ordered RPC failover list (utils/rpc.ts):
+  // the configured endpoint first, built-in endpoints for the same
+  // chain family after it, short per-attempt timeout. All endpoints
+  // down still means RPC_UNAVAILABLE — fail closed.
   const envRpc = (c.env as any)?.BASE_RPC_URL as string | undefined;
   const isMainnet = envRpc
     ? !envRpc.includes('sepolia')
     : vault.toLowerCase() === VAULT_MAINNET.toLowerCase();
   const expectedChainId = isMainnet ? base.id : baseSepolia.id;
-  const rpc = envRpc ?? (isMainnet ? 'https://base-rpc.publicnode.com' : 'https://sepolia.base.org');
+  const rpcEndpoints = rpcUrlsForChain(isMainnet, envRpc);
+  const rpc = rpcEndpoints[0];
   const problems: string[] = [];
   const checks: Record<string, unknown> = {};
   try {
-    const client = createPublicClient({ chain: isMainnet ? base : baseSepolia, transport: http(rpc, { timeout: 8000 }) });
+    const client = createPublicClient({
+      chain: isMainnet ? base : baseSepolia,
+      transport: failoverTransport(rpcEndpoints)
+    });
     const timed = <T>(p: Promise<T>) =>
       Promise.race([p, new Promise<never>((_, rej) => setTimeout(() => rej(new Error('RPC_TIMEOUT_10S')), 10000))]);
-    const chainId = await timed(client.getChainId());
-    checks.rpcChainId = chainId;
-    if (chainId !== expectedChainId) problems.push(`RPC_CHAIN_MISMATCH: expected ${expectedChainId}, got ${chainId}`);
-    const code = await timed(client.getBytecode({ address: vault }));
-    checks.vaultHasCode = !!code && code !== '0x';
-    if (!checks.vaultHasCode) problems.push('VAULT_HAS_NO_CODE');
-    const [owner, feeSink, paused] = await timed(
+    // All checks in parallel (balance is read for the expected owner;
+    // the owner read itself is verified against the same constant
+    // below). Sequential calls meant one slow endpoint stacked its
+    // latency into every step and any single failure after rpcChainId
+    // still reported RPC_UNAVAILABLE.
+    const [chainId, code, owner, feeSink, paused, relayerBal] = await timed(
       Promise.all([
+        client.getChainId(),
+        client.getBytecode({ address: vault }),
         client.readContract({ address: vault, abi: VAULT_ABI, functionName: 'owner' }),
         client.readContract({ address: vault, abi: VAULT_ABI, functionName: 'feeSink' }),
-        client.readContract({ address: vault, abi: VAULT_ABI, functionName: 'paused' })
+        client.readContract({ address: vault, abi: VAULT_ABI, functionName: 'paused' }),
+        client.getBalance({ address: '0x890598dDD178a78cf840419c9121b412C7CCa0EC' })
       ])
     );
+    checks.rpcChainId = chainId;
+    if (chainId !== expectedChainId) problems.push(`RPC_CHAIN_MISMATCH: expected ${expectedChainId}, got ${chainId}`);
+    checks.vaultHasCode = !!code && code !== '0x';
+    if (!checks.vaultHasCode) problems.push('VAULT_HAS_NO_CODE');
     checks.vaultOwner = owner;
     checks.vaultFeeSink = feeSink;
     checks.vaultPaused = paused;
@@ -480,7 +501,6 @@ app.get('/health', async (c) => {
       problems.push(`VAULT_FEESINK_UNEXPECTED: ${feeSink}`);
     }
     if (paused) problems.push('VAULT_PAUSED');
-    const relayerBal = await timed(client.getBalance({ address: owner as `0x${string}` }));
     checks.relayer = owner;
     checks.relayerIsVaultOwner = true;
     checks.relayerEthWei = relayerBal.toString();
@@ -501,6 +521,7 @@ app.get('/health', async (c) => {
     vault,
     configuredFeeSink: FEE_SINK,
     rpc,
+    rpcEndpoints,
     ready: problems.length === 0,
     problems,
     checks
