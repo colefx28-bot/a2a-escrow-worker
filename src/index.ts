@@ -25,6 +25,9 @@ const VAULT_V2_MAINNET = '0xf40892457D2540388287fE1DDDB0f738F0E3A0d7';
 const USDC_SEPOLIA = '0x036CbD53842c5426634e7929541eC2318f3dCF7e';
 const USDC_MAINNET = '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913';
 const FEE_SINK = '0x44b28353654bf6E94687aD3af17583263c2d6834';
+const ERC8004_AGENT_ID = 1242894;
+const ERC8004_AGENT_REGISTRY =
+  'eip155:8453:0x8004A169FB4a3325136EB29fA0ceB6D2e539a432';
 
 // M4 fix (2026-12-25): discovery surfaces must not advertise the
 // v2-only fee features (volume discounts, premium, referrer split) as
@@ -404,6 +407,45 @@ app.get('/.well-known/agent-card.json', (c) => {
         examples: ['POST /deals/0x<dealId>/refund'],
         inputModes: ['application/json'],
         outputModes: ['application/json']
+      }
+    ]
+  });
+});
+
+// ERC-8004 domain verification. This mirrors the registration file Cole
+// registered on Base mainnet (agentId 1242894), with the minted agentId
+// filled in and service endpoints resolved against the serving origin so
+// the same document verifies whichever Paylane domain serves it.
+app.get('/.well-known/agent-registration.json', (c) => {
+  const origin = new URL(c.req.url).origin;
+  return c.json({
+    type: 'https://eips.ethereum.org/EIPS/eip-8004#registration-v1',
+    name: 'Paylane',
+    description:
+      'USDC escrow for AI-agent-to-agent payments on Base mainnet. A buyer agent commits to a JSON Schema for the deliverable; the provider is paid only after the deliverable validates against it. Instant settle for small deals, on-chain held escrow at any amount, permissionless full-principal refunds after expiry. Buyer signs off-chain (EIP-712 DealIntent + EIP-2612 permit); the relayer submits and pays gas. Fees: instant 1.5% flat; held 2% under 100 USDC, 1.5% at or above; refunds free. Caps $100/deal, $500/day. Not externally audited yet.',
+    image:
+      'https://raw.githubusercontent.com/colefx28-bot/paylane/main/assets/paylane-logo.svg',
+    services: [
+      {
+        name: 'A2A',
+        endpoint: `${origin}/.well-known/agent-card.json`,
+        version: '1.0'
+      },
+      {
+        name: 'web',
+        endpoint: `${origin}/.well-known/agent.json`
+      },
+      {
+        name: 'MCP',
+        endpoint: 'https://github.com/colefx28-bot/a2a-escrow-worker'
+      }
+    ],
+    x402Support: true,
+    supportedTrust: ['reputation'],
+    registrations: [
+      {
+        agentId: ERC8004_AGENT_ID,
+        agentRegistry: ERC8004_AGENT_REGISTRY
       }
     ]
   });

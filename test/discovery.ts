@@ -3,6 +3,7 @@
 // In-process, mocked bindings, no network, no deploy. Covers the three
 // machine-discovery routes added for agent/directory indexing:
 //   - GET /.well-known/agent-card.json  (A2A-protocol standard card)
+//   - GET /.well-known/agent-registration.json (ERC-8004 verification)
 //   - GET /llms.txt                     (LLM-crawler summary)
 //   - GET /robots.txt                   (explicit allow for discovery paths)
 // and pins them against /.well-known/agent.json so the three documents
@@ -208,6 +209,33 @@ async function main_() {
     includes(card.json.description, 'live on Base mainnet');
     includes(card.json.description, 'NOT externally audited');
     includes(card.json.description, 'chainId 8453');
+  });
+
+  await check('agent-registration.json: ERC-8004 domain verification for agentId 1242894', async () => {
+    const r = await call('GET', '/.well-known/agent-registration.json');
+    eq(r.status, 200);
+    if (!r.contentType.includes('application/json')) throw new Error(`content-type was ${r.contentType}`);
+    eq(r.json.type, 'https://eips.ethereum.org/EIPS/eip-8004#registration-v1');
+    eq(r.json.name, 'Paylane');
+    includes(r.json.description, 'Base mainnet');
+    includes(r.json.description, 'Not externally audited yet');
+    eq(r.json.image, 'https://raw.githubusercontent.com/colefx28-bot/paylane/main/assets/paylane-logo.svg');
+    eq(r.json.x402Support, true);
+    eq(JSON.stringify(r.json.supportedTrust), JSON.stringify(['reputation']));
+    eq(
+      JSON.stringify(r.json.registrations),
+      JSON.stringify([
+        {
+          agentId: 1242894,
+          agentRegistry: 'eip155:8453:0x8004A169FB4a3325136EB29fA0ceB6D2e539a432'
+        }
+      ])
+    );
+    const services = Object.fromEntries((r.json.services ?? []).map((s: any) => [s.name, s]));
+    eq(services.A2A?.endpoint, 'http://test/.well-known/agent-card.json');
+    eq(services.A2A?.version, '1.0');
+    eq(services.web?.endpoint, 'http://test/.well-known/agent.json');
+    eq(services.MCP?.endpoint, 'https://github.com/colefx28-bot/a2a-escrow-worker');
   });
 
   await check('llms.txt: 200 text/plain with the locked fee schedule', async () => {
