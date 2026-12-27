@@ -1,1 +1,60 @@
-{"author":"Low Level Logic Labs","description":"Vercel AI SDK tools for Paylane: USDC escrow for AI-agent payments on Base (schema-verified settlement, held escrow, permissionless refunds)","devDependencies":{"@types/node":"^22.0.0","ai":"^7.0.0","tsx":"^4.19.0","typescript":"^5.7.0","viem":"^2.19.0","zod":"^4.0.0"},"engines":{"node":">=18"},"exports":{".":{"import":"./dist/index.js","types":"./dist/index.d.ts"}},"files":["dist","README.md"],"homepage":"https://github.com/colefx28-bot/a2a-escrow-worker/tree/main/integrations/vercel-ai","keywords":["vercel-ai","ai-sdk","paylane","escrow","usdc","base","x402","a2a","agents","payments"],"license":"MIT","main":"./dist/index.js","name":"paylane-vercel-ai","peerDependencies":{"ai":"^7.0.0","viem":"^2.19.0","zod":"^4.0.0"},"repository":{"directory":"integrations/vercel-ai","type":"git","url":"https://github.com/colefx28-bot/a2a-escrow-worker.git"},"scripts":{"build":"tsc -p tsconfig.json","test":"tsx --test test/paylane.test.ts","typecheck":"tsc -p tsconfig.json --noEmit"},"type":"module","types":"./dist/index.d.ts","version":"0.1.0"}
+{
+  "author": "Low Level Logic Labs",
+  "description": "Vercel AI SDK tools for Paylane: USDC escrow for AI-agent payments on Base (schema-verified settlement, held escrow, permissionless refunds)",
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "ai": "^7.0.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.7.0",
+    "viem": "^2.19.0",
+    "zod": "^4.0.0"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "exports": {
+    ".": {
+      "import": "./dist/index.js",
+      "types": "./dist/index.d.ts"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "homepage": "https://github.com/colefx28-bot/a2a-escrow-worker/tree/main/integrations/vercel-ai",
+  "keywords": [
+    "vercel-ai",
+    "ai-sdk",
+    "paylane",
+    "escrow",
+    "usdc",
+    "base",
+    "x402",
+    "a2a",
+    "agents",
+    "payments"
+  ],
+  "license": "MIT",
+  "main": "./dist/index.js",
+  "name": "paylane-vercel-ai",
+  "peerDependencies": {
+    "ai": "^7.0.0",
+    "viem": "^2.19.0",
+    "zod": "^4.0.0"
+  },
+  "repository": {
+    "directory": "integrations/vercel-ai",
+    "type": "git",
+    "url": "https://github.com/colefx28-bot/a2a-escrow-worker.git"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "tsx --test test/paylane.test.ts",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "type": "module",
+  "types": "./dist/index.d.ts",
+  "version": "0.1.0"
+}

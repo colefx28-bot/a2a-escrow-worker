@@ -8,10 +8,7 @@ version = "0.1.0"
 description = "MCP server for Paylane: USDC escrow for AI-agent payments on Base mainnet (keyless; buyer signs externally)"
 readme = "README.md"
 requires-python = ">=3.10"
-# No LICENSE file exists in the repository and no open-source license has
-# been granted: all rights reserved. Do not change this metadata to an
-# open-source license without the owner's explicit decision.
-license = { text = "Proprietary - all rights reserved" }
+license = { text = "MIT" }
 authors = [
     { name = "Cole Farrar" },
 ]
@@ -19,7 +16,7 @@ keywords = ["mcp", "model-context-protocol", "paylane", "escrow", "usdc", "base"
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
-    "License :: Other/Proprietary License",
+    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",

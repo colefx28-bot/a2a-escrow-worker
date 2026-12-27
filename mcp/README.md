@@ -152,5 +152,5 @@ client-side.**
 
 ## License
 
-Proprietary — all rights reserved. No license is granted for this package
-or the Paylane worker/contracts.
+MIT — see [LICENSE](LICENSE). This package only; the Paylane
+worker/contracts remain all rights reserved.
