@@ -32,7 +32,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from typing import Annotated
+
 from mcp.server.fastmcp import FastMCP
+from mcp.types import ToolAnnotations
+from pydantic import Field
 
 def _validated_base_url(raw):
     """PAYLANE_BASE_URL decides where buyer signatures and permits are
@@ -78,7 +82,27 @@ def _bad_input(detail):
     return {"httpStatus": 400,
             "workerError": {"error": "INVALID_INPUT", "detail": detail}}
 
-mcp = FastMCP("paylane")
+mcp = FastMCP(
+    "paylane",
+    instructions=(
+        "Paylane is USDC escrow for AI-agent-to-agent payments on Base "
+        "mainnet (chainId 8453, real USDC, caps 100 USDC/deal and "
+        "500 USDC/day, NOT externally audited). A buyer commits to a "
+        "JSON Schema for the deliverable; the provider is paid only "
+        "after the deliverable validates against it. Fees only at "
+        "settlement: instant 1.5% flat, held 2% under 100 USDC / 1.5% "
+        "at or above; refunds free, full principal. Flow: discover -> "
+        "create_deal (returns the exact EIP-712 DealIntent typed data) "
+        "-> buyer signs externally with their own key (this server "
+        "never signs) -> settle_deal. Held deals: settle_deal funds "
+        "the vault, release_deal pays out after schema validation plus "
+        "the buyer ReleaseApproval signature, refund_deal returns full "
+        "principal after expiry. Verify every field of the create_deal "
+        "response against what you asked for before signing. A remote "
+        "keyless streamable-HTTP endpoint with the same tools lives at "
+        "POST /mcp on the worker."
+    ),
+)
 
 
 # ---------------------------------------------------------------------------
@@ -176,7 +200,7 @@ def _compute_fee_local(amount_raw, held=False, has_referrer=False):
 # ---------------------------------------------------------------------------
 # Discovery / health
 # ---------------------------------------------------------------------------
-@mcp.tool()
+@mcp.tool(annotations=ToolAnnotations(title="Worker health", readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False))
 def health() -> dict:
     """Paylane worker health: status, version, chainId, vault, and live
     on-chain config checks (relayer, vault owner/fee sink, paused).
@@ -184,7 +208,7 @@ def health() -> dict:
     return _req("/health")
 
 
-@mcp.tool()
+@mcp.tool(annotations=ToolAnnotations(title="Discovery document", readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False))
 def discover() -> dict:
     """Paylane discovery document (GET /.well-known/agent.json): vault and
     USDC addresses, fee schedule, deal modes, the exact endpoints, and the
@@ -196,8 +220,10 @@ def discover() -> dict:
 # ---------------------------------------------------------------------------
 # Fees
 # ---------------------------------------------------------------------------
-@mcp.tool()
-def get_fees_quote(amount: str, held: bool = False, buyer: str | None = None,
+@mcp.tool(annotations=ToolAnnotations(title="Fee quote", readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False))
+def get_fees_quote(amount: Annotated[str, Field(description="Atomic USDC amount as a decimal string (1 USDC = '1000000'). Must be positive.")],
+                   held: Annotated[bool, Field(description="Quote the held-escrow schedule (2% under 100 USDC, 1.5% at or above) instead of instant (1.5% flat).")] = False,
+                   buyer: Annotated[str | None, Field(description="Optional buyer 0x address; includes volume/premium context.")] = None,
                    referrer: str | None = None,
                    task_type: str | None = None) -> dict:
     """Exact Paylane fee quote for an amount in atomic USDC (decimal string,
@@ -230,8 +256,10 @@ def get_fees_quote(amount: str, held: bool = False, buyer: str | None = None,
 # ---------------------------------------------------------------------------
 # Deals
 # ---------------------------------------------------------------------------
-@mcp.tool()
-def create_deal(payer: str, payee: str, expected_schema: dict,
+@mcp.tool(annotations=ToolAnnotations(title="Create escrow deal", readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True))
+def create_deal(payer: Annotated[str, Field(description="Buyer 0x address — signs the DealIntent and funds the deal.")],
+                payee: Annotated[str, Field(description="Provider 0x address — receives the net amount on settlement/release.")],
+                expected_schema: Annotated[dict, Field(description="JSON Schema the provider deliverable must validate against before any funds move. Schemas that accept anything are rejected.")],
                 amount_raw: str | None = None, amount_usdc: float | None = None,
                 expiry_seconds: int | None = None, task_type: str | None = None,
                 schema_hash: str | None = None,
@@ -302,15 +330,16 @@ def create_deal(payer: str, payee: str, expected_schema: dict,
     return _req("/deals", method="POST", body=body)
 
 
-@mcp.tool()
-def get_deal_status(deal_id: str) -> dict:
+@mcp.tool(annotations=ToolAnnotations(title="Deal status", readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False))
+def get_deal_status(deal_id: Annotated[str, Field(description="Paylane dealId (0x-prefixed 32-byte hex) from create_deal.")]) -> dict:
     """Full status of one deal: GET /deals/{dealId} — stored deal, tx hashes
     with explorer links, and the live on-chain record from the vault."""
     return _req(f"/deals/{_path_segment(deal_id)}")
 
 
-@mcp.tool()
-def settle_deal(deal_id: str, signature: str,
+@mcp.tool(annotations=ToolAnnotations(title="Settle deal (schema-verified)", readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=True))
+def settle_deal(deal_id: Annotated[str, Field(description="Paylane dealId from create_deal.")],
+                signature: Annotated[str, Field(description="Buyer 0x EIP-712 DealIntent signature over sign.dealIntent from create_deal. Buyer signs externally; this server never signs. Authorizes real-money settlement.")],
                 deliverable_payload: dict | None = None,
                 permit: dict | None = None,
                 intent: dict | None = None) -> dict:
@@ -347,8 +376,9 @@ def settle_deal(deal_id: str, signature: str,
     return _req("/v2/x402/settle", method="POST", body=body)
 
 
-@mcp.tool()
-def release_deal(deal_id: str, deliverable_payload: dict,
+@mcp.tool(annotations=ToolAnnotations(title="Release held deal", readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=True))
+def release_deal(deal_id: Annotated[str, Field(description="Paylane dealId of a funded held deal.")],
+                 deliverable_payload: Annotated[dict, Field(description="Provider deliverable JSON; must validate against the deal expectedSchema.")],
                  release_signature: str | None = None) -> dict:
     """Release a funded HELD deal to the provider: POST /deals/{dealId}/release.
     The deliverable is validated against the deal's expectedSchema first;
@@ -370,8 +400,8 @@ def release_deal(deal_id: str, deliverable_payload: dict,
     return _req(f"/deals/{_path_segment(deal_id)}/release", method="POST", body=body)
 
 
-@mcp.tool()
-def refund_deal(deal_id: str) -> dict:
+@mcp.tool(annotations=ToolAnnotations(title="Refund held deal", readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=True))
+def refund_deal(deal_id: Annotated[str, Field(description="Paylane dealId of a held deal past its refund window.")]) -> dict:
     """Refund a held deal to the buyer: POST /deals/{dealId}/refund.
     Permissionless, zero fee, full principal — but only after the deal's
     expiry has passed and only if it was never released. Also the exit
@@ -383,8 +413,9 @@ def refund_deal(deal_id: str) -> dict:
 # ---------------------------------------------------------------------------
 # Revenue (worker 7.1.0 monetization surface — see note)
 # ---------------------------------------------------------------------------
-@mcp.tool()
-def get_revenue(range: str = "all", task_type: str | None = None,
+@mcp.tool(annotations=ToolAnnotations(title="Revenue totals", readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False))
+def get_revenue(range: Annotated[str, Field(description="Aggregation window: day|week|month|all.")] = "all",
+                task_type: Annotated[str | None, Field(description="Optional task-type filter.")] = None,
                 agent: str | None = None) -> dict:
     """Paylane revenue totals and breakdowns: GET /revenue?range=day|week|
     month|all (optional taskType / agent filters). Live since worker
@@ -399,8 +430,8 @@ def get_revenue(range: str = "all", task_type: str | None = None,
     return _req(f"/revenue?{qs}")
 
 
-@mcp.tool()
-def get_revenue_for_deal(deal_id: str) -> dict:
+@mcp.tool(annotations=ToolAnnotations(title="Revenue for one deal", readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False))
+def get_revenue_for_deal(deal_id: Annotated[str, Field(description="Paylane dealId; 404 until the deal settles.")]) -> dict:
     """One deal's recorded fee breakdown: GET /revenue/{dealId}."""
     return _req(f"/revenue/{_path_segment(deal_id)}")
 
