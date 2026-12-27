@@ -639,7 +639,7 @@ contracts are not externally audited yet.
 - [OpenAPI](${origin}/openapi.json)
 - Validation receipts: GET /deals/{dealId}/receipt; provider reputation: GET /providers/{address}/reputation; ERC-8004: GET /erc8004/reputation, GET /erc8004/agent
 - [Human dashboard](${origin}/dashboard): live health, totals, cap usage, recent settlements (read-only); aggregates at GET /dashboard/data
-- [Website](https://paylane-site.colefx28.workers.dev): product page (pay-lane.com pending DNS)
+- [Website](https://pay-lane.com): product page
 - Operator: Low Level Logic Labs
 `;
   return c.text(body, 200, { 'Content-Type': 'text/plain; charset=utf-8' });

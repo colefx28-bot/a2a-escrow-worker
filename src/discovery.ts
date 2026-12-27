@@ -168,7 +168,7 @@ ${LIMITATIONS.map((l) => `- ${l}`).join('\n')}
 
 - Worker + MCP + integrations: https://github.com/colefx28-bot/a2a-escrow-worker
 - Contracts: https://github.com/colefx28-bot/paylane
-- Website: https://paylane-site.colefx28.workers.dev (pay-lane.com pending DNS)
+- Website: https://pay-lane.com
 - Dashboard: ${origin}/dashboard
 - Operator: Low Level Logic Labs
 `;
@@ -200,7 +200,7 @@ ${LIMITATIONS.map((l) => `- ${l}`).join('\n')}
       surfaces: {
         rest: { baseUrl: origin, discovery: `${origin}/.well-known/agent.json`, openapi: `${origin}/openapi.json` },
         dashboard: { url: `${origin}/dashboard`, data: `${origin}/dashboard/data`, auth: 'none', readOnly: true },
-        website: { url: 'https://paylane-site.colefx28.workers.dev', domain: 'pay-lane.com (pending DNS)' },
+        website: { url: 'https://pay-lane.com', domain: 'pay-lane.com' },
         mcpRemote: { url: `${origin}/mcp`, transport: 'streamable-http', auth: 'none', tools: 10 },
         mcpStdio: { package: 'paylane-mcp', registry: 'pypi', repoPath: 'mcp/', tools: 10 },
         sdkTypescript: { repoPath: 'sdk/', note: 'In-repo SDK (worker/sdk), not yet on npm.' },

@@ -182,7 +182,7 @@ footer{color:var(--muted);font-size:13px;margin-top:32px}
 <a href="${explorer}/address/${cfg.vaultV2}">v2 vault</a> ·
 <a href="https://repo.sourcify.dev/8453/${cfg.vault}">Sourcify verification</a> ·
 <a href="/health">/health</a> · <a href="/.well-known/agent-card.json">agent card</a> ·
-<a href="/llms.txt">llms.txt</a> · <a href="https://paylane-site.colefx28.workers.dev">Paylane site</a></p>
+<a href="/llms.txt">llms.txt</a> · <a href="https://pay-lane.com">Paylane site</a></p>
 <p>Not externally audited yet — caps stay $100/deal, $500/day until the audit is funded. © 2026 Cole Farrar / Low Level Logic Labs.</p>
 </footer>
 </main>
