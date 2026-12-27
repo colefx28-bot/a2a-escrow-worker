@@ -1,5 +1,11 @@
 # Paylane worker — a2a-escrow-worker (`7.1.0-monetized`, branch `main`)
 
+[![Paylane MCP connector on Glama](https://glama.ai/mcp/connectors/io.github.colefx28-bot/paylane/badges/score.svg)](https://glama.ai/mcp/connectors/io.github.colefx28-bot/paylane)
+[![MCP Registry](https://img.shields.io/badge/MCP_Registry-io.github.colefx28--bot%2Fpaylane-0ea5b7)](https://registry.modelcontextprotocol.io/v0/servers?search=paylane)
+[![Worker health](https://img.shields.io/badge/worker_health-live-34d399)](https://a2a-escrow-worker.colefarrar70.workers.dev/health)
+[![Status](https://img.shields.io/badge/status-pay--lane.com%2Fstatus-16304f)](https://pay-lane.com/status)
+[![Docs](https://img.shields.io/badge/docs-pay--lane.com%2Fdocs-16304f)](https://pay-lane.com/docs)
+
 **Paylane is the flagship product** — the face of the work, ahead of CAST, FieldTradr, and TheTrades (separate products, not part of Paylane). Website: https://pay-lane.com. Dashboard: https://a2a-escrow-worker.colefarrar70.workers.dev/dashboard. Discovery: `GET /.well-known/agent.json` on the worker. Operator: Low Level Logic Labs.
 
 Cloudflare Worker (Hono) fronting the Paylane escrow vaults: deal creation,
