@@ -1,4 +1,5 @@
 import { Hono } from 'hono';
+import { bodyLimit } from 'hono/body-limit';
 import { Address, verifyTypedData } from 'viem';
 import Ajv from 'ajv';
 import { DealIntent, RelayerRequest } from './types';
@@ -45,7 +46,106 @@ type Bindings = {
 };
 
 const app = new Hono<{ Bindings: Bindings }>();
-const ajv = new Ajv();
+
+// --- Request hygiene (security review 2026-12-27) -------------------------
+// No body-size limit existed anywhere: a multi-MB JSON body was parsed,
+// schema-compiled and validated at full size on unauthenticated routes.
+// 1 MiB is far above any legitimate deal/settle payload (schemas cap at
+// 16 KiB) and bounds parse/validate CPU per request.
+app.use('*', bodyLimit({ maxSize: 1024 * 1024 }));
+
+// Per-IP fixed-window rate limit for state-changing routes. In-memory
+// per isolate (zero KV cost; Cloudflare may run several isolates, so
+// this is a flood brake, not a precise quota — the precise per-IP
+// limits belong in Cloudflare rate-limit rules at deploy, see M7).
+// Only CF-Connecting-IP is trusted: Cloudflare sets/overwrites it on
+// every request to workers.dev, so it cannot be spoofed by the caller;
+// X-Forwarded-For is caller-controlled and deliberately NOT used.
+// Requests without the header (local dev / in-process tests) are not
+// limited here.
+const rateWindows = new Map<string, { count: number; windowStart: number }>();
+function rateLimit(limitPerMinute: number) {
+  return async (c: any, next: any) => {
+    const ip = c.req.header('CF-Connecting-IP');
+    if (!ip) return next();
+    const now = Date.now();
+    const key = `${c.req.method}:${new URL(c.req.url).pathname.split('/')[1] ?? ''}:${ip}`;
+    const rec = rateWindows.get(key);
+    if (!rec || now - rec.windowStart >= 60_000) {
+      if (rateWindows.size > 10_000) rateWindows.clear();
+      rateWindows.set(key, { count: 1, windowStart: now });
+      return next();
+    }
+    rec.count += 1;
+    if (rec.count > limitPerMinute) {
+      return c.json({ error: 'RATE_LIMITED', detail: 'Too many requests from this IP; retry in a minute.' }, 429);
+    }
+    return next();
+  };
+}
+app.use('/deals', rateLimit(30));
+app.use('/services', rateLimit(30));
+app.use('/v2/x402/settle', rateLimit(60));
+app.use('/x402/settle', rateLimit(60));
+app.use('/verify-escrow', rateLimit(60));
+app.use('/deals/*', rateLimit(60));
+
+// Unhandled throws (malformed JSON bodies, KV errors, ...) must return
+// a clean JSON 500 — never a stack trace or internal message.
+app.onError((err, c) => {
+  console.error('unhandled worker error:', err?.message ?? String(err));
+  return c.json({ error: 'INTERNAL_ERROR' }, 500);
+});
+app.notFound((c) => c.json({ error: 'NOT_FOUND' }, 404));
+
+// --- Deliverable schema validation (security review 2026-12-27) -----------
+// Fresh Ajv per compile: the old shared instance threw
+// 'schema with id ... already exists' on the SECOND deal carrying the
+// same $id, 500ing its settle forever (after the lock was reserved).
+// $async schemas compile to an async validator whose return value is a
+// Promise — always truthy — so `if (!validate(payload))` passed ANY
+// deliverable. Async schemas are rejected at creation, and validation
+// requires the result to be exactly `true`.
+// Catastrophic-regex patterns (nested quantifiers, e.g. (a+)+$) hang
+// validation for seconds on a 31-char input (verified) — rejected at
+// creation by heuristic; pattern length is capped too.
+const NESTED_QUANTIFIER = /\([^)]*[+*][^)]*\)[+*{]/;
+function schemaProblem(schema: unknown): string | null {
+  if (typeof schema !== 'object' || schema === null || Array.isArray(schema)) {
+    return 'expectedSchema must be a JSON Schema object (boolean schemas are not accepted: `true` would accept any deliverable).';
+  }
+  const stack: unknown[] = [schema];
+  let nodes = 0;
+  while (stack.length) {
+    const node: any = stack.pop();
+    if (++nodes > 5000) return 'expectedSchema is too deeply nested.';
+    if (node && typeof node === 'object') {
+      if (node.$async) return 'Async JSON Schemas ($async) are not supported.';
+      for (const k of ['pattern', 'patternProperties']) {
+        const v = node[k];
+        const patterns = k === 'pattern' ? [v] : v && typeof v === 'object' ? Object.keys(v) : [];
+        for (const pat of patterns) {
+          if (typeof pat !== 'string') continue;
+          if (pat.length > 200) return 'Schema pattern exceeds 200 characters.';
+          if (NESTED_QUANTIFIER.test(pat)) {
+            return 'Schema pattern contains a nested quantifier (catastrophic-backtracking risk) and is not accepted.';
+          }
+        }
+      }
+      for (const v of Object.values(node)) stack.push(v);
+    }
+  }
+  return null;
+}
+function compileSchema(schema: unknown) {
+  return new Ajv().compile(schema as any);
+}
+/** Returns null when the deliverable is valid, else Ajv errors. */
+function deliverableErrors(schema: unknown, payload: unknown): unknown | null {
+  const validate = compileSchema(schema);
+  const result = validate(payload);
+  return result === true ? null : (validate.errors ?? [{ message: 'schema mismatch' }]);
+}
 
 const HELD_TIER_THRESHOLD = 25_000_000n;
 
@@ -173,13 +273,98 @@ async function settleLockCall(
   return { status: res.status, body };
 }
 
+// --- Atomic daily-volume reservation (security review 2026-12-27) --------
+// The cap check used to be KV-read-then-submit: parallel settles all
+// read the same pre-settle committed volume (KV eventual consistency
+// widens the window further) and all passed — worst-case daily volume
+// was bounded by buyer funds + relayer throughput, not the $500 cap.
+// Volume is now reserved atomically in the daily-volume DO instance
+// before the relayer submit; the KV committed figure (settled +
+// funded, excluding unfunded 'created' deals so unauthenticated deal
+// creation cannot grief the cap) is passed as a floor covering
+// pre-DO/legacy volume. Fail closed: no reservation, no submit.
+async function volumeCall(
+  env: Bindings,
+  action: 'volume-reserve' | 'volume-finalize' | 'volume-release',
+  payload: Record<string, unknown>
+): Promise<{ status: number; body: any }> {
+  const id = env.IDEMPOTENCY_DO.idFromName('daily-volume:v1');
+  const stub = env.IDEMPOTENCY_DO.get(id);
+  const res = await stub.fetch(`https://idempotency.internal/${action}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+  let body: any = null;
+  try {
+    body = await res.json();
+  } catch {
+    /* non-JSON */
+  }
+  return { status: res.status, body };
+}
+
+// Note: a held deal counts against the cap from funding; a later
+// refund does NOT restore headroom within the 24h window (conservative
+// fail-closed; the revenue-based floor excludes refunds, but the DO
+// settled entry remains until it ages out).
+async function reserveDailyVolume(
+  env: Bindings,
+  reservationId: string,
+  amountRaw: string,
+  excludeDealId?: string
+): Promise<{ ok: boolean; committedRaw?: string; capRaw?: string; settledRaw?: string }> {
+  const caps = getSafetyCaps(env);
+  const now = Math.floor(Date.now() / 1000);
+  const floor = await getCommittedVolumeLast24h(env, now, excludeDealId, false);
+  const settled = await getSettledVolumeLast24h(env, now);
+  const { body } = await volumeCall(env, 'volume-reserve', {
+    id: reservationId,
+    amountRaw,
+    capRaw: caps.dailyVolumeCapAtomic.toString(),
+    floorRaw: floor.toString()
+  });
+  return {
+    ok: body?.status === 'RESERVED',
+    committedRaw: body?.committedRaw ?? floor.toString(),
+    capRaw: caps.dailyVolumeCapAtomic.toString(),
+    settledRaw: settled.toString()
+  };
+}
+
+/** Relayer errors are internal (viem messages carry RPC URLs, calldata
+ *  and stack detail). Public responses get a stable code only
+ *  (security review 2026-12-27); the full error is logged. */
+function publicRelayerError(error: string | undefined): string {
+  if (!error) return 'RELAYER_ERROR';
+  const m = error.match(/TX_REVERTED_ON_CHAIN(?::[A-Z_]+)?/);
+  if (m) return m[0];
+  for (const code of [
+    'CONFIRMATION_TIMEOUT_PENDING_UNKNOWN',
+    'RELAYER_MISCONFIGURED',
+    'VAULT_HAS_NO_CODE_ON_CONFIGURED_CHAIN'
+  ]) {
+    if (error.includes(code)) return code;
+  }
+  console.error('relayer submission failed:', error);
+  return 'RELAYER_SUBMISSION_FAILED';
+}
+
 async function loadDeal(env: Bindings, dealId: string): Promise<any | null> {
   const raw = await env.DEALS_KV.get(`deal:${dealId}`);
   return raw ? JSON.parse(raw) : null;
 }
 
 async function saveDeal(env: Bindings, deal: any): Promise<void> {
-  const ttl = deal.expirySeconds + 86400;
+  // TTL must outlive every clock the record serves (security review
+  // 2026-12-27): the old expirySeconds+1d deleted the KV record of a
+  // deal funded near its deadline with a long signed deliveryWindow
+  // (up to 30d) weeks before refundOpensAt — cron/DO/manual refund
+  // then 404'd and only a direct vault call could recover the buyer.
+  // Disputes add a 14d horizon on top of funding.
+  const windowSecs = Number(deal.deliveryWindow ?? deal.intent?.deliveryWindow ?? 0) || 0;
+  const disputeSecs = deal.status === 'disputed' ? DISPUTE_TIMEOUT_SECONDS : 0;
+  const ttl = Math.max(deal.expirySeconds ?? 3600, windowSecs, disputeSecs) + 86400;
   await env.DEALS_KV.put(`deal:${deal.dealId}`, JSON.stringify(deal), {
     expirationTtl: ttl
   });
@@ -228,8 +413,6 @@ function constantTimeEqual(a: Uint8Array, b: Uint8Array): boolean {
  *  fixed-length digests in constant time (security review L3) — a plain
  *  `!==` on the raw secret short-circuits on the first differing byte
  *  and leaks match progress through timing. */
-const ADMIN_FAIL_LIMIT = 20; // failed attempts per IP per minute
-
 async function requireAdminSecret(c: any): Promise<Response | null> {
   const secret = (c.env as Bindings).ADMIN_SECRET as string | undefined;
   if (!secret) {
@@ -242,28 +425,51 @@ async function requireAdminSecret(c: any): Promise<Response | null> {
       503
     );
   }
-  // Failed-attempt throttle (M7 partial fix, 2026-12-25): the secret
-  // comparison itself is constant-time, but nothing stopped unlimited
-  // online guessing. Count FAILED attempts per source IP in KV
-  // (60 s window); past the limit, refuse without comparing. Success
-  // never increments, so legitimate admin use is unaffected.
-  const ip = c.req.header('CF-Connecting-IP') ?? c.req.header('X-Forwarded-For') ?? 'unknown';
-  const failKey = `adminfail:${ip}`;
-  const fails = Number((await c.env.DEALS_KV.get(failKey)) ?? '0') || 0;
-  if (fails >= ADMIN_FAIL_LIMIT) {
+  // Failed-attempt throttle, atomic in the admin-throttle DO
+  // (security review 2026-12-27): the previous KV get/put counter was
+  // raced by parallel guesses — all read the same count, all compared,
+  // all overwrote count+1 — so the 20/min limit did not hold under
+  // concurrency. The DO counts the attempt before comparison and
+  // serializes; success resets the counter. Only CF-Connecting-IP is
+  // trusted (Cloudflare overwrites it; X-Forwarded-For is spoofable).
+  // Fail closed if the gate is unavailable.
+  const ip = c.req.header('CF-Connecting-IP') ?? 'unknown';
+  const gateId = (c.env as Bindings).IDEMPOTENCY_DO.idFromName('admin-throttle');
+  const gate = (c.env as Bindings).IDEMPOTENCY_DO.get(gateId);
+  let gateBody: any = null;
+  try {
+    const gateRes = await gate.fetch('https://idempotency.internal/admin-check', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ip })
+    });
+    gateBody = await gateRes.json();
+  } catch {
+    gateBody = null;
+  }
+  if (!gateBody || (gateBody.status !== 'ALLOWED' && gateBody.status !== 'RATE_LIMITED')) {
+    return c.json({ error: 'ADMIN_GATE_UNAVAILABLE' }, 503);
+  }
+  if (gateBody.status === 'RATE_LIMITED') {
     return c.json({ error: 'ADMIN_RATE_LIMITED' }, 429);
   }
-  const reject = async () => {
-    await c.env.DEALS_KV.put(failKey, String(fails + 1), { expirationTtl: 60 });
-    return c.json({ error: 'ADMIN_UNAUTHORIZED' }, 403);
-  };
   const provided = c.req.header('X-Admin-Secret');
   if (!provided) {
-    return reject();
+    return c.json({ error: 'ADMIN_UNAUTHORIZED' }, 403);
   }
   const [providedDigest, secretDigest] = await Promise.all([sha256Bytes(provided), sha256Bytes(secret)]);
   if (!constantTimeEqual(providedDigest, secretDigest)) {
-    return reject();
+    return c.json({ error: 'ADMIN_UNAUTHORIZED' }, 403);
+  }
+  // Success: clear the attempt counter so legitimate use never locks out.
+  try {
+    await gate.fetch('https://idempotency.internal/admin-reset', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ip })
+    });
+  } catch {
+    /* counter expires on its own window */
   }
   return null;
 }
@@ -420,7 +626,24 @@ app.post('/verify-escrow', async (c) => {
     return c.json({ status: 'INVALID', error: 'MISSING_REQUIRED_SIGNATURE_PARAMETERS' }, 400);
   }
 
+  // Only the two chains this worker serves: previously any chainId was
+  // echoed back VERIFIED against the mainnet USDC domain, which could
+  // mislead an integrator into trusting an authorization on a chain
+  // where that USDC contract does not exist (security review 2026-12-27).
   const chain = Number(chainId ?? 8453);
+  if (chain !== 8453 && chain !== 84532) {
+    return c.json({ status: 'INVALID', error: 'UNSUPPORTED_CHAIN_ID', supportedChainIds: [8453, 84532] }, 400);
+  }
+  if (
+    typeof from !== 'string' || !HEX40.test(from) ||
+    typeof to !== 'string' || !HEX40.test(to) ||
+    !/^\d+$/.test(String(value)) || BigInt(value) === 0n ||
+    !/^\d+$/.test(String(validAfter)) || !/^\d+$/.test(String(validBefore)) ||
+    typeof nonce !== 'string' || !/^0x[a-fA-F0-9]{64}$/.test(nonce) ||
+    typeof signature !== 'string' || !/^0x[a-fA-F0-9]+$/.test(signature)
+  ) {
+    return c.json({ status: 'INVALID', error: 'MALFORMED_AUTHORIZATION_PARAMETERS' }, 400);
+  }
   const usdc = chain === 84532
     ? '0x036CbD53842c5426634e7929541eC2318f3dCF7e'
     : '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913';
@@ -520,10 +743,13 @@ app.post('/deals', async (c) => {
   const { payer, payee, amountRaw, expectedSchema, expirySeconds, taskType, schemaHash, parentDealId, milestones, referrer, mode: requestedMode } =
     await c.req.json();
 
-  if (!payer || !payee || !amountRaw || !expectedSchema) {
+  if (!payer || !payee || !amountRaw || expectedSchema === undefined) {
     return c.json({ error: 'MISSING_REQUIRED_DEAL_PARAMETERS' }, 400);
   }
-  if (!/^0x[a-fA-F0-9]{40}$/.test(payer) || !/^0x[a-fA-F0-9]{40}$/.test(payee)) {
+  if (
+    typeof payer !== 'string' || typeof payee !== 'string' ||
+    !/^0x[a-fA-F0-9]{40}$/.test(payer) || !/^0x[a-fA-F0-9]{40}$/.test(payee)
+  ) {
     return c.json({ error: 'INVALID_ADDRESS_FORMAT' }, 400);
   }
   // Zero-address parties and self-deals (audit fix 2026-12-25): a
@@ -552,8 +778,12 @@ app.post('/deals', async (c) => {
         400
       );
     }
+    const problem = schemaProblem(expectedSchema);
+    if (problem) {
+      return c.json({ error: 'INVALID_SCHEMA', detail: problem }, 400);
+    }
     try {
-      ajv.compile(expectedSchema);
+      compileSchema(expectedSchema);
     } catch (err: any) {
       return c.json({ error: 'INVALID_SCHEMA', detail: String(err?.message ?? err) }, 400);
     }
@@ -561,16 +791,20 @@ app.post('/deals', async (c) => {
   // Self-referral earns nothing on-chain (contract treats buyer/provider
   // referrer as no referrer) — normalize it away at creation so the deal,
   // the signed intent, and the revenue record all agree.
-  const referrerNorm =
-    referrer !== undefined &&
-    (referrer.toLowerCase() === payer.toLowerCase() || referrer.toLowerCase() === payee.toLowerCase())
-      ? undefined
-      : referrer;
-  if (referrer !== undefined && !/^0x[a-fA-F0-9]{40}$/.test(referrer)) {
+  if (referrer !== undefined && (typeof referrer !== 'string' || !/^0x[a-fA-F0-9]{40}$/.test(referrer))) {
     return c.json({ error: 'INVALID_REFERRER_ADDRESS' }, 400);
   }
-  if (typeof amountRaw !== 'string' || !/^\d+$/.test(amountRaw)) {
-    return c.json({ error: 'INVALID_AMOUNT_RAW_FORMAT_MUST_BE_STRING_ATOMIC_UNITS' }, 400);
+  const referrerNorm =
+    referrer !== undefined &&
+    (referrer.toLowerCase() === payer.toLowerCase() || referrer.toLowerCase() === payee.toLowerCase() ||
+      referrer.toLowerCase() === ZERO_ADDRESS)
+      ? undefined
+      : referrer;
+  if (false) {
+    return c.json({ error: 'INVALID_REFERRER_ADDRESS' }, 400);
+  }
+  if (typeof amountRaw !== 'string' || !/^\d+$/.test(amountRaw) || BigInt(amountRaw) === 0n) {
+    return c.json({ error: 'INVALID_AMOUNT_RAW_MUST_BE_POSITIVE_STRING_ATOMIC_UNITS' }, 400);
   }
   // L1: expirySeconds was previously `expirySeconds || 3600` — negatives,
   // huge values and non-numbers produced KV TTL errors (500s), born-expired
@@ -595,7 +829,7 @@ app.post('/deals', async (c) => {
   if (taskType !== undefined && (typeof taskType !== 'string' || taskType.length === 0 || taskType.length > 128)) {
     return c.json({ error: 'INVALID_TASK_TYPE' }, 400);
   }
-  if (schemaHash !== undefined && (typeof schemaHash !== 'string' || !/^0x[a-fA-F0-9]+$/.test(schemaHash))) {
+  if (schemaHash !== undefined && (typeof schemaHash !== 'string' || !/^0x[a-fA-F0-9]{64}$/.test(schemaHash))) {
     return c.json({ error: 'INVALID_SCHEMA_HASH_MUST_BE_HEX' }, 400);
   }
   if (parentDealId !== undefined && (typeof parentDealId !== 'string' || !/^0x[a-fA-F0-9]{64}$/.test(parentDealId))) {
@@ -684,13 +918,18 @@ app.post('/deals', async (c) => {
   }
   const createdNow = Math.floor(Date.now() / 1000);
   const settledLast24h = await getSettledVolumeLast24h(c.env, createdNow);
-  const committedLast24h = await getCommittedVolumeLast24h(c.env, createdNow);
+  // Advisory creation check counts settled + FUNDED volume only
+  // (security review 2026-12-27): counting unfunded 'created' deals
+  // let anyone exhaust the daily cap for everyone with 5 unauthenticated
+  // fake creations. The binding enforcement is the atomic volume
+  // reservation at settle time (reserveDailyVolume).
+  const committedLast24h = await getCommittedVolumeLast24h(c.env, createdNow, undefined, false);
   if (committedLast24h + amountAtomic > caps.dailyVolumeCapAtomic) {
     return c.json(
       {
         error: 'DAILY_VOLUME_CAP_EXCEEDED',
         detail:
-          'Committed volume over the trailing 24h (settled plus in-flight deals) plus this deal would exceed this worker\'s daily safety cap (DAILY_VOLUME_CAP_USDC). Retry after older deals settle, refund or age out of the window, or ask the operator to raise the cap.',
+          'Committed volume over the trailing 24h (settled plus funded deals) plus this deal would exceed this worker\'s daily safety cap (DAILY_VOLUME_CAP_USDC). Retry after older volume ages out of the window, or ask the operator to raise the cap.',
         amountRaw,
         settledLast24hRaw: settledLast24h.toString(),
         settledLast24hUsdc: atomicToUsdc(settledLast24h),
@@ -940,27 +1179,11 @@ app.post('/v2/x402/settle', async (c) => {
   // needs it without re-deriving the intent (audit fix 2026-12-25).
   deal.deliveryWindow = typedIntent.deliveryWindow;
 
-  // Daily-cap recheck at settle (audit fix 2026-12-25): creation
-  // enforces the cap against committed volume, but a deal created
-  // hours ago settles against TODAY's window — without a recheck, a
-  // backlog of created deals could all settle into one window and
-  // blow through the cap. Committed volume excludes this deal (still
-  // in-flight); its own amount is added explicitly.
-  {
-    const caps = getSafetyCaps(c.env);
-    const committed = await getCommittedVolumeLast24h(c.env, Math.floor(Date.now() / 1000), dealId);
-    if (committed + BigInt(typedIntent.amount) > caps.dailyVolumeCapAtomic) {
-      return c.json(
-        {
-          x402Status: 'SETTLEMENT_FAILED',
-          reason: 'DAILY_VOLUME_CAP_EXCEEDED',
-          committedLast24hRaw: committed.toString(),
-          dailyVolumeCapRaw: caps.dailyVolumeCapAtomic.toString()
-        },
-        400
-      );
-    }
-  }
+  // Daily cap is enforced by the atomic volume reservation below,
+  // taken after the settle lock (and, for instant deals, after schema
+  // validation) immediately before the relayer submit — see
+  // reserveDailyVolume. The previous KV-read recheck here raced under
+  // parallel settles and KV eventual consistency.
 
   // H2: claim the per-deal settle lock IMMEDIATELY before the relayer
   // submit (see settleLockCall). A conflicting reservation means another
@@ -979,14 +1202,27 @@ app.post('/v2/x402/settle', async (c) => {
   }
 
   if (deal.mode === 'instant') {
-    const validate = ajv.compile(deal.expectedSchema);
-    if (!validate(deliverablePayload)) {
+    const schemaErrs = deliverableErrors(deal.expectedSchema, deliverablePayload);
+    if (schemaErrs) {
       // Definitive pre-submit failure: nothing was sent to the relayer,
       // so the lock is released and a corrected settle may retry at once.
       await settleLockCall(c.env, dealId, 'release');
       return c.json(
-        { x402Status: 'SETTLEMENT_FAILED', reason: 'DELIVERABLE_SCHEMA_MISMATCH', errors: validate.errors },
+        { x402Status: 'SETTLEMENT_FAILED', reason: 'DELIVERABLE_SCHEMA_MISMATCH', errors: schemaErrs },
         422
+      );
+    }
+    const volume = await reserveDailyVolume(c.env, dealId, typedIntent.amount, dealId);
+    if (!volume.ok) {
+      await settleLockCall(c.env, dealId, 'release');
+      return c.json(
+        {
+          x402Status: 'SETTLEMENT_FAILED',
+          reason: 'DAILY_VOLUME_CAP_EXCEEDED',
+          committedLast24hRaw: volume.committedRaw,
+          dailyVolumeCapRaw: volume.capRaw
+        },
+        400
       );
     }
 
@@ -1000,6 +1236,7 @@ app.post('/v2/x402/settle', async (c) => {
         // The submit happened; only its confirmation is unknown. Finalize
         // the lock so no second intent can fund while this one resolves.
         await settleLockCall(c.env, dealId, 'finalize', { txHash: result.txHash, onChainDealId });
+        await volumeCall(c.env, 'volume-finalize', { id: dealId });
         deal.status = 'submitted_pending_confirmation';
         deal.pendingSince = Math.floor(Date.now() / 1000);
         deal.settlementTxHash = result.txHash;
@@ -1007,12 +1244,14 @@ app.post('/v2/x402/settle', async (c) => {
         return pendingConfirmation(c, deal, result.txHash);
       }
       // Definitive on-chain revert: the deal did not fund. Release the
-      // lock so a corrected intent can be settled.
+      // lock and the volume reservation so a corrected intent can settle.
       await settleLockCall(c.env, dealId, 'release');
-      return c.json({ x402Status: 'SETTLEMENT_FAILED', reason: 'ON_CHAIN_REVERT', details: result.error }, 500);
+      await volumeCall(c.env, 'volume-release', { id: dealId });
+      return c.json({ x402Status: 'SETTLEMENT_FAILED', reason: 'ON_CHAIN_REVERT', details: publicRelayerError(result.error) }, 500);
     }
 
     await settleLockCall(c.env, dealId, 'finalize', { txHash: result.txHash, onChainDealId });
+    await volumeCall(c.env, 'volume-finalize', { id: dealId });
 
     deal.status = 'released';
     deal.settlementTxHash = result.txHash;
@@ -1039,6 +1278,19 @@ app.post('/v2/x402/settle', async (c) => {
   }
 
   // Held mode: fund now, deliverable is verified at release time.
+  const heldVolume = await reserveDailyVolume(c.env, dealId, typedIntent.amount, dealId);
+  if (!heldVolume.ok) {
+    await settleLockCall(c.env, dealId, 'release');
+    return c.json(
+      {
+        x402Status: 'SETTLEMENT_FAILED',
+        reason: 'DAILY_VOLUME_CAP_EXCEEDED',
+        committedLast24hRaw: heldVolume.committedRaw,
+        dailyVolumeCapRaw: heldVolume.capRaw
+      },
+      400
+    );
+  }
   const { result } = await submitToRelayer(c.env, {
     fn: 'fund',
     params: { intent: typedIntent, signature: signature as `0x${string}` }
@@ -1047,18 +1299,21 @@ app.post('/v2/x402/settle', async (c) => {
     if (result.error === 'CONFIRMATION_TIMEOUT_PENDING_UNKNOWN') {
       // Submit happened, confirmation unknown — finalize the lock (H2).
       await settleLockCall(c.env, dealId, 'finalize', { txHash: result.txHash, onChainDealId });
+      await volumeCall(c.env, 'volume-finalize', { id: dealId });
       deal.status = 'submitted_pending_confirmation';
       deal.pendingSince = Math.floor(Date.now() / 1000);
       deal.fundTxHash = result.txHash;
       await saveDeal(c.env, deal);
       return pendingConfirmation(c, deal, result.txHash);
     }
-    // Definitive on-chain revert: not funded — release the lock (H2).
+    // Definitive on-chain revert: not funded — release lock + volume (H2).
     await settleLockCall(c.env, dealId, 'release');
-    return c.json({ x402Status: 'SETTLEMENT_FAILED', reason: 'ON_CHAIN_REVERT', details: result.error }, 500);
+    await volumeCall(c.env, 'volume-release', { id: dealId });
+    return c.json({ x402Status: 'SETTLEMENT_FAILED', reason: 'ON_CHAIN_REVERT', details: publicRelayerError(result.error) }, 500);
   }
 
   await settleLockCall(c.env, dealId, 'finalize', { txHash: result.txHash, onChainDealId });
+  await volumeCall(c.env, 'volume-finalize', { id: dealId });
 
   const expiresAt = deal.createdAt + deal.expirySeconds;
   deal.status = 'funded';
@@ -1103,9 +1358,9 @@ app.post('/deals/:id/release', async (c) => {
   const authErr = await requireBuyerReleaseApproval(c, deal, onChainDealId, releaseSignature);
   if (authErr) return authErr;
 
-  const validate = ajv.compile(deal.expectedSchema);
-  if (!validate(deliverablePayload)) {
-    return c.json({ error: 'DELIVERABLE_SCHEMA_MISMATCH', errors: validate.errors }, 422);
+  const schemaErrs = deliverableErrors(deal.expectedSchema, deliverablePayload);
+  if (schemaErrs) {
+    return c.json({ error: 'DELIVERABLE_SCHEMA_MISMATCH', errors: schemaErrs }, 422);
   }
 
   const { result } = await submitToRelayer(c.env, {
@@ -1113,7 +1368,7 @@ app.post('/deals/:id/release', async (c) => {
     params: { dealId: onChainDealId as `0x${string}` }
   });
   if (!result.ok) {
-    return c.json({ error: 'ON_CHAIN_REVERT', details: result.error }, 500);
+    return c.json({ error: 'ON_CHAIN_REVERT', details: publicRelayerError(result.error) }, 500);
   }
 
   deal.status = 'released';
@@ -1188,9 +1443,9 @@ app.post('/deals/:id/release-milestone', async (c) => {
   const authErr = await requireBuyerReleaseApproval(c, deal, onChainDealId, releaseSignature, milestoneIndex);
   if (authErr) return authErr;
 
-  const validate = ajv.compile(deal.expectedSchema);
-  if (!validate(deliverablePayload)) {
-    return c.json({ error: 'DELIVERABLE_SCHEMA_MISMATCH', errors: validate.errors }, 422);
+  const schemaErrs = deliverableErrors(deal.expectedSchema, deliverablePayload);
+  if (schemaErrs) {
+    return c.json({ error: 'DELIVERABLE_SCHEMA_MISMATCH', errors: schemaErrs }, 422);
   }
 
   const { result } = await submitToRelayer(c.env, {
@@ -1198,7 +1453,7 @@ app.post('/deals/:id/release-milestone', async (c) => {
     params: { dealId: onChainDealId as `0x${string}`, milestoneIndex }
   });
   if (!result.ok) {
-    return c.json({ error: 'ON_CHAIN_REVERT', details: result.error }, 500);
+    return c.json({ error: 'ON_CHAIN_REVERT', details: publicRelayerError(result.error) }, 500);
   }
 
   deal.releasedMilestones = [...(deal.releasedMilestones ?? []), milestoneIndex];
@@ -1245,6 +1500,7 @@ app.post('/deals/:id/release-split', async (c) => {
     !Array.isArray(recipients) ||
     !Array.isArray(amounts) ||
     recipients.length === 0 ||
+    recipients.length > 100 || // relayer-gas bound (security review 2026-12-27)
     recipients.length !== amounts.length ||
     recipients.some((r: any) => typeof r !== 'string' || !/^0x[a-fA-F0-9]{40}$/.test(r)) ||
     amounts.some((a: any) => typeof a !== 'string' || !/^\d+$/.test(a) || BigInt(a) === 0n)
@@ -1274,9 +1530,9 @@ app.post('/deals/:id/release-split', async (c) => {
   const authErr = await requireBuyerSplitReleaseApproval(c, deal, onChainDealId, releaseSignature, recipients, amounts);
   if (authErr) return authErr;
 
-  const validate = ajv.compile(deal.expectedSchema);
-  if (!validate(deliverablePayload)) {
-    return c.json({ error: 'DELIVERABLE_SCHEMA_MISMATCH', errors: validate.errors }, 422);
+  const schemaErrs = deliverableErrors(deal.expectedSchema, deliverablePayload);
+  if (schemaErrs) {
+    return c.json({ error: 'DELIVERABLE_SCHEMA_MISMATCH', errors: schemaErrs }, 422);
   }
 
   const { result } = await submitToRelayer(c.env, {
@@ -1288,7 +1544,7 @@ app.post('/deals/:id/release-split', async (c) => {
     }
   });
   if (!result.ok) {
-    return c.json({ error: 'ON_CHAIN_REVERT', details: result.error }, 500);
+    return c.json({ error: 'ON_CHAIN_REVERT', details: publicRelayerError(result.error) }, 500);
   }
 
   deal.status = 'released';
@@ -1386,7 +1642,7 @@ app.post('/admin/premium', async (c) => {
   const adminErr = await requireAdminSecret(c);
   if (adminErr) return adminErr;
   const { buyer, premium } = await c.req.json();
-  if (!buyer || !HEX40.test(buyer)) {
+  if (typeof buyer !== 'string' || !HEX40.test(buyer)) {
     return c.json({ error: 'INVALID_BUYER_ADDRESS' }, 400);
   }
   if (typeof premium !== 'boolean') {
@@ -1406,7 +1662,7 @@ app.post('/admin/premium', async (c) => {
     params: { buyer: buyer as `0x${string}`, premium }
   });
   if (!result.ok) {
-    return c.json({ error: 'PREMIUM_ONCHAIN_SET_FAILED', details: result.error }, 502);
+    return c.json({ error: 'PREMIUM_ONCHAIN_SET_FAILED', details: publicRelayerError(result.error) }, 502);
   }
   await c.env.DEALS_KV.put(`premium:${buyer.toLowerCase()}`, premium ? '1' : '0');
   return c.json({ status: 'OK', buyer: buyer.toLowerCase(), premium, txHash: result.txHash });
@@ -1510,7 +1766,7 @@ app.get('/revenue/:dealId', async (c) => {
 app.post('/services', async (c) => {
   const { provider, taskType, title, description, priceUsdc, expectedSchema } = await c.req.json();
 
-  if (!provider || !HEX40.test(provider)) {
+  if (typeof provider !== 'string' || !HEX40.test(provider) || provider.toLowerCase() === ZERO_ADDRESS) {
     return c.json({ error: 'INVALID_PROVIDER_ADDRESS' }, 400);
   }
   if (typeof taskType !== 'string' || taskType.length === 0 || taskType.length > 128) {
@@ -1525,11 +1781,31 @@ app.post('/services', async (c) => {
   if (expectedSchema === undefined || typeof expectedSchema !== 'object' || expectedSchema === null) {
     return c.json({ error: 'MISSING_EXPECTED_SCHEMA' }, 400);
   }
+  // Same schema bounds as deal creation (security review 2026-12-27):
+  // listings previously stored an unbounded, uncompiled schema in KV.
+  {
+    const schemaJson = JSON.stringify(expectedSchema);
+    if (schemaJson.length > MAX_SCHEMA_CHARS) {
+      return c.json({ error: 'SCHEMA_TOO_LARGE', size: schemaJson.length }, 400);
+    }
+    const problem = schemaProblem(expectedSchema);
+    if (problem) return c.json({ error: 'INVALID_SCHEMA', detail: problem }, 400);
+    try {
+      compileSchema(expectedSchema);
+    } catch (err: any) {
+      return c.json({ error: 'INVALID_SCHEMA', detail: String(err?.message ?? err) }, 400);
+    }
+  }
   let amountRaw: string;
   try {
     amountRaw = usdcToAtomic(priceUsdc).toString();
   } catch {
     return c.json({ error: 'INVALID_PRICE_USDC' }, 400);
+  }
+  // A listing priced at 0 (sub-atomic rounding) or above the per-deal
+  // cap can never settle through this worker — reject it at the door.
+  if (BigInt(amountRaw) === 0n || BigInt(amountRaw) > getSafetyCaps(c.env).maxDealAtomic) {
+    return c.json({ error: 'PRICE_OUT_OF_RANGE', detail: 'priceUsdc must be positive and within the per-deal cap.' }, 400);
   }
 
   const serviceId = randomBytes32();
@@ -1628,7 +1904,7 @@ app.post('/deals/:id/refund', async (c) => {
       params: { dealId: disputedOnChainId as `0x${string}` }
     });
     if (!result.ok) {
-      return c.json({ error: 'ON_CHAIN_REVERT', details: result.error }, 500);
+      return c.json({ error: 'ON_CHAIN_REVERT', details: publicRelayerError(result.error) }, 500);
     }
     deal.status = 'refunded';
     deal.refundTxHash = result.txHash;
@@ -1694,7 +1970,7 @@ app.post('/deals/:id/refund', async (c) => {
         409
       );
     }
-    return c.json({ error: 'ON_CHAIN_REVERT', details: result.error }, 500);
+    return c.json({ error: 'ON_CHAIN_REVERT', details: publicRelayerError(result.error) }, 500);
   }
 
   deal.status = 'refunded';
@@ -1827,7 +2103,7 @@ app.post('/deals/:id/dispute', async (c) => {
   });
   if (!result.ok) {
     // The chain did not move, so worker state must not claim DISPUTED.
-    return c.json({ error: 'ON_CHAIN_REVERT', details: result.error }, 500);
+    return c.json({ error: 'ON_CHAIN_REVERT', details: publicRelayerError(result.error) }, 500);
   }
 
   const openedAt = Math.floor(Date.now() / 1000);
@@ -1882,9 +2158,9 @@ app.post('/deals/:id/dispute/resolve', async (c) => {
     // Owner decision: a deliverable is schema-checked when one is supplied;
     // with no deliverable the owner resolves on their own judgement.
     if (deliverablePayload !== undefined) {
-      const validate = ajv.compile(deal.expectedSchema);
-      if (!validate(deliverablePayload)) {
-        return c.json({ error: 'DELIVERABLE_SCHEMA_MISMATCH', errors: validate.errors }, 422);
+      const schemaErrs = deliverableErrors(deal.expectedSchema, deliverablePayload);
+      if (schemaErrs) {
+        return c.json({ error: 'DELIVERABLE_SCHEMA_MISMATCH', errors: schemaErrs }, 422);
       }
     }
     // Contract-side arbitration: resolveDispute charges 100 bps on the amount
@@ -1894,7 +2170,7 @@ app.post('/deals/:id/dispute/resolve', async (c) => {
       params: { dealId: onChainDealId as `0x${string}`, releaseToProvider: true }
     });
     if (!result.ok) {
-      return c.json({ error: 'ON_CHAIN_REVERT', details: result.error }, 500);
+      return c.json({ error: 'ON_CHAIN_REVERT', details: publicRelayerError(result.error) }, 500);
     }
     deal.status = 'released';
     deal.releaseTxHash = result.txHash;
@@ -1931,7 +2207,7 @@ app.post('/deals/:id/dispute/resolve', async (c) => {
     params: { dealId: onChainDealId as `0x${string}`, releaseToProvider: false }
   });
   if (!result.ok) {
-    return c.json({ error: 'ON_CHAIN_REVERT', details: result.error }, 500);
+    return c.json({ error: 'ON_CHAIN_REVERT', details: publicRelayerError(result.error) }, 500);
   }
   deal.status = 'refunded';
   deal.refundTxHash = result.txHash;
@@ -2116,6 +2392,25 @@ app.post('/x402/settle', async (c) => {
   if (BigInt(auth.validAfter) > BigInt(Math.floor(Date.now() / 1000))) {
     return c.json({ x402Version: 1, success: false, error: 'PAYMENT_NOT_YET_VALID' }, 422);
   }
+  // Party/amount sanity + authorization lifetime bound (security
+  // review 2026-12-27): zero-address or self payments and zero amounts
+  // previously reached the relayer and burned gas on a reverting tx;
+  // a validBefore years out is a long-lived bearer authorization.
+  if (
+    typeof auth.from !== 'string' || typeof auth.to !== 'string' ||
+    auth.from.toLowerCase() === ZERO_ADDRESS ||
+    auth.to.toLowerCase() === ZERO_ADDRESS ||
+    auth.from.toLowerCase() === auth.to.toLowerCase() ||
+    !/^\d+$/.test(String(auth.value)) || BigInt(auth.value) === 0n
+  ) {
+    return c.json({ x402Version: 1, success: false, error: 'INVALID_PAYMENT_PARTIES_OR_AMOUNT' }, 422);
+  }
+  if (BigInt(auth.validBefore) > BigInt(Math.floor(Date.now() / 1000) + 7 * 86400)) {
+    return c.json(
+      { x402Version: 1, success: false, error: 'PAYMENT_VALIDITY_TOO_LONG', detail: 'validBefore must be within 7 days.' },
+      422
+    );
+  }
 
   // 2. Derive the DealIntent from the authorization. This path only
   // ever settles instantly (fundAndSettle below), so the signed mode is
@@ -2214,25 +2509,10 @@ app.post('/x402/settle', async (c) => {
       400
     );
   }
+  // Daily cap: atomic volume reservation (see reserveDailyVolume),
+  // taken after the settle lock below so a replayed envelope cannot
+  // consume cap headroom. settledLast24h is reported for continuity.
   const settledLast24h = await getSettledVolumeLast24h(c.env, Math.floor(Date.now() / 1000));
-  const committedLast24h = await getCommittedVolumeLast24h(c.env, Math.floor(Date.now() / 1000));
-  if (committedLast24h + amountAtomic > caps.dailyVolumeCapAtomic) {
-    return c.json(
-      {
-        x402Version: 1,
-        success: false,
-        error: 'DAILY_VOLUME_CAP_EXCEEDED',
-        amountRaw: intent.amount,
-        settledLast24hRaw: settledLast24h.toString(),
-        settledLast24hUsdc: atomicToUsdc(settledLast24h),
-        committedLast24hRaw: committedLast24h.toString(),
-        committedLast24hUsdc: atomicToUsdc(committedLast24h),
-        dailyVolumeCapRaw: caps.dailyVolumeCapAtomic.toString(),
-        dailyVolumeCapUsdc: atomicToUsdc(caps.dailyVolumeCapAtomic)
-      },
-      429
-    );
-  }
 
   // Idempotency lock (audit fix 2026-12-25): this path previously had
   // NO settle lock — a replayed envelope reached the relayer every
@@ -2252,6 +2532,25 @@ app.post('/x402/settle', async (c) => {
       409
     );
   }
+  const volume = await reserveDailyVolume(c.env, lockDealId, intent.amount);
+  if (!volume.ok) {
+    await settleLockCall(c.env, lockDealId, 'release');
+    return c.json(
+      {
+        x402Version: 1,
+        success: false,
+        error: 'DAILY_VOLUME_CAP_EXCEEDED',
+        amountRaw: intent.amount,
+        settledLast24hRaw: settledLast24h.toString(),
+        settledLast24hUsdc: atomicToUsdc(settledLast24h),
+        committedLast24hRaw: volume.committedRaw,
+        committedLast24hUsdc: atomicToUsdc(BigInt(volume.committedRaw ?? '0')),
+        dailyVolumeCapRaw: caps.dailyVolumeCapAtomic.toString(),
+        dailyVolumeCapUsdc: atomicToUsdc(caps.dailyVolumeCapAtomic)
+      },
+      429
+    );
+  }
 
   const { result } = await submitToRelayer(c.env, {
     fn: 'fundAndSettle',
@@ -2262,6 +2561,7 @@ app.post('/x402/settle', async (c) => {
       // The submit may have landed — finalize the lock (same rule as
       // the /v2 path) so a blind retry cannot double-submit.
       await settleLockCall(c.env, lockDealId, 'finalize', { txHash: result.txHash, onChainDealId: lockDealId });
+      await volumeCall(c.env, 'volume-finalize', { id: lockDealId });
       return c.json(
         { x402Version: 1, success: false, error: 'PENDING_CONFIRMATION', txHash: result.txHash },
         202
@@ -2270,9 +2570,11 @@ app.post('/x402/settle', async (c) => {
     // Definitive non-submission/revert: release the lock so a
     // corrected retry is possible.
     await settleLockCall(c.env, lockDealId, 'release');
-    return c.json({ x402Version: 1, success: false, error: 'ON_CHAIN_REVERT', details: result.error }, 500);
+    await volumeCall(c.env, 'volume-release', { id: lockDealId });
+    return c.json({ x402Version: 1, success: false, error: 'ON_CHAIN_REVERT', details: publicRelayerError(result.error) }, 500);
   }
   await settleLockCall(c.env, lockDealId, 'finalize', { txHash: result.txHash, onChainDealId: lockDealId });
+  await volumeCall(c.env, 'volume-finalize', { id: lockDealId });
 
   const onChainDealId = lockDealId;
   await c.env.DEALS_KV.put(
@@ -2286,7 +2588,8 @@ app.post('/x402/settle', async (c) => {
       settlementTxHash: result.txHash,
       settledAt: Math.floor(Date.now() / 1000),
       via: 'x402'
-    })
+    }),
+    { expirationTtl: 90 * 86400 }
   );
   // Bare-x402 settle is an instant settlement: record revenue after the
   // relayer confirms. No deal record exists on this path, so taskType is

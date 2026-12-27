@@ -1,4 +1,4 @@
-import { createWalletClient, createPublicClient, Address, encodeFunctionData } from 'viem';
+import { createWalletClient, createPublicClient, Address, encodeFunctionData, keccak256 } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 import { base, baseSepolia } from 'viem/chains';
 import { RelayerRequest } from './types';
@@ -194,16 +194,26 @@ function chainForVault(vaultAddress: Address, env: Env) {
 
 export class RelayerQueue implements DurableObject {
   private queue: Promise<Response> = Promise.resolve(new Response());
-  private account;
+  private account: ReturnType<typeof privateKeyToAccount> | null = null;
   private walletClient;
   private publicClient;
+  private chainId: number;
   private cachedNonce: number | null = null;
   private configError: string | null = null;
 
   constructor(private state: DurableObjectState, private env: Env) {
-    this.account = privateKeyToAccount(env.RELAYER_PRIVATE_KEY);
+    // A missing/invalid RELAYER_PRIVATE_KEY must fail closed with a
+    // clean RELAYER_MISCONFIGURED response, not crash the DO
+    // constructor on every submission (security review 2026-12-27).
+    try {
+      if (!env.RELAYER_PRIVATE_KEY) throw new Error('RELAYER_PRIVATE_KEY is not set');
+      this.account = privateKeyToAccount(env.RELAYER_PRIVATE_KEY);
+    } catch (err: any) {
+      this.configError = `RELAYER_KEY_MISSING_OR_INVALID: ${err.message}`;
+    }
     try {
       const { chain, rpcUrls } = chainForVault(env.VAULT_ADDRESS, env);
+      this.chainId = chain.id;
       // Ordered RPC failover (utils/rpc.ts): reads abandon a hanging
       // endpoint after the short attempt timeout; submissions get the
       // longer write timeout. All endpoints down still throws.
@@ -212,20 +222,21 @@ export class RelayerQueue implements DurableObject {
         transport: failoverTransport(rpcUrls, RPC_READ_ATTEMPT_TIMEOUT_MS)
       });
       this.walletClient = createWalletClient({
-        account: this.account,
+        account: this.account ?? undefined,
         chain,
         transport: failoverTransport(rpcUrls, RPC_WRITE_ATTEMPT_TIMEOUT_MS)
       });
     } catch (err: any) {
       // Fail closed: keep the DO alive so submissions get a clean,
       // explicit refusal instead of an opaque constructor crash.
-      this.configError = err.message;
+      this.configError = this.configError ?? err.message;
+      this.chainId = baseSepolia.id;
       this.publicClient = createPublicClient({
         chain: baseSepolia,
         transport: failoverTransport(rpcUrlsForChain(false))
       });
       this.walletClient = createWalletClient({
-        account: this.account,
+        account: this.account ?? undefined,
         chain: baseSepolia,
         transport: failoverTransport(rpcUrlsForChain(false), RPC_WRITE_ATTEMPT_TIMEOUT_MS)
       });
@@ -295,14 +306,16 @@ export class RelayerQueue implements DurableObject {
         ];
       case 'setPremiumAgent':
         return [req.params.buyer, req.params.premium];
+      default:
+        throw new Error(`UNKNOWN_RELAYER_FN: ${(req as any)?.fn}`);
     }
   }
 
   private async handle(request: Request): Promise<Response> {
     try {
-      if (this.configError) {
+      if (this.configError || !this.account) {
         return new Response(
-          JSON.stringify({ ok: false, error: 'RELAYER_MISCONFIGURED', detail: this.configError }),
+          JSON.stringify({ ok: false, error: 'RELAYER_MISCONFIGURED', detail: this.configError ?? 'relayer account unavailable' }),
           { status: 500 }
         );
       }
@@ -338,19 +351,95 @@ export class RelayerQueue implements DurableObject {
         );
       }
 
-      const feeData = await this.publicClient.estimateFeesPerGas();
-      const maxFeePerGas = (feeData.maxFeePerGas * 120n) / 100n;
-      const maxPriorityFeePerGas = (feeData.maxPriorityFeePerGas * 120n) / 100n;
+      // --- Estimate, sign locally, then broadcast ---------------------
+      // Security review 2026-12-27: the old writeContract() path could
+      // throw AFTER the tx was accepted by an RPC endpoint (failover
+      // resubmission of the same signed tx to the next endpoint errors
+      // 'already known'; a response timeout looks identical). The catch
+      // returned a generic error, settle handlers treated it as a
+      // definitive revert, RELEASED the settle lock, and a client retry
+      // with a fresh intent nonce could fund the same deal twice.
+      // Now: estimation (which simulates the call) happens before
+      // signing, the tx hash is known before broadcast, and any
+      // broadcast-phase error that is not provably definitive returns
+      // CONFIRMATION_TIMEOUT_PENDING_UNKNOWN with the hash — handlers
+      // finalize the lock and reconcile resolves by hash.
+      const data = encodeFunctionData({ abi: VAULT_ABI, functionName: req.fn, args: args as any });
+      let gasEstimate: bigint;
+      try {
+        gasEstimate = await this.publicClient.estimateGas({
+          account: this.account.address,
+          to: this.env.VAULT_ADDRESS,
+          data
+        });
+      } catch (estErr: any) {
+        const msg = String(estErr?.message ?? '');
+        if (/insufficient funds/i.test(msg)) {
+          return new Response(JSON.stringify({ ok: false, error: 'RELAYER_INSUFFICIENT_ETH' }), { status: 500 });
+        }
+        const m = msg.match(/reverted with the following reason:\s*\n?\s*([A-Za-z_][A-Za-z0-9_]*)/)
+          ?? msg.match(/\b([A-Z][A-Z_]{3,})\b/);
+        return new Response(
+          JSON.stringify({
+            ok: false,
+            error: m ? `TX_REVERTED_ON_CHAIN:${m[1]}` : 'TX_REVERTED_ON_CHAIN'
+          }),
+          { status: 200 }
+        );
+      }
+      const gas = (gasEstimate * 120n) / 100n;
+      if (gas > 1_500_000n) {
+        // Sanity bound on relayer gas spend per submission (a split
+        // with thousands of recipients, a pathological vault loop):
+        // refuse rather than burn the relayer's ETH.
+        return new Response(JSON.stringify({ ok: false, error: 'GAS_ESTIMATE_TOO_HIGH' }), { status: 400 });
+      }
 
-      const txHash = await this.walletClient.writeContract({
-        address: this.env.VAULT_ADDRESS,
-        abi: VAULT_ABI,
-        functionName: req.fn,
-        args: args as any,
+      const feeData = await this.publicClient.estimateFeesPerGas();
+      const maxPriorityFeePerGas = (feeData.maxPriorityFeePerGas * 120n) / 100n;
+      let maxFeePerGas = (feeData.maxFeePerGas * 120n) / 100n;
+      if (maxFeePerGas < maxPriorityFeePerGas) maxFeePerGas = maxPriorityFeePerGas;
+
+      const serialized = await this.account.signTransaction({
+        chainId: this.chainId,
         nonce,
+        to: this.env.VAULT_ADDRESS,
+        data,
+        gas,
         maxFeePerGas,
-        maxPriorityFeePerGas
+        maxPriorityFeePerGas,
+        type: 'eip1559',
+        value: 0n
       });
+      const txHash = keccak256(serialized);
+
+      try {
+        await this.walletClient.sendRawTransaction({ serializedTransaction: serialized });
+      } catch (sendErr: any) {
+        const msg = String(sendErr?.message ?? '');
+        // Provably-definitive rejections: the signed tx can never land.
+        const definitive =
+          /nonce too low/i.test(msg) ||
+          /insufficient funds/i.test(msg) ||
+          /intrinsic gas too low/i.test(msg) ||
+          /max fee per gas less than block base fee/i.test(msg) ||
+          /gas limit reached/i.test(msg);
+        this.cachedNonce = null;
+        await this.state.storage.delete('cachedNonce');
+        if (definitive) {
+          return new Response(
+            JSON.stringify({ ok: false, txHash, error: `TX_REJECTED:${msg.slice(0, 200)}` }),
+            { status: 500 }
+          );
+        }
+        // Ambiguous ('already known', timeout, network): the tx may be
+        // in a mempool. Report pending-unknown with the hash so the
+        // settle lock stays finalized and reconcile can resolve it.
+        return new Response(
+          JSON.stringify({ ok: false, txHash, nonce, error: 'CONFIRMATION_TIMEOUT_PENDING_UNKNOWN' }),
+          { status: 202 }
+        );
+      }
 
       this.cachedNonce = nonce + 1;
       await this.state.storage.put('cachedNonce', nonce + 1);
@@ -362,12 +451,7 @@ export class RelayerQueue implements DurableObject {
           timeout: 30_000,
           pollingInterval: 1_000
         })
-        .catch((err) => {
-          if (err.name === 'WaitForTransactionReceiptTimeoutError' || err.message?.includes('timed out')) {
-            return null;
-          }
-          throw err;
-        });
+        .catch(() => null); // any receipt-wait failure = confirmation unknown, never definitive
 
       if (receipt === null) {
         // Confirmation unknown (audit fix 2026-12-25): do NOT keep the

@@ -363,3 +363,15 @@ export function buildUniversalDealIntent(deal: {
     deliveryWindow: deal.deliveryWindow ?? '0'
   };
 }
+
+/** KV TTL (seconds) for a deal record: must outlive the deal expiry,
+ *  the signed delivery window (refundOpensAt can be fundedAt+30d) and
+ *  the 14d dispute horizon, plus a day of slack. The old
+ *  expirySeconds+1d deleted records weeks before their refund window
+ *  opened, and several background paths re-put records with NO TTL,
+ *  making them permanent (security review 2026-12-27). */
+export function dealRecordTtlSeconds(deal: any): number {
+  const windowSecs = Number(deal?.deliveryWindow ?? deal?.intent?.deliveryWindow ?? 0) || 0;
+  const disputeSecs = deal?.status === 'disputed' ? 14 * 86400 : 0;
+  return Math.max(deal?.expirySeconds ?? 3600, windowSecs, disputeSecs) + 86400;
+}

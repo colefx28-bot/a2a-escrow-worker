@@ -1,6 +1,6 @@
 import { parseAbi, Address } from 'viem';
 import { RelayerRequest } from './types';
-import { deriveDealId } from './utils/dealIntent';
+import { deriveDealId, dealRecordTtlSeconds } from './utils/dealIntent';
 import { publicClientForEnv, type RpcEnv } from './utils/rpc';
 import { recordZeroFeeRefund } from './utils/revenue';
 
@@ -42,7 +42,8 @@ export async function handleCronSweep(env: Env): Promise<void> {
       } catch {
         await env.DEALS_KV.put(
           `deadletter:${key.name}`,
-          JSON.stringify({ dealId: key.name, error: 'KV_VALUE_UNPARSEABLE_SWEEP_SKIPPED', loggedBy: 'CRON_RECONCILIATION' })
+          JSON.stringify({ dealId: key.name, error: 'KV_VALUE_UNPARSEABLE_SWEEP_SKIPPED', loggedBy: 'CRON_RECONCILIATION' }),
+          { expirationTtl: 30 * 86400 }
         );
         continue;
       }
@@ -60,7 +61,8 @@ export async function handleCronSweep(env: Env): Promise<void> {
           if (!onChainDealId) {
             await env.DEALS_KV.put(
               `deadletter:${deal.dealId}`,
-              JSON.stringify({ dealId: deal.dealId, error: 'ONCHAIN_DEAL_ID_UNKNOWN_REFUND_SKIPPED', loggedBy: 'CRON_RECONCILIATION' })
+              JSON.stringify({ dealId: deal.dealId, error: 'ONCHAIN_DEAL_ID_UNKNOWN_REFUND_SKIPPED', loggedBy: 'CRON_RECONCILIATION' }),
+              { expirationTtl: 30 * 86400 }
             );
             continue;
           }
@@ -82,7 +84,17 @@ export async function handleCronSweep(env: Env): Promise<void> {
             // NOTE: VAULT_ABI above is v1-shaped (5 return fields); the
             // v2 getter returns additional trailing fields, so extend it
             // before pointing VAULT_ADDRESS at a v2 vault.
-            if (onChainDeal[4] === 1) {
+            if (onChainDeal[4] === 2 || onChainDeal[4] === 3) {
+              // Chain already settled/refunded (direct vault call, or a
+              // release whose KV write was lost): heal the record so it
+              // stops counting as funded in-flight volume and stops
+              // being swept forever (security review 2026-12-27).
+              deal.status = onChainDeal[4] === 2 ? 'released' : 'refunded';
+              deal.healedFromChainAt = now;
+              await env.DEALS_KV.put(key.name, JSON.stringify(deal), {
+                expirationTtl: dealRecordTtlSeconds(deal)
+              });
+            } else if (onChainDeal[4] === 1) {
               // Gate on the ON-CHAIN refundOpensAt, not just the
               // worker-side expiry (audit fix 2026-12-25): since the
               // signed deliveryWindow landed, refundOpensAt =
@@ -117,7 +129,7 @@ export async function handleCronSweep(env: Env): Promise<void> {
               if (result.ok) {
                 deal.status = 'refunded';
                 deal.refundTxHash = result.txHash;
-                await env.DEALS_KV.put(key.name, JSON.stringify(deal));
+                await env.DEALS_KV.put(key.name, JSON.stringify(deal), { expirationTtl: dealRecordTtlSeconds(deal) });
                 // Normal refund: full principal back, zero fee — recorded
                 // (mode 'refund', feeRaw '0') so it is auditable. Record
                 // the UNRELEASED remainder (partial milestone releases
@@ -167,14 +179,19 @@ export async function handleCronSweep(env: Env): Promise<void> {
               } else if (!result.error?.includes('INVALID_DEAL_STATUS')) {
                 await env.DEALS_KV.put(
                   `deadletter:${deal.dealId}`,
-                  JSON.stringify({ dealId: deal.dealId, error: result.error, loggedBy: 'CRON_RECONCILIATION' })
+                  JSON.stringify({ dealId: deal.dealId, error: result.error, loggedBy: 'CRON_RECONCILIATION' }),
+                  { expirationTtl: 30 * 86400 }
                 );
               }
             }
           } catch (err: any) {
+            // Deadletters in KV are invisible unless someone lists them;
+            // mirror to Workers Logs so log-based alerts can fire.
+            console.error(`cron: sweep deadletter ${deal.dealId}: ${err.message}`);
             await env.DEALS_KV.put(
               `deadletter:${deal.dealId}`,
-              JSON.stringify({ dealId: deal.dealId, error: err.message, loggedBy: 'CRON_RECONCILIATION' })
+              JSON.stringify({ dealId: deal.dealId, error: err.message, loggedBy: 'CRON_RECONCILIATION' }),
+              { expirationTtl: 30 * 86400 }
             );
           }
         }

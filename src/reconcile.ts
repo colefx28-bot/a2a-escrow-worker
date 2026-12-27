@@ -1,6 +1,6 @@
 import { Address, parseAbi } from 'viem';
 import { publicClientForEnv, type RpcEnv } from './utils/rpc';
-import { deriveDealId } from './utils/dealIntent';
+import { deriveDealId, dealRecordTtlSeconds } from './utils/dealIntent';
 import { recordRevenue } from './utils/revenue';
 
 // Same minimal deals() fragment as src/cron.ts. NOTE: this ABI is
@@ -15,7 +15,34 @@ const VAULT_DEALS_ABI = parseAbi([
 interface Env extends RpcEnv {
   DEALS_KV: KVNamespace;
   DEAL_EXPIRY: DurableObjectNamespace;
+  IDEMPOTENCY_DO?: DurableObjectNamespace;
   VAULT_ADDRESS?: Address;
+}
+
+/** After reconcile PROVES a pending settle reverted or was dropped,
+ *  clear its settle lock and volume reservation so the deal can be
+ *  settled again. Without this the lock stayed COMPLETED for 24h
+ *  behind a KV status reset to 'created' — every retry 409'd
+ *  (security review 2026-12-27). Best-effort: failures self-clear
+ *  via the DO TTLs. */
+async function clearSettleLockAndVolume(env: Env, dealId: string): Promise<void> {
+  if (!env.IDEMPOTENCY_DO) return;
+  try {
+    const lockStub = env.IDEMPOTENCY_DO.get(env.IDEMPOTENCY_DO.idFromName(`settle:${dealId}`));
+    await lockStub.fetch('https://idempotency.internal/reset', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ key: dealId })
+    });
+    const volStub = env.IDEMPOTENCY_DO.get(env.IDEMPOTENCY_DO.idFromName('daily-volume:v1'));
+    await volStub.fetch('https://idempotency.internal/volume-release', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: dealId })
+    });
+  } catch {
+    /* TTLs are the backstop */
+  }
 }
 
 const PENDING_DROP_THRESHOLD_SECONDS = 600;
@@ -46,7 +73,12 @@ export async function reconcilePendingConfirmations(env: Env): Promise<void> {
       const raw = await env.DEALS_KV.get(key.name);
       if (!raw) continue;
 
-      const deal = JSON.parse(raw);
+      let deal: any;
+      try {
+        deal = JSON.parse(raw);
+      } catch {
+        continue; // one corrupt record must not kill every reconcile run
+      }
       if (deal.status !== 'submitted_pending_confirmation') continue;
 
       const txHash = deal.settlementTxHash ?? deal.fundTxHash;
@@ -88,7 +120,7 @@ export async function reconcilePendingConfirmations(env: Env): Promise<void> {
             needsRescheduling = true;
           }
 
-          await env.DEALS_KV.put(key.name, JSON.stringify(deal));
+          await env.DEALS_KV.put(key.name, JSON.stringify(deal), { expirationTtl: dealRecordTtlSeconds(deal) });
 
           if (needsRescheduling) {
             try {
@@ -100,13 +132,15 @@ export async function reconcilePendingConfirmations(env: Env): Promise<void> {
                   dealId: deal.dealId,
                   error: `ALARM_RESCHEDULE_FAILED: ${rescheduleErr.message}`,
                   occurredAt: now
-                })
+                }),
+                { expirationTtl: 30 * 86400 }
               );
             }
           }
         } else {
           deal.status = 'created';
           deal.lastRevertTxHash = txHash;
+          await clearSettleLockAndVolume(env, deal.dealId);
           deal.reconciledAt = now;
 
           let needsRescheduling = false;
@@ -116,7 +150,7 @@ export async function reconcilePendingConfirmations(env: Env): Promise<void> {
             needsRescheduling = true;
           }
 
-          await env.DEALS_KV.put(key.name, JSON.stringify(deal));
+          await env.DEALS_KV.put(key.name, JSON.stringify(deal), { expirationTtl: dealRecordTtlSeconds(deal) });
 
           if (needsRescheduling) {
             try {
@@ -128,7 +162,8 @@ export async function reconcilePendingConfirmations(env: Env): Promise<void> {
                   dealId: deal.dealId,
                   error: `ALARM_RESCHEDULE_FAILED: ${rescheduleErr.message}`,
                   occurredAt: now
-                })
+                }),
+                { expirationTtl: 30 * 86400 }
               );
             }
           }
@@ -187,7 +222,8 @@ export async function reconcilePendingConfirmations(env: Env): Promise<void> {
                 dealId: deal.dealId,
                 error: 'RECONCILE_CHAIN_CHECK_UNAVAILABLE_NOT_RESET',
                 occurredAt: now
-              })
+              }),
+            { expirationTtl: 30 * 86400 }
             );
             continue;
           }
@@ -210,12 +246,13 @@ export async function reconcilePendingConfirmations(env: Env): Promise<void> {
                 txHash
               });
             }
-            await env.DEALS_KV.put(key.name, JSON.stringify(deal));
+            await env.DEALS_KV.put(key.name, JSON.stringify(deal), { expirationTtl: dealRecordTtlSeconds(deal) });
             continue;
           }
 
           deal.status = 'created';
           deal.lastDroppedTxHash = txHash;
+          await clearSettleLockAndVolume(env, deal.dealId);
           deal.reconciledAt = now;
 
           let needsRescheduling = false;
@@ -225,7 +262,7 @@ export async function reconcilePendingConfirmations(env: Env): Promise<void> {
             needsRescheduling = true;
           }
 
-          await env.DEALS_KV.put(key.name, JSON.stringify(deal));
+          await env.DEALS_KV.put(key.name, JSON.stringify(deal), { expirationTtl: dealRecordTtlSeconds(deal) });
 
           if (needsRescheduling) {
             try {
@@ -237,7 +274,8 @@ export async function reconcilePendingConfirmations(env: Env): Promise<void> {
                   dealId: deal.dealId,
                   error: `ALARM_RESCHEDULE_FAILED: ${rescheduleErr.message}`,
                   occurredAt: now
-                })
+                }),
+                { expirationTtl: 30 * 86400 }
               );
             }
           }

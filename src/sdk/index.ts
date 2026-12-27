@@ -91,12 +91,13 @@ export interface Deal {
 
 export function computeFee(
   amountRaw: string,
-  opts?: { held?: boolean; buyerVolume?: string; isPremium?: boolean; hasReferrer?: boolean }
+  opts?: { held?: boolean; buyerVolume?: string; isPremium?: boolean; hasReferrer?: boolean; vaultVersion?: 'v1' | 'v2' }
 ): { fee: string; net: string; bpsCharged: number; referrerShare: string; feeSinkShare: string } {
   // Thin wrapper over the shared fee module — the single source of truth.
-  // Kept backwards compatible: computeFee(amount) is the instant schedule
-  // with no volume/premium/referrer. See src/utils/fees.ts for the table.
-  const q = quoteFee(amountRaw, opts?.held ?? false, opts?.buyerVolume ?? 0n, opts?.isPremium ?? false, opts?.hasReferrer ?? false);
+  // Defaults to the CONFIGURED v1 vault's schedule: no volume discount,
+  // premium, or referrer split (all v2-only). Pass vaultVersion:'v2'
+  // only when quoting against the v2 vault. See src/utils/fees.ts.
+  const q = quoteFee(amountRaw, opts?.held ?? false, opts?.buyerVolume ?? 0n, opts?.isPremium ?? false, opts?.hasReferrer ?? false, undefined, opts?.vaultVersion ?? 'v1');
   return { fee: q.fee, net: q.net, bpsCharged: q.bpsCharged, referrerShare: q.referrerShare, feeSinkShare: q.feeSinkShare };
 }
 
@@ -107,14 +108,32 @@ export class PaylaneClient {
   agentJson: any | null = null;
 
   constructor(baseUrl: string = DEFAULT_WORKER_URL, opts?: { chainId?: number; vaultAddress?: `0x${string}` }) {
+    // baseUrl decides where buyer signatures are sent and whose deal
+    // terms the buyer is asked to sign — https only (http loopback dev).
+    const parsed = new URL(baseUrl);
+    const loopback = ['localhost', '127.0.0.1', '::1'].includes(parsed.hostname);
+    if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && loopback)) {
+      throw new Error('PaylaneClient baseUrl must be https:// (http:// only for loopback)');
+    }
+    if (parsed.username || parsed.password) throw new Error('PaylaneClient baseUrl must not carry credentials');
     this.baseUrl = baseUrl.replace(/\/$/, '');
     // Defaults: Base mainnet + live v1 vault. A lone explicit chainId or
     // vaultAddress pulls its pair along (84532 <=> Sepolia vaults) so the
-    // EIP-712 domain can never silently mix chains.
+    // EIP-712 domain can never silently mix chains. An explicit MISMATCHED
+    // pair (mainnet chainId + Sepolia vault, or any other chainId) is
+    // rejected instead of producing signatures no vault will accept.
     const vault = opts?.vaultAddress?.toLowerCase();
     const vaultIsSepolia =
       vault === VAULT_SEPOLIA.toLowerCase() || vault === VAULT_V2_SEPOLIA.toLowerCase();
+    const vaultIsMainnet =
+      vault === VAULT_MAINNET.toLowerCase() || vault === VAULT_V2_MAINNET.toLowerCase();
     this.chainId = opts?.chainId ?? (vaultIsSepolia ? CHAIN_SEPOLIA : CHAIN_MAINNET);
+    if (this.chainId !== CHAIN_MAINNET && this.chainId !== CHAIN_SEPOLIA) {
+      throw new Error(`PaylaneClient chainId must be ${CHAIN_MAINNET} (Base) or ${CHAIN_SEPOLIA} (Base Sepolia)`);
+    }
+    if ((this.chainId === CHAIN_MAINNET && vaultIsSepolia) || (this.chainId === CHAIN_SEPOLIA && vaultIsMainnet)) {
+      throw new Error('PaylaneClient chainId/vaultAddress mismatch: Sepolia vaults pair with 84532, mainnet vaults with 8453');
+    }
     this.vaultAddress =
       opts?.vaultAddress ??
       ((this.chainId === CHAIN_SEPOLIA ? VAULT_SEPOLIA : VAULT_MAINNET) as `0x${string}`);
@@ -128,6 +147,7 @@ export class PaylaneClient {
   private async req(path: string, init?: RequestInit): Promise<any> {
     const res = await fetch(`${this.baseUrl}${path}`, {
       headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
+      signal: AbortSignal.timeout(30_000),
       ...init
     });
     const body = await res.json().catch(() => ({}));
@@ -155,9 +175,22 @@ export class PaylaneClient {
   }
 
   async createDeal(params: CreateDealParams): Promise<Deal> {
-    const amountRaw =
-      params.amountRaw ?? (params.amountUsdc !== undefined ? String(Math.round(params.amountUsdc * 1_000_000)) : undefined);
-    if (!amountRaw) throw new Error('createDeal needs amountUsdc or amountRaw');
+    let amountRaw = params.amountRaw;
+    if (amountRaw === undefined && params.amountUsdc !== undefined) {
+      // Exact decimal conversion — float Math.round mis-rounds (2.675)
+      // and would pass NaN/Infinity/negatives through as garbage strings.
+      if (!Number.isFinite(params.amountUsdc) || params.amountUsdc <= 0) {
+        throw new Error('createDeal amountUsdc must be a positive finite number');
+      }
+      const atomic = params.amountUsdc * 1_000_000;
+      if (Math.abs(atomic - Math.round(atomic)) > 1e-6) {
+        throw new Error('createDeal amountUsdc has more than 6 decimal places; pass amountRaw');
+      }
+      amountRaw = String(Math.round(atomic));
+    }
+    if (!amountRaw || !/^\d+$/.test(amountRaw) || BigInt(amountRaw) === 0n) {
+      throw new Error('createDeal needs a positive amountUsdc or amountRaw (atomic integer string)');
+    }
     return this.req('/deals', {
       method: 'POST',
       body: JSON.stringify({ ...params, amountRaw, amountUsdc: undefined })
@@ -165,7 +198,7 @@ export class PaylaneClient {
   }
 
   async getDeal(dealId: string): Promise<Deal> {
-    const res = await this.req(`/deals/${dealId}`);
+    const res = await this.req(`/deals/${encodeURIComponent(dealId)}`);
     return res.deal as Deal;
   }
 
@@ -350,7 +383,7 @@ export class PaylaneClient {
         await this.resolveOnChainDealId(dealId, opts.onChainDealId)
       );
     }
-    return this.req(`/deals/${dealId}/release`, {
+    return this.req(`/deals/${encodeURIComponent(dealId)}/release`, {
       method: 'POST',
       body: JSON.stringify({ deliverablePayload, ...(releaseSignature ? { releaseSignature } : {}) })
     });
@@ -373,7 +406,7 @@ export class PaylaneClient {
         milestoneIndex
       );
     }
-    return this.req(`/deals/${dealId}/release-milestone`, {
+    return this.req(`/deals/${encodeURIComponent(dealId)}/release-milestone`, {
       method: 'POST',
       body: JSON.stringify({ milestoneIndex, deliverablePayload, ...(releaseSignature ? { releaseSignature } : {}) })
     });
@@ -395,7 +428,7 @@ export class PaylaneClient {
         await this.resolveOnChainDealId(dealId, opts.onChainDealId)
       );
     }
-    return this.req(`/deals/${dealId}/release-split`, {
+    return this.req(`/deals/${encodeURIComponent(dealId)}/release-split`, {
       method: 'POST',
       body: JSON.stringify({ recipients, amounts, deliverablePayload, ...(releaseSignature ? { releaseSignature } : {}) })
     });
@@ -405,7 +438,7 @@ export class PaylaneClient {
    *  Also the exit for a timed-out dispute (14 days unresolved): the
    *  buyer then recovers the full remainder with no dispute fee. */
   async refund(dealId: string): Promise<any> {
-    return this.req(`/deals/${dealId}/refund`, { method: 'POST', body: JSON.stringify({}) });
+    return this.req(`/deals/${encodeURIComponent(dealId)}/refund`, { method: 'POST', body: JSON.stringify({}) });
   }
 
   /** POST /deals/:id/dispute — open a dispute on a funded held deal
@@ -427,7 +460,7 @@ export class PaylaneClient {
         await this.resolveOnChainDealId(dealId, opts.onChainDealId)
       );
     }
-    return this.req(`/deals/${dealId}/dispute`, {
+    return this.req(`/deals/${encodeURIComponent(dealId)}/dispute`, {
       method: 'POST',
       body: JSON.stringify({
         ...(opts?.reason ? { reason: opts.reason } : {}),
@@ -445,7 +478,7 @@ export class PaylaneClient {
     resolution: 'release' | 'refund',
     opts?: { adminSecret?: string; deliverablePayload?: unknown }
   ): Promise<any> {
-    return this.req(`/deals/${dealId}/dispute/resolve`, {
+    return this.req(`/deals/${encodeURIComponent(dealId)}/dispute/resolve`, {
       method: 'POST',
       headers: opts?.adminSecret ? { 'X-Admin-Secret': opts.adminSecret } : {},
       body: JSON.stringify({ resolution, ...(opts?.deliverablePayload !== undefined ? { deliverablePayload: opts.deliverablePayload } : {}) })
@@ -484,7 +517,7 @@ export class PaylaneClient {
 
   /** GET /revenue/:dealId — one deal's fee breakdown. */
   async getRevenueByDeal(dealId: string): Promise<any> {
-    return this.req(`/revenue/${dealId}`);
+    return this.req(`/revenue/${encodeURIComponent(dealId)}`);
   }
 
   /** POST /admin/premium — owner-only flag flip (needs ADMIN_SECRET).
@@ -522,7 +555,7 @@ export class PaylaneClient {
 
   /** GET /services/:id — one listing. */
   async getService(serviceId: string): Promise<any> {
-    return this.req(`/services/${serviceId}`);
+    return this.req(`/services/${encodeURIComponent(serviceId)}`);
   }
 
   /** POST /verify-escrow — verify an EIP-3009 authorization (no funds move). */

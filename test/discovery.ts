@@ -50,6 +50,67 @@ function makeIdempotencyStub(): any {
         storage.delete(key);
         return new Response(JSON.stringify({ status: 'RELEASED' }), { status: 200 });
       }
+      // Security review 2026-12-27: daily-volume reservations, admin
+      // gate and lock reset — mirror src/IdempotencyDO.ts semantics.
+      if (action === 'reset') {
+        storage.delete(key);
+        return new Response(JSON.stringify({ status: 'RESET' }), { status: 200 });
+      }
+      if (action.startsWith('volume-') || action.startsWith('admin-')) {
+        const b = JSON.parse(init.body);
+        if (action === 'admin-check') {
+          const k = `adminfail:${b.ip ?? 'unknown'}`;
+          const now = Date.now();
+          const rec = storage.get(k);
+          if (rec && now - rec.windowStart < 60000 && rec.count >= 20) {
+            return new Response(JSON.stringify({ status: 'RATE_LIMITED' }), { status: 429 });
+          }
+          const next = rec && now - rec.windowStart < 60000
+            ? { count: rec.count + 1, windowStart: rec.windowStart }
+            : { count: 1, windowStart: now };
+          storage.set(k, next);
+          return new Response(JSON.stringify({ status: 'ALLOWED', attempts: next.count }), { status: 200 });
+        }
+        if (action === 'admin-reset') {
+          storage.delete(`adminfail:${b.ip ?? 'unknown'}`);
+          return new Response(JSON.stringify({ status: 'RESET' }), { status: 200 });
+        }
+        const entries: Record<string, any> = storage.get('volume:entries') ?? {};
+        const nowSec = Math.floor(Date.now() / 1000);
+        for (const [id, e] of Object.entries(entries)) {
+          const ttl = e.status === 'settled' ? 86400 : 1800;
+          if (nowSec - e.at > ttl) delete entries[id];
+        }
+        const total = (): bigint => Object.values(entries).reduce((a: bigint, e: any) => a + BigInt(e.amountRaw), 0n);
+        if (action === 'volume-reserve') {
+          const amount = BigInt(b.amountRaw); const cap = BigInt(b.capRaw);
+          const floor = BigInt(b.floorRaw ?? '0');
+          const committed = total() > floor ? total() : floor;
+          const existing = entries[b.id];
+          if (existing?.status === 'settled') {
+            storage.set('volume:entries', entries);
+            return new Response(JSON.stringify({ status: 'ALREADY_COUNTED', committedRaw: committed.toString() }), { status: 409 });
+          }
+          const others = existing ? committed - BigInt(existing.amountRaw) : committed;
+          if (others + amount > cap) {
+            storage.set('volume:entries', entries);
+            return new Response(JSON.stringify({ status: 'CAP_EXCEEDED', committedRaw: committed.toString(), capRaw: cap.toString() }), { status: 429 });
+          }
+          entries[b.id] = { amountRaw: amount.toString(), at: nowSec, status: 'reserved' };
+          storage.set('volume:entries', entries);
+          return new Response(JSON.stringify({ status: 'RESERVED', committedRaw: (others + amount).toString() }), { status: 200 });
+        }
+        if (action === 'volume-finalize') {
+          if (entries[b.id]) entries[b.id] = { ...entries[b.id], status: 'settled', at: nowSec };
+          storage.set('volume:entries', entries);
+          return new Response(JSON.stringify({ status: 'SUCCESS', committedRaw: total().toString() }), { status: 200 });
+        }
+        if (action === 'volume-release') {
+          if (entries[b.id]?.status === 'reserved') delete entries[b.id];
+          storage.set('volume:entries', entries);
+          return new Response(JSON.stringify({ status: 'RELEASED', committedRaw: total().toString() }), { status: 200 });
+        }
+      }
       return new Response('Invalid action', { status: 400 });
     }
   };
@@ -116,7 +177,7 @@ async function main_() {
     eq(iface.protocolVersion, '1.0');
     if (!String(iface.url).startsWith('http://test')) throw new Error('interface url must be the request origin');
     eq(r.json.url, iface.url);
-    eq(r.json.provider.organization, 'Low Level Logic Labs LLC');
+    eq(r.json.provider.organization, 'Low Level Logic Labs'); // entity not yet formed — no LLC claim
     if (!r.json.capabilities) throw new Error('capabilities missing');
     eq(r.json.capabilities.streaming, false);
     eq(r.json.capabilities.pushNotifications, false);
@@ -145,7 +206,7 @@ async function main_() {
     const aj = await call('GET', '/.well-known/agent.json');
     eq(card.json.version, aj.json.version);
     includes(card.json.description, 'live on Base mainnet');
-    includes(card.json.description, 'NOT audited');
+    includes(card.json.description, 'NOT externally audited');
     includes(card.json.description, 'chainId 8453');
   });
 
@@ -166,7 +227,7 @@ async function main_() {
     includes(r.text, 'Permissionless refund');
     includes(r.text, 'max 100 USDC per deal');
     includes(r.text, 'live on Base mainnet');
-    includes(r.text, 'NOT audited');
+    includes(r.text, 'NOT externally audited');
     includes(r.text, '/.well-known/agent.json');
     includes(r.text, '/.well-known/agent-card.json');
     includes(r.text, 'https://github.com/colefx28-bot/a2a-escrow-worker');
@@ -185,6 +246,22 @@ async function main_() {
     const lines = r.text.split('\n').map((l) => l.trim());
     if (lines.includes('Disallow: /')) throw new Error('blanket Disallow: / present — discovery would be blocked');
     if (lines.includes('Disallow: /.well-known/agent.json')) throw new Error('agent.json disallowed');
+  });
+
+  await check('agent.json: no trustless/Stripe claim, signing spec present, v1 universal gated', async () => {
+    const aj = await call('GET', '/.well-known/agent.json');
+    if (/trustless/i.test(aj.json.description)) throw new Error('unqualified trustless claim');
+    if (/Stripe for AI/.test(aj.json.name)) throw new Error('Stripe name claim');
+    eq(aj.json.signing?.dealIntent?.domain?.name, 'A2AEscrowMonopolyEngine');
+    eq(aj.json.signing?.dealIntent?.types?.DealIntent?.length, 7);
+    if (aj.json.configuredChainId === 8453) {
+      eq(JSON.stringify(aj.json.chains), JSON.stringify([8453]));
+    }
+    // Mock env has no VAULT_ADDRESS -> Sepolia v1 default: universal gated.
+    eq(aj.json.universal.milestones, false);
+    eq(aj.json.universal.splitRelease, false);
+    const reg = await call('GET', '/registry');
+    eq(reg.json.universal.milestones, false);
   });
 
   console.log(`\n${passed} passed, ${failed} failed${failed ? ` — FAILED: ${failures.join(', ')}` : ''}`);

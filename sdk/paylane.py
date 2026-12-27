@@ -31,6 +31,7 @@ import re
 import secrets
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 USDC_SEPOLIA = "0x036CbD53842c5426634e7929541eC2318f3dCF7e"
@@ -115,7 +116,7 @@ def keccak_256(data: bytes) -> bytes:
 
 
 def compute_fee(amount_raw, held=False, buyer_volume=0, is_premium=False,
-                has_referrer=False):
+                has_referrer=False, vault_version="v1"):
     """Fee quote (atomic strings + bps). Single source of truth is the
     worker's src/utils/fees.ts — this mirrors it exactly:
     instant 150 bps flat; held 200 bps < 100 USDC / 150 bps >= 100
@@ -128,6 +129,12 @@ def compute_fee(amount_raw, held=False, buyer_volume=0, is_premium=False,
     gross = int(amount_raw)
     if gross <= 0:
         raise ValueError("amount must be positive")
+    if vault_version == "v1":
+        # Configured v1 vault: base schedule for everyone — no premium,
+        # volume discount, or referrer split (all v2-only).
+        is_premium = False
+        buyer_volume = 0
+        has_referrer = False
     if is_premium:
         return {"fee": "0", "net": str(gross), "referrer_share": "0",
                 "fee_sink_share": "0", "bps_charged": 0}
@@ -195,6 +202,15 @@ class PaylaneError(Exception):
 class PaylaneClient:
     def __init__(self, base_url=DEFAULT_WORKER_URL, chain_id=None,
                  vault_address=None):
+        # base_url decides where buyer signatures are sent and whose deal
+        # terms the buyer is asked to sign — https only (http loopback).
+        import urllib.parse as _up
+        _parts = _up.urlsplit(base_url)
+        _loopback = _parts.hostname in ("localhost", "127.0.0.1", "::1")
+        if _parts.scheme != "https" and not (_parts.scheme == "http" and _loopback):
+            raise ValueError("PaylaneClient base_url must be https:// (http:// only for loopback)")
+        if _parts.username or _parts.password:
+            raise ValueError("PaylaneClient base_url must not carry credentials")
         self.base_url = base_url.rstrip("/")
         # Defaults: Base mainnet + live v1 vault. A lone explicit chain_id
         # or vault_address pulls its pair along (84532 <=> Sepolia vaults).
@@ -204,6 +220,14 @@ class PaylaneClient:
             CHAIN_SEPOLIA if vault_is_sepolia else CHAIN_MAINNET)
         self.vault_address = vault_address or (
             VAULT_SEPOLIA if self.chain_id == CHAIN_SEPOLIA else VAULT_MAINNET)
+        # Reject mismatched explicit pairs / unknown chains instead of
+        # producing EIP-712 signatures no vault will accept.
+        if self.chain_id not in (CHAIN_MAINNET, CHAIN_SEPOLIA):
+            raise ValueError("chain_id must be 8453 (Base) or 84532 (Base Sepolia)")
+        _v = self.vault_address.lower()
+        if (self.chain_id == CHAIN_MAINNET and _v in (VAULT_SEPOLIA.lower(), VAULT_V2_SEPOLIA.lower())) or \
+           (self.chain_id == CHAIN_SEPOLIA and _v in (VAULT_MAINNET.lower(), VAULT_V2_MAINNET.lower())):
+            raise ValueError("chain_id/vault_address mismatch: Sepolia vaults pair with 84532, mainnet with 8453")
         self.agent_json = None
 
     # -- HTTP ---------------------------------------------------------------
@@ -213,7 +237,7 @@ class PaylaneClient:
             self.base_url + path, data=data, method=method,
             headers={"Content-Type": "application/json", **(headers or {})})
         try:
-            with urllib.request.urlopen(req) as resp:
+            with urllib.request.urlopen(req, timeout=30) as resp:
                 return json.loads(resp.read() or b"{}")
         except urllib.error.HTTPError as e:
             payload = json.loads(e.read() or b"{}")
@@ -238,7 +262,16 @@ class PaylaneClient:
         if amount_raw is None:
             if amount_usdc is None:
                 raise ValueError("create_deal needs amount_usdc or amount_raw")
-            amount_raw = str(round(amount_usdc * 1_000_000))
+            import math as _math
+            from decimal import Decimal as _Dec
+            if not _math.isfinite(amount_usdc) or amount_usdc <= 0:
+                raise ValueError("amount_usdc must be a positive finite number")
+            _atomic = _Dec(str(amount_usdc)) * 1_000_000
+            if _atomic != _atomic.to_integral_value():
+                raise ValueError("amount_usdc has more than 6 decimal places; pass amount_raw")
+            amount_raw = str(int(_atomic))
+        elif not re.fullmatch(r"\d+", str(amount_raw)) or int(amount_raw) <= 0:
+            raise ValueError("amount_raw must be a positive atomic integer string")
         body = {"payer": payer, "payee": payee, "amountRaw": amount_raw,
                 "expectedSchema": expected_schema}
         if expiry_seconds is not None:
@@ -262,7 +295,7 @@ class PaylaneClient:
         return self._req("/deals", method="POST", body=body)
 
     def get_deal(self, deal_id):
-        return self._req(f"/deals/{deal_id}")["deal"]
+        return self._req(f"/deals/{urllib.parse.quote(str(deal_id), safe='')}")["deal"]
 
     @staticmethod
     def random_nonce():
@@ -452,7 +485,7 @@ class PaylaneClient:
         body = {"deliverablePayload": deliverable_payload}
         if release_signature:
             body["releaseSignature"] = release_signature
-        return self._req(f"/deals/{deal_id}/release", method="POST", body=body)
+        return self._req(f"/deals/{urllib.parse.quote(str(deal_id), safe='')}/release", method="POST", body=body)
 
     def release_milestone(self, deal_id, milestone_index, deliverable_payload,
                           release_signature=None):
@@ -462,7 +495,7 @@ class PaylaneClient:
                 "deliverablePayload": deliverable_payload}
         if release_signature:
             body["releaseSignature"] = release_signature
-        return self._req(f"/deals/{deal_id}/release-milestone", method="POST",
+        return self._req(f"/deals/{urllib.parse.quote(str(deal_id), safe='')}/release-milestone", method="POST",
                          body=body)
 
     def release_split(self, deal_id, recipients, amounts, deliverable_payload,
@@ -473,14 +506,14 @@ class PaylaneClient:
                 "deliverablePayload": deliverable_payload}
         if release_signature:
             body["releaseSignature"] = release_signature
-        return self._req(f"/deals/{deal_id}/release-split", method="POST",
+        return self._req(f"/deals/{urllib.parse.quote(str(deal_id), safe='')}/release-split", method="POST",
                          body=body)
 
     def refund(self, deal_id):
         # Permissionless after expiry; zero fee, full principal back.
         # Also the exit for a timed-out dispute (14 days unresolved):
         # full remainder, no dispute fee.
-        return self._req(f"/deals/{deal_id}/refund", method="POST", body={})
+        return self._req(f"/deals/{urllib.parse.quote(str(deal_id), safe='')}/refund", method="POST", body={})
 
     def open_dispute(self, deal_id, reason=None, signature=None):
         # v2 vault only — 501 VAULT_V1_NO_DISPUTES on a v1 worker.
@@ -493,7 +526,7 @@ class PaylaneClient:
             body["reason"] = reason
         if signature:
             body["signature"] = signature
-        return self._req(f"/deals/{deal_id}/dispute", method="POST", body=body)
+        return self._req(f"/deals/{urllib.parse.quote(str(deal_id), safe='')}/dispute", method="POST", body=body)
 
     def resolve_dispute(self, deal_id, resolution, admin_secret,
                         deliverable_payload=None):
@@ -501,7 +534,7 @@ class PaylaneClient:
         body = {"resolution": resolution}
         if deliverable_payload is not None:
             body["deliverablePayload"] = deliverable_payload
-        return self._req(f"/deals/{deal_id}/dispute/resolve", method="POST",
+        return self._req(f"/deals/{urllib.parse.quote(str(deal_id), safe='')}/dispute/resolve", method="POST",
                          body=body,
                          headers={"X-Admin-Secret": admin_secret})
 
@@ -523,7 +556,7 @@ class PaylaneClient:
         return self._req(f"/revenue?{qs}")
 
     def revenue_by_deal(self, deal_id):
-        return self._req(f"/revenue/{deal_id}")
+        return self._req(f"/revenue/{urllib.parse.quote(str(deal_id), safe='')}")
 
     def set_premium(self, buyer, premium, admin_secret):
         # Flag flip only — the monthly premium fee is collected off-chain.
@@ -546,7 +579,7 @@ class PaylaneClient:
         return self._req(f"/services?{qs}" if qs else "/services")
 
     def get_service(self, service_id):
-        return self._req(f"/services/{service_id}")
+        return self._req(f"/services/{urllib.parse.quote(str(service_id), safe='')}")
 
     def verify_escrow(self, from_, to, value, valid_after, valid_before, nonce,
                       signature, chain_id=None):

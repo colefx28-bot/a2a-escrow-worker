@@ -70,6 +70,67 @@ function makeIdempotencyStub(): any {
         storage.delete(key);
         return new Response(JSON.stringify({ status: 'RELEASED' }), { status: 200 });
       }
+      // Security review 2026-12-27: daily-volume reservations, admin
+      // gate and lock reset — mirror src/IdempotencyDO.ts semantics.
+      if (action === 'reset') {
+        storage.delete(key);
+        return new Response(JSON.stringify({ status: 'RESET' }), { status: 200 });
+      }
+      if (action.startsWith('volume-') || action.startsWith('admin-')) {
+        const b = JSON.parse(init.body);
+        if (action === 'admin-check') {
+          const k = `adminfail:${b.ip ?? 'unknown'}`;
+          const now = Date.now();
+          const rec = storage.get(k);
+          if (rec && now - rec.windowStart < 60000 && rec.count >= 20) {
+            return new Response(JSON.stringify({ status: 'RATE_LIMITED' }), { status: 429 });
+          }
+          const next = rec && now - rec.windowStart < 60000
+            ? { count: rec.count + 1, windowStart: rec.windowStart }
+            : { count: 1, windowStart: now };
+          storage.set(k, next);
+          return new Response(JSON.stringify({ status: 'ALLOWED', attempts: next.count }), { status: 200 });
+        }
+        if (action === 'admin-reset') {
+          storage.delete(`adminfail:${b.ip ?? 'unknown'}`);
+          return new Response(JSON.stringify({ status: 'RESET' }), { status: 200 });
+        }
+        const entries: Record<string, any> = storage.get('volume:entries') ?? {};
+        const nowSec = Math.floor(Date.now() / 1000);
+        for (const [id, e] of Object.entries(entries)) {
+          const ttl = e.status === 'settled' ? 86400 : 1800;
+          if (nowSec - e.at > ttl) delete entries[id];
+        }
+        const total = (): bigint => Object.values(entries).reduce((a: bigint, e: any) => a + BigInt(e.amountRaw), 0n);
+        if (action === 'volume-reserve') {
+          const amount = BigInt(b.amountRaw); const cap = BigInt(b.capRaw);
+          const floor = BigInt(b.floorRaw ?? '0');
+          const committed = total() > floor ? total() : floor;
+          const existing = entries[b.id];
+          if (existing?.status === 'settled') {
+            storage.set('volume:entries', entries);
+            return new Response(JSON.stringify({ status: 'ALREADY_COUNTED', committedRaw: committed.toString() }), { status: 409 });
+          }
+          const others = existing ? committed - BigInt(existing.amountRaw) : committed;
+          if (others + amount > cap) {
+            storage.set('volume:entries', entries);
+            return new Response(JSON.stringify({ status: 'CAP_EXCEEDED', committedRaw: committed.toString(), capRaw: cap.toString() }), { status: 429 });
+          }
+          entries[b.id] = { amountRaw: amount.toString(), at: nowSec, status: 'reserved' };
+          storage.set('volume:entries', entries);
+          return new Response(JSON.stringify({ status: 'RESERVED', committedRaw: (others + amount).toString() }), { status: 200 });
+        }
+        if (action === 'volume-finalize') {
+          if (entries[b.id]) entries[b.id] = { ...entries[b.id], status: 'settled', at: nowSec };
+          storage.set('volume:entries', entries);
+          return new Response(JSON.stringify({ status: 'SUCCESS', committedRaw: total().toString() }), { status: 200 });
+        }
+        if (action === 'volume-release') {
+          if (entries[b.id]?.status === 'reserved') delete entries[b.id];
+          storage.set('volume:entries', entries);
+          return new Response(JSON.stringify({ status: 'RELEASED', committedRaw: total().toString() }), { status: 200 });
+        }
+      }
       return new Response('Invalid action', { status: 400 });
     }
   };
@@ -259,8 +320,8 @@ async function main() {
     eq(r.json.vaults.mainnet, '0xe088BF7A912D546fc250c74535E5Ee66d19b8F2d');
     includes(r.json.x402.networks, 'base-sepolia');
     eq(r.json.x402.asset, USDC_SEPOLIA);
-    eq(r.json.universal.milestones, true);
-    eq(r.json.universal.splitRelease, true);
+    eq(r.json.universal.milestones, false);
+    eq(r.json.universal.splitRelease, false);
     eq(r.json.universal.chaining, 'parentDealId');
     eq(r.json.sdk.typescript, 'sdk/paylane.ts');
     eq(r.json.sdk.python, 'sdk/paylane.py');

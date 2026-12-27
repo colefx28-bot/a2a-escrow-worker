@@ -1,5 +1,6 @@
 import { Hono } from 'hono';
 import { createPublicClient, parseAbi } from 'viem';
+import { privateKeyToAccount } from 'viem/accounts';
 import { base, baseSepolia } from 'viem/chains';
 import x402App from './x402';
 import { handleCronSweep } from './cron';
@@ -20,6 +21,7 @@ const VERSION = '7.1.0-monetized';
 const VAULT_SEPOLIA = '0xdbe6429d7f436Bded3F1e620c7878afe18fD221f';
 const VAULT_MAINNET = '0xe088BF7A912D546fc250c74535E5Ee66d19b8F2d';
 const VAULT_V2_SEPOLIA = '0xcbd4D168De6eD2B4F65F3B43edc3d11e698F91cb';
+const VAULT_V2_MAINNET = '0xf40892457D2540388287fE1DDDB0f738F0E3A0d7';
 const USDC_SEPOLIA = '0x036CbD53842c5426634e7929541eC2318f3dCF7e';
 const USDC_MAINNET = '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913';
 const FEE_SINK = '0x44b28353654bf6E94687aD3af17583263c2d6834';
@@ -45,20 +47,42 @@ function configuredX402(env: any): { network: string; asset: string } {
     : { network: 'base', asset: USDC_MAINNET };
 }
 
+// The chain THIS deployment settles on, from the configured vault.
+// Discovery must not imply one worker serves both chains: the Sepolia
+// vaults exist for testing, but a worker configured for mainnet cannot
+// settle a Sepolia deal (and vice versa) — an agent that signs for the
+// wrong chainId just burns a signature.
+function configuredChain(env: any): { chainId: number; vault: string; network: string } {
+  const v = String(env?.VAULT_ADDRESS ?? VAULT_SEPOLIA);
+  const sepolia =
+    v.toLowerCase() === VAULT_SEPOLIA.toLowerCase() ||
+    v.toLowerCase() === VAULT_V2_SEPOLIA.toLowerCase();
+  return sepolia
+    ? { chainId: 84532, vault: v, network: 'base-sepolia' }
+    : { chainId: 8453, vault: v, network: 'base' };
+}
+
 // Agent discovery: agents (and test-live.js / register-agent.js) look here
 // first. This was 404 on the live worker — every adapter that advertised
 // discovery was pointing at a dead URL.
 app.get('/.well-known/agent.json', (c) => {
   const caps = getSafetyCaps((c.env as any) ?? {});
   const v1Configured = configuredVaultIsV1(c.env as any);
+  const cfg = configuredChain(c.env as any);
   return c.json({
-    name: 'Paylane — Stripe for AI agents',
+    name: 'Paylane',
     description:
-      'Trustless USDC escrow for AI agents on Base — Schema-verified deliverable before settlement for small deals, on-chain hold + release/refund for larger deals. Fees only at settlement; refunds return full principal. Live on Base mainnet (chainId 8453); Sepolia testnet also supported. NOT audited.',
+      'USDC escrow for AI agents on Base — schema-verified deliverable before settlement for small deals, on-chain hold + release/refund for larger deals. Fees only at settlement; refunds return full principal. This deployment settles on ' +
+      (cfg.chainId === 8453
+        ? 'Base mainnet (chainId 8453) with real USDC'
+        : 'Base Sepolia testnet (chainId 84532) with test USDC') +
+      '; it does not settle the other chain. Release is executed by the operator key and requires a schema-valid deliverable AND the buyer ReleaseApproval signature. NOT externally audited.',
     organization: 'Paylane',
     protocol: 'A2A Escrow Monopoly Engine',
     version: VERSION,
-    chains: [8453, 84532],
+    configuredChainId: cfg.chainId,
+    configuredVault: cfg.vault,
+    chains: [cfg.chainId],
     token: 'USDC (6 decimals)',
     vault: {
       sepolia: VAULT_SEPOLIA,
@@ -100,12 +124,20 @@ app.get('/.well-known/agent.json', (c) => {
       version: 1,
       note: 'Standard x402 clients sign an EIP-3009 authorization; the v1 vault additionally requires a DealIntent-domain signature (payload.intentSignature) — see POST /x402/settle INTENT_SIGNATURE_REQUIRED. A future v2 vault accepting EIP-3009 directly will settle bare x402 payments.'
     },
-    universal: {
-      taskTypes: ['any'],
-      milestones: true,
-      splitRelease: true,
-      chaining: 'parentDealId'
-    },
+    universal: v1Configured
+      ? {
+          taskTypes: ['any'],
+          milestones: false,
+          splitRelease: false,
+          chaining: 'parentDealId',
+          note: 'Milestone/split release need the v2 vault; on this v1-configured worker those endpoints return 501 and no funds move.'
+        }
+      : {
+          taskTypes: ['any'],
+          milestones: true,
+          splitRelease: true,
+          chaining: 'parentDealId'
+        },
     sdk: {
       typescript: 'sdk/paylane.ts',
       python: 'sdk/paylane.py'
@@ -118,7 +150,7 @@ app.get('/.well-known/agent.json', (c) => {
     },
     monetization: {
       version: '7.1.0-monetized',
-      note: 'Fees only at settlement; refunds return full principal. Live on Base mainnet (chainId 8453); Sepolia testnet also supported. NOT audited. Premium monthly fee is collected off-chain (Stripe/billing), not by this worker.',
+      note: 'Fees only at settlement; refunds return full principal. NOT externally audited. Premium monthly fee is collected off-chain (Stripe/billing), not by this worker.',
       feeSchedule: {
         instant: { bps: 150, flat: true },
         held: { under100UsdcBps: 200, atOrAbove100UsdcBps: 150, tierThresholdUsdc: 100 },
@@ -184,6 +216,45 @@ app.get('/.well-known/agent.json', (c) => {
       v2Vault: 'raiseDispute (buyer or provider, once, only while HELD, free) freezes the deal — no release or split, and no refund, even after expiry — and starts a 14-day resolution deadline. Resolution is owner-only and binary (release the amount still held to the provider, or refund it to the buyer; no split). Dispute fee: 100 bps on the amount still held, charged on resolution win or lose, paid to feeSink and deducted from the payout (on a release the normal held fee also applies; referrer gets nothing; premium does not waive it). If the owner does not resolve within 14 days, resolution closes and the freeze lifts: anyone can then call refund() and the buyer recovers the full amount still held with NO dispute fee — no arbitration happened, so none is charged. The arbiter is the contract owner — a single key; ownership transfer is two-step (Ownable2Step: the new owner must accept), and arbitration follows ownership.',
       worker: 'POST /deals/:id/dispute opens a dispute on a funded held deal: the caller must be the deal\'s buyer or provider and prove it with an EIP-712 DisputeRaise signature over the on-chain deal id (401 without one, 403 for a non-party signature); the worker then submits raiseDisputeWithSig via the relayer and marks the deal disputed only after the chain call succeeds — worker state and chain state cannot diverge. POST /deals/:id/dispute/resolve (ADMIN_SECRET-gated, owner only) resolves it via the v2 vault\'s resolveDispute. On a v1-vault worker, dispute opening returns 501 VAULT_V1_NO_DISPUTES — v1 has no dispute function and the post-expiry refund is the remedy.'
     },
+    signing: {
+      note: 'Verify every field against the deal you asked for before signing: whoever controls the worker response controls what you are asked to sign. Buyer signatures are checked with OpenZeppelin SignatureChecker (EOA ECDSA and ERC-1271 contract wallets).',
+      dealIntent: {
+        primaryType: 'DealIntent',
+        domain: {
+          name: 'A2AEscrowMonopolyEngine',
+          version: '6',
+          chainId: cfg.chainId,
+          verifyingContract: cfg.vault
+        },
+        types: {
+          DealIntent: [
+            { name: 'buyer', type: 'address' },
+            { name: 'provider', type: 'address' },
+            { name: 'amount', type: 'uint256' },
+            { name: 'nonce', type: 'bytes32' },
+            { name: 'expiry', type: 'uint64' },
+            { name: 'mode', type: 'uint8' },
+            { name: 'deliveryWindow', type: 'uint64' }
+          ]
+        },
+        modeValues: { instant: 0, held: 1 },
+        deliveryWindowNote:
+          'Seconds from funding; 0 = the vault 1-hour floor. Expiry is only the funding deadline.'
+      },
+      releaseApproval: {
+        primaryType: 'ReleaseApproval',
+        domain: {
+          name: 'A2AEscrowMonopolyEngine',
+          version: '6',
+          chainId: cfg.chainId,
+          verifyingContract: cfg.vault
+        },
+        types: { ReleaseApproval: [{ name: 'dealId', type: 'bytes32' }] },
+        note: 'Over the ON-CHAIN deal id. Required (with a schema-valid deliverable) for every held release through this worker.'
+      },
+      permit:
+        'EIP-2612 USDC permit, only when POST /deals reports sign.permit.required; the response carries the exact permit typed data.'
+    },
     limits: {
       maxDealUsdc: atomicToUsdc(caps.maxDealAtomic),
       dailyVolumeCapUsdc: atomicToUsdc(caps.dailyVolumeCapAtomic),
@@ -244,9 +315,12 @@ app.get('/registry', (c) => {
     },
     universal: {
       taskTypes: ['any'],
-      milestones: true,
-      splitRelease: true,
-      chaining: 'parentDealId'
+      milestones: !v1Configured,
+      splitRelease: !v1Configured,
+      chaining: 'parentDealId',
+      ...(v1Configured
+        ? { note: 'Milestone/split release are v2-vault-only; this worker is configured for v1 and returns 501 for them.' }
+        : {})
     },
     health: { status: 'active', protocol: 'A2A Escrow Monopoly Engine', version: VERSION }
   });
@@ -264,12 +338,12 @@ app.get('/.well-known/agent-card.json', (c) => {
     protocolVersion: '1.0',
     name: 'Paylane',
     description:
-      'USDC escrow for AI-agent-to-agent payments on Base. A buyer agent commits to a JSON Schema for the deliverable; the provider is paid only after the deliverable validates against it. Small deals settle atomically; held deals sit on-chain in the escrow vault until released after verification or refunded in full after expiry (permissionless). The buyer never sends a transaction and needs no ETH — it signs a DealIntent (and, when required, a USDC permit) off-chain and the Paylane relayer submits. Fees (charged only at settlement/release): instant 1.5% flat; held 2% under 100 USDC, 1.5% at or above; minimum fee 0.001 USDC on instant settlements and 0.01 USDC on held settlements, never more than the deal; refunds are free and return full principal. Status: live on Base mainnet (chainId 8453), caps 100 USDC/deal and 500 USDC/day; Base Sepolia testnet also supported. NOT audited. Interface is HTTP+JSON REST (see /.well-known/agent.json for the full spec), not A2A JSON-RPC messaging.',
+      'USDC escrow for AI-agent-to-agent payments on Base. A buyer agent commits to a JSON Schema for the deliverable; the provider is paid only after the deliverable validates against it. Small deals settle atomically; held deals sit on-chain in the escrow vault until released after verification or refunded in full after expiry (permissionless). The buyer never sends a transaction and needs no ETH — it signs a DealIntent (and, when required, a USDC permit) off-chain and the Paylane relayer submits. Fees (charged only at settlement/release): instant 1.5% flat; held 2% under 100 USDC, 1.5% at or above; minimum fee 0.001 USDC on instant settlements and 0.01 USDC on held settlements, never more than the deal; refunds are free and return full principal. Status: live on Base mainnet (chainId 8453), caps 100 USDC/deal and 500 USDC/day. This deployment settles Base mainnet only. NOT externally audited. Interface is HTTP+JSON REST (see /.well-known/agent.json for the full spec), not A2A JSON-RPC messaging.',
     url: origin,
     supportedInterfaces: [
       { url: origin, protocolBinding: 'HTTP+JSON', protocolVersion: '1.0' }
     ],
-    provider: { organization: 'Low Level Logic Labs LLC', url: origin },
+    provider: { organization: 'Low Level Logic Labs', url: origin },
     version: VERSION,
     documentationUrl: `${origin}/.well-known/agent.json`,
     capabilities: {
@@ -315,7 +389,7 @@ app.get('/.well-known/agent-card.json', (c) => {
         id: 'release-held-deal',
         name: 'Release a held deal',
         description:
-          'Release a held (on-chain) deal to its provider: POST /deals/{dealId}/release with a deliverable that validates against the deal’s expectedSchema AND the buyer’s EIP-712 ReleaseApproval signature over the on-chain deal id (releaseSignature field) — a release without the buyer’s signature is rejected (401/403), so a provider cannot release its own deal. The relayer calls the vault’s release(); the held fee schedule applies. Milestone and split releases are available via POST /deals/{dealId}/release-milestone and /release-split and take the same buyer signature (per-milestone for milestone releases).',
+          'Release a held (on-chain) deal to its provider: POST /deals/{dealId}/release with a deliverable that validates against the deal’s expectedSchema AND the buyer’s EIP-712 ReleaseApproval signature over the on-chain deal id (releaseSignature field) — a release without the buyer’s signature is rejected (401/403), so a provider cannot release its own deal. The relayer calls the vault’s release(); the held fee schedule applies. Milestone and split releases need the v2 vault and return 501 on this v1-configured worker.',
         tags: ['escrow', 'release', 'held', 'usdc'],
         examples: ['POST /deals/0x<dealId>/release {"deliverable":{"done":true},"releaseSignature":"0x…"}'],
         inputModes: ['application/json'],
@@ -342,7 +416,7 @@ app.get('/llms.txt', (c) => {
   const origin = new URL(c.req.url).origin;
   const body = `# Paylane
 
-> USDC escrow for AI-agent-to-agent payments on Base. A buyer agent commits to a JSON Schema for the deliverable; the provider is paid only after the deliverable validates against it. Status: live on Base mainnet (chainId 8453) with real USDC, caps 100 USDC/deal and 500 USDC/day; Base Sepolia testnet also supported. The contract is NOT audited.
+> USDC escrow for AI-agent-to-agent payments on Base. A buyer agent commits to a JSON Schema for the deliverable; the provider is paid only after the deliverable validates against it. Status: live on Base mainnet (chainId 8453) with real USDC, caps 100 USDC/deal and 500 USDC/day. This deployment settles mainnet only; the Sepolia vaults below exist for testing and are not settled by this worker. The contract is NOT externally audited.
 
 Paylane is the trust layer for agent commerce: agents can pay each other with plain transfers or x402, but nothing checks the work before the money moves. Paylane does. Small deals settle atomically after schema verification; held deals are escrowed on-chain in the Paylane vault and are either released after the deliverable validates or refunded in full after expiry. The buyer never sends a transaction and never needs ETH — it signs an EIP-712 DealIntent (and, when required, an EIP-2612 USDC permit) off-chain, and the Paylane relayer submits the transactions and pays the gas.
 
@@ -471,12 +545,43 @@ app.get('/health', async (c) => {
   const envRpc = (c.env as any)?.BASE_RPC_URL as string | undefined;
   const isMainnet = envRpc
     ? !envRpc.includes('sepolia')
-    : vault.toLowerCase() === VAULT_MAINNET.toLowerCase();
+    : vault.toLowerCase() === VAULT_MAINNET.toLowerCase() ||
+      vault.toLowerCase() === VAULT_V2_MAINNET.toLowerCase();
   const expectedChainId = isMainnet ? base.id : baseSepolia.id;
   const rpcEndpoints = rpcUrlsForChain(isMainnet, envRpc);
   const rpc = rpcEndpoints[0];
   const problems: string[] = [];
+  const warnings: string[] = [];
   const checks: Record<string, unknown> = {};
+  // Config truthfulness (ops review 2026-12-27): ready must mean "a deal
+  // submitted now can settle", not just "RPC answers". Previously the
+  // relayer was hardcoded to the vault owner and relayerIsVaultOwner was
+  // unconditionally true, so a missing/rotated RELAYER_PRIVATE_KEY, a
+  // missing RELAYER_ALLOW_MAINNET opt-in, a dropped binding, or MOCK_MODE
+  // (fake tx hashes, no chain settlement) all still reported ready:true.
+  const envAny = (c.env as any) ?? {};
+  let relayerAddress: string | null = null;
+  try {
+    if (!envAny.RELAYER_PRIVATE_KEY) throw new Error('unset');
+    relayerAddress = privateKeyToAccount(envAny.RELAYER_PRIVATE_KEY).address;
+  } catch {
+    problems.push('RELAYER_KEY_MISSING_OR_INVALID');
+  }
+  checks.relayerKeyBound = relayerAddress !== null;
+  if (isMainnet && envAny.RELAYER_ALLOW_MAINNET !== '1') {
+    problems.push('RELAYER_ALLOW_MAINNET_NOT_SET');
+  }
+  if (envAny.MOCK_MODE === 'true') problems.push('MOCK_MODE_ENABLED');
+  if (envAny.FEE_SINK_ADDRESS && String(envAny.FEE_SINK_ADDRESS).toLowerCase() !== FEE_SINK.toLowerCase()) {
+    problems.push('FEE_SINK_ADDRESS_VAR_MISMATCHES_CODE_CONSTANT');
+  }
+  const bindingNames = ['DEALS_KV', 'RELAYER_QUEUE', 'IDEMPOTENCY_DO', 'DEAL_EXPIRY'];
+  const missingBindings = bindingNames.filter((b) => !envAny[b]);
+  checks.bindingsPresent = Object.fromEntries(bindingNames.map((b) => [b, !!envAny[b]]));
+  for (const b of missingBindings) problems.push(`BINDING_MISSING:${b}`);
+  checks.adminSecretSet = !!envAny.ADMIN_SECRET;
+  if (!envAny.ADMIN_SECRET) warnings.push('ADMIN_SECRET_NOT_SET_ADMIN_ENDPOINTS_DISABLED');
+  checks.deploymentVersionId = envAny.CF_VERSION_METADATA?.id ?? null;
   try {
     const client = createPublicClient({
       chain: isMainnet ? base : baseSepolia,
@@ -496,7 +601,7 @@ app.get('/health', async (c) => {
         client.readContract({ address: vault, abi: VAULT_ABI, functionName: 'owner' }),
         client.readContract({ address: vault, abi: VAULT_ABI, functionName: 'feeSink' }),
         client.readContract({ address: vault, abi: VAULT_ABI, functionName: 'paused' }),
-        client.getBalance({ address: '0x890598dDD178a78cf840419c9121b412C7CCa0EC' })
+        client.getBalance({ address: (relayerAddress ?? '0x890598dDD178a78cf840419c9121b412C7CCa0EC') as `0x${string}` })
       ])
     );
     checks.rpcChainId = chainId;
@@ -513,10 +618,16 @@ app.get('/health', async (c) => {
       problems.push(`VAULT_FEESINK_UNEXPECTED: ${feeSink}`);
     }
     if (paused) problems.push('VAULT_PAUSED');
-    checks.relayer = owner;
-    checks.relayerIsVaultOwner = true;
+    checks.relayer = relayerAddress;
+    checks.relayerIsVaultOwner =
+      relayerAddress !== null &&
+      relayerAddress.toLowerCase() === (owner as string).toLowerCase();
     checks.relayerEthWei = relayerBal.toString();
-    if (relayerBal === 0n) problems.push('RELAYER_HAS_NO_ETH');
+    // Gas runway: zero is not the failure line — the relayer stops
+    // settling well before that. <0.0002 ETH = ready:false;
+    // <0.001 ETH = warning so a top-up happens before it bites.
+    if (relayerBal < 200_000_000_000_000n) problems.push('RELAYER_ETH_CRITICALLY_LOW');
+    else if (relayerBal < 1_000_000_000_000_000n) warnings.push('RELAYER_ETH_LOW');
   } catch (e: any) {
     // Do not echo the raw RPC exception to unauthenticated callers
     // (endpoint internals); log it and report the fixed code.
@@ -524,7 +635,9 @@ app.get('/health', async (c) => {
     problems.push('RPC_UNAVAILABLE');
   }
   const body = {
-    status: 'active',
+    // NOTE: HTTP status stays 200 even when ready:false (existing
+    // clients/tests); monitors MUST assert ready===true, not just 200.
+    status: problems.length === 0 ? 'active' : 'degraded',
     protocol: 'A2A Escrow Monopoly Engine',
     version: VERSION,
     runtime: 'Cloudflare Workers (V8 Isolate)',
@@ -536,6 +649,7 @@ app.get('/health', async (c) => {
     rpcEndpoints,
     ready: problems.length === 0,
     problems,
+    warnings,
     checks
   };
   healthCache = { at: Date.now(), vault, body };
@@ -545,9 +659,38 @@ app.get('/health', async (c) => {
 export default {
   fetch: app.fetch,
   async scheduled(event: ScheduledEvent, env: any, ctx: ExecutionContext): Promise<void> {
-    ctx.waitUntil(Promise.all([
-      handleCronSweep(env),
-      reconcilePendingConfirmations(env)
-    ]));
+    // allSettled + log: Promise.all let one failing sweep mask the
+    // other and left no trace in Workers Logs (ops review 2026-12-27).
+    // Dispatch by trigger (security review 2026-12-27): every trigger
+    // ran BOTH jobs, so the full-KV-list refund sweep ran every
+    // 2 minutes
+    // (O(all deal records) KV reads, amplified by unauthenticated
+    // deal creation). Reconcile (pending confirmations) is the 2-min
+    // job; the refund sweep is hourly (DealExpiryDO alarms are the
+    // primary refund path). Unknown triggers run both (fail-safe).
+    // wrangler currently defines only the 2-min trigger, so the sweep
+    // rides the top-of-hour invocation of it; an hourly trigger (if
+    // re-added) runs both. Unknown triggers run both (fail-safe).
+    const topOfHour = new Date(event.scheduledTime).getUTCMinutes() === 0;
+    const jobDefs: Array<[string, Promise<void>]> =
+      event.cron === '*/2 * * * *' && !topOfHour
+        ? [['reconcilePendingConfirmations', reconcilePendingConfirmations(env)]]
+        : [
+            ['cronSweep', handleCronSweep(env)],
+            ['reconcilePendingConfirmations', reconcilePendingConfirmations(env)]
+          ];
+    const jobs = jobDefs.map(([, j]) => j);
+    ctx.waitUntil(
+      Promise.allSettled(jobs).then(
+        (results) => {
+          const names = jobDefs.map(([n]) => n);
+          results.forEach((r, i) => {
+            if (r.status === 'rejected') {
+              console.error(`scheduled ${names[i]} failed:`, r.reason?.message ?? String(r.reason));
+            }
+          });
+        }
+      )
+    );
   }
 };

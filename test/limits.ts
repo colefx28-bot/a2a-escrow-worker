@@ -74,6 +74,67 @@ function makeIdempotencyStub(): any {
         storage.delete(key);
         return new Response(JSON.stringify({ status: 'RELEASED' }), { status: 200 });
       }
+      // Security review 2026-12-27: daily-volume reservations, admin
+      // gate and lock reset — mirror src/IdempotencyDO.ts semantics.
+      if (action === 'reset') {
+        storage.delete(key);
+        return new Response(JSON.stringify({ status: 'RESET' }), { status: 200 });
+      }
+      if (action.startsWith('volume-') || action.startsWith('admin-')) {
+        const b = JSON.parse(init.body);
+        if (action === 'admin-check') {
+          const k = `adminfail:${b.ip ?? 'unknown'}`;
+          const now = Date.now();
+          const rec = storage.get(k);
+          if (rec && now - rec.windowStart < 60000 && rec.count >= 20) {
+            return new Response(JSON.stringify({ status: 'RATE_LIMITED' }), { status: 429 });
+          }
+          const next = rec && now - rec.windowStart < 60000
+            ? { count: rec.count + 1, windowStart: rec.windowStart }
+            : { count: 1, windowStart: now };
+          storage.set(k, next);
+          return new Response(JSON.stringify({ status: 'ALLOWED', attempts: next.count }), { status: 200 });
+        }
+        if (action === 'admin-reset') {
+          storage.delete(`adminfail:${b.ip ?? 'unknown'}`);
+          return new Response(JSON.stringify({ status: 'RESET' }), { status: 200 });
+        }
+        const entries: Record<string, any> = storage.get('volume:entries') ?? {};
+        const nowSec = Math.floor(Date.now() / 1000);
+        for (const [id, e] of Object.entries(entries)) {
+          const ttl = e.status === 'settled' ? 86400 : 1800;
+          if (nowSec - e.at > ttl) delete entries[id];
+        }
+        const total = (): bigint => Object.values(entries).reduce((a: bigint, e: any) => a + BigInt(e.amountRaw), 0n);
+        if (action === 'volume-reserve') {
+          const amount = BigInt(b.amountRaw); const cap = BigInt(b.capRaw);
+          const floor = BigInt(b.floorRaw ?? '0');
+          const committed = total() > floor ? total() : floor;
+          const existing = entries[b.id];
+          if (existing?.status === 'settled') {
+            storage.set('volume:entries', entries);
+            return new Response(JSON.stringify({ status: 'ALREADY_COUNTED', committedRaw: committed.toString() }), { status: 409 });
+          }
+          const others = existing ? committed - BigInt(existing.amountRaw) : committed;
+          if (others + amount > cap) {
+            storage.set('volume:entries', entries);
+            return new Response(JSON.stringify({ status: 'CAP_EXCEEDED', committedRaw: committed.toString(), capRaw: cap.toString() }), { status: 429 });
+          }
+          entries[b.id] = { amountRaw: amount.toString(), at: nowSec, status: 'reserved' };
+          storage.set('volume:entries', entries);
+          return new Response(JSON.stringify({ status: 'RESERVED', committedRaw: (others + amount).toString() }), { status: 200 });
+        }
+        if (action === 'volume-finalize') {
+          if (entries[b.id]) entries[b.id] = { ...entries[b.id], status: 'settled', at: nowSec };
+          storage.set('volume:entries', entries);
+          return new Response(JSON.stringify({ status: 'SUCCESS', committedRaw: total().toString() }), { status: 200 });
+        }
+        if (action === 'volume-release') {
+          if (entries[b.id]?.status === 'reserved') delete entries[b.id];
+          storage.set('volume:entries', entries);
+          return new Response(JSON.stringify({ status: 'RELEASED', committedRaw: total().toString() }), { status: 200 });
+        }
+      }
       return new Response('Invalid action', { status: 400 });
     }
   };
@@ -574,20 +635,64 @@ async function main_() {
     eq(atCap.json.mode, 'held');
   });
 
-  await check('CAPS: unsettled in-flight deals count toward the daily cap (committed volume)', async () => {
-    // Audit fix 2026-12-25: caps previously counted settled volume
-    // only — 100 unsettled 100-USDC deals could all settle past the
-    // 500 cap. In-flight deals now reserve against it.
+  await check('CAPS: unfunded creations cannot grief the daily cap (security review 2026-12-27)', async () => {
+    // Deal creation is unauthenticated: when 'created' deals counted
+    // as committed volume, 5 fake $100 creations exhausted the
+    // $500/day cap for everyone for 24h. Creation is now advisory
+    // (settled + funded only); enforcement is the atomic volume
+    // reservation at settle time.
     const { env } = makeEnv();
-    for (let i = 0; i < 5; i++) {
+    for (let i = 0; i < 6; i++) {
       const r = await call(env, 'POST', '/deals', { body: { ...base, amountRaw: '100000000' } });
-      eq(r.status, 200, `create ${i + 1} of 5`);
+      eq(r.status, 200, `create ${i + 1} of 6 must not be cap-blocked by unfunded deals`);
     }
-    const sixth = await call(env, 'POST', '/deals', { body: { ...base, amountRaw: '100000000' } });
-    eq(sixth.status, 400);
-    eq(sixth.json.error, 'DAILY_VOLUME_CAP_EXCEEDED');
-    eq(sixth.json.settledLast24hRaw, '0', 'nothing settled — the block is in-flight volume');
-    eq(sixth.json.committedLast24hRaw, '500000000');
+  });
+
+  await check('CAPS: parallel settles cannot race past the daily cap (atomic volume reservation)', async () => {
+    // 6 parallel $100 bare settles against a $500 cap: exactly 5 may
+    // reach the relayer. The old KV-read cap check let all 6 through.
+    const { env } = makeEnv();
+    const relBefore = relayerCalls.length;
+    const results = await Promise.all(
+      Array.from({ length: 6 }, () => x402Settle(env, '100000000'))
+    );
+    eq(results.filter((r) => r.status === 200).length, 5, 'exactly 5 settles succeed');
+    eq(results.filter((r) => r.status === 429).length, 1, 'the 6th is cap-rejected');
+    eq(relayerCalls.length, relBefore + 5, 'only 5 submissions reach the relayer');
+  });
+
+  await check('SCHEMA: $async / boolean / nested-quantifier schemas rejected at creation', async () => {
+    const { env } = makeEnv();
+    const asyncSchema = await call(env, 'POST', '/deals', {
+      body: { ...base, amountRaw: '1000000', expectedSchema: { $async: true, type: 'object', required: ['x'] } }
+    });
+    eq(asyncSchema.status, 400, '$async schema must be rejected (Promise-truthy validator bypass)');
+    const boolSchema = await call(env, 'POST', '/deals', {
+      body: { ...base, amountRaw: '1000000', expectedSchema: true }
+    });
+    eq(boolSchema.status, 400, 'boolean true schema accepts any deliverable');
+    const redos = await call(env, 'POST', '/deals', {
+      body: { ...base, amountRaw: '1000000', expectedSchema: { type: 'object', properties: { x: { type: 'string', pattern: '(a+)+$' } } } }
+    });
+    eq(redos.status, 400, 'catastrophic-backtracking pattern must be rejected');
+    const zero = await call(env, 'POST', '/deals', { body: { ...base, amountRaw: '0' } });
+    eq(zero.status, 400, 'zero amount is a clean 400, not a 500');
+  });
+
+  await check('ADMIN: parallel secret guesses are throttled atomically (20/min/IP)', async () => {
+    const { env } = makeEnv({ ADMIN_SECRET: 'test-admin-secret-value' });
+    const results = await Promise.all(
+      Array.from({ length: 30 }, () =>
+        call(env, 'POST', '/admin/premium', {
+          body: { buyer: buyer.address, premium: true },
+          headers: { 'X-Admin-Secret': 'wrong', 'CF-Connecting-IP': '203.0.113.7' }
+        })
+      )
+    );
+    const compared = results.filter((r) => r.status === 403).length;
+    const throttled = results.filter((r) => r.status === 429).length;
+    if (compared > 20) throw new Error(`expected at most 20 secret comparisons, got ${compared}`);
+    eq(compared + throttled, 30);
   });
 
   await check('CAPS: settle-time recheck blocks a settle that would breach the cap', async () => {

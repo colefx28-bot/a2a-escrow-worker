@@ -69,6 +69,10 @@ export async function getSettledVolumeLast24h(env: CapsEnv, nowSeconds: number):
     if (r.settledAt < cutoff) continue;
     if (r.mode === 'refund') continue;
     if (r.mode === 'dispute' && r.resolution === 'refund') continue;
+    // A malformed record must not throw here: this runs on the cap
+    // path of every deal creation/settle, so one corrupt KV value
+    // would 500 the whole worker (security review 2026-12-27).
+    if (!/^\d+$/.test(String(r.amountRaw ?? ''))) continue;
     total += BigInt(r.amountRaw);
   }
   return total;
@@ -95,7 +99,17 @@ const IN_FLIGHT_STATUSES = new Set(['created', 'submitted_pending_confirmation',
 export async function getCommittedVolumeLast24h(
   env: CapsEnv,
   nowSeconds: number,
-  excludeDealId?: string
+  excludeDealId?: string,
+  // Security review 2026-12-27: unfunded 'created' deals no longer
+  // count toward the cap by default at the call sites that pass
+  // includeCreated=false — deal creation is unauthenticated, so
+  // counting created deals let anyone exhaust the $500/day cap for
+  // everyone with 5 fake $100 creations (no signature, no funds).
+  // The cap is now enforced atomically at settle time by the
+  // daily-volume DO reservation (IdempotencyDO volume-*); this KV
+  // figure is the floor fed into that reservation, so it counts
+  // settled revenue + FUNDED in-flight deals only.
+  includeCreated = true
 ): Promise<bigint> {
   let total = await getSettledVolumeLast24h(env, nowSeconds);
   const cutoff = nowSeconds - 86400;
@@ -114,6 +128,7 @@ export async function getCommittedVolumeLast24h(
         continue;
       }
       if (!IN_FLIGHT_STATUSES.has(deal.status)) continue;
+      if (!includeCreated && deal.status === 'created') continue;
       if (typeof deal.createdAt !== 'number' || deal.createdAt < cutoff) continue;
       try {
         total += BigInt(deal.amountRaw);

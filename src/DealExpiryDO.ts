@@ -1,6 +1,6 @@
 import { Address, parseAbi } from 'viem';
 import { RelayerRequest } from './types';
-import { deriveDealId } from './utils/dealIntent';
+import { deriveDealId, dealRecordTtlSeconds } from './utils/dealIntent';
 import { publicClientForEnv, type RpcEnv } from './utils/rpc';
 import { recordZeroFeeRefund } from './utils/revenue';
 
@@ -56,7 +56,8 @@ export class DealExpiryDO implements DurableObject {
     if (retries > 6) {
       await this.env.DEALS_KV.put(
         `deadletter:${dealId}`,
-        JSON.stringify({ dealId, error: `REFUND_RETRIES_EXHAUSTED: ${reason}`, failedAt: new Date().toISOString() })
+        JSON.stringify({ dealId, error: `REFUND_RETRIES_EXHAUSTED: ${reason}`, failedAt: new Date().toISOString() }),
+        { expirationTtl: 30 * 86400 }
       );
       return;
     }
@@ -72,7 +73,12 @@ export class DealExpiryDO implements DurableObject {
     const rawData = await this.env.DEALS_KV.get(kvKey);
     if (!rawData) return;
 
-    const deal = JSON.parse(rawData);
+    let deal: any;
+    try {
+      deal = JSON.parse(rawData);
+    } catch {
+      return; // corrupt record: cron sweep deadletters it; alarm stops
+    }
     if (deal.status !== 'funded') {
       // Terminal states need no refund attempt. A deal still settling
       // ('created' / 'submitted_pending_confirmation') may become
@@ -90,7 +96,8 @@ export class DealExpiryDO implements DurableObject {
     if (!onChainDealId) {
       await this.env.DEALS_KV.put(
         `deadletter:${dealId}`,
-        JSON.stringify({ dealId, error: 'ONCHAIN_DEAL_ID_UNKNOWN_REFUND_SKIPPED', failedAt: new Date().toISOString() })
+        JSON.stringify({ dealId, error: 'ONCHAIN_DEAL_ID_UNKNOWN_REFUND_SKIPPED', failedAt: new Date().toISOString() }),
+        { expirationTtl: 30 * 86400 }
       );
       return;
     }
@@ -116,7 +123,7 @@ export class DealExpiryDO implements DurableObject {
         // Already refunded on-chain (e.g. buyer called refund()
         // directly — it is permissionless). Heal the KV record.
         deal.status = 'refunded';
-        await this.env.DEALS_KV.put(kvKey, JSON.stringify(deal));
+        await this.env.DEALS_KV.put(kvKey, JSON.stringify(deal), { expirationTtl: dealRecordTtlSeconds(deal) });
         return;
       }
       if (onChainStatus !== 1) {
@@ -165,7 +172,7 @@ export class DealExpiryDO implements DurableObject {
       if (result.ok) {
         deal.status = 'refunded';
         deal.refundTxHash = result.txHash;
-        await this.env.DEALS_KV.put(kvKey, JSON.stringify(deal));
+        await this.env.DEALS_KV.put(kvKey, JSON.stringify(deal), { expirationTtl: dealRecordTtlSeconds(deal) });
         // Normal refund: full principal back, zero fee — recorded
         // (mode 'refund', feeRaw '0') so it is auditable. The recorded
         // amount is the UNRELEASED remainder, not the deal total: after

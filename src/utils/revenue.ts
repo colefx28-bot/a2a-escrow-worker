@@ -79,6 +79,22 @@ const V1_VAULT_ADDRESSES = [
   '0xe088BF7A912D546fc250c74535E5Ee66d19b8F2d' // Base mainnet
 ];
 
+const SEPOLIA_VAULT_ADDRESSES = [
+  '0xdbe6429d7f436Bded3F1e620c7878afe18fD221f', // v1 Sepolia
+  '0xcbd4D168De6eD2B4F65F3B43edc3d11e698F91cb' // v2 Sepolia
+];
+
+/** Chain id for a record when the caller omits it: follows the
+ *  configured vault. The old hardcoded 84532 default mislabeled
+ *  mainnet cron/DO refund records as Sepolia (security review
+ *  2026-12-27). Unknown/absent vault stays Sepolia (fail-safe label,
+ *  matching the read-client default in utils/rpc.ts). */
+function chainIdOf(env: KVEnv): number {
+  const v = (env.VAULT_ADDRESS ?? '').toLowerCase();
+  if (!v) return 84532;
+  return SEPOLIA_VAULT_ADDRESSES.some((a) => a.toLowerCase() === v) ? 84532 : 8453;
+}
+
 function vaultVersionOf(env: KVEnv): 'v1' | 'v2' {
   const v = (env.VAULT_ADDRESS ?? '').toLowerCase();
   return V1_VAULT_ADDRESSES.some((a) => a.toLowerCase() === v) ? 'v1' : 'v2';
@@ -167,7 +183,7 @@ export async function recordRevenue(env: KVEnv, input: RecordRevenueInput): Prom
     payer: input.payer.toLowerCase(),
     payee: input.payee.toLowerCase(),
     settledAt: input.settledAt ?? Math.floor(Date.now() / 1000),
-    chainId: input.chainId ?? 84532,
+    chainId: input.chainId ?? chainIdOf(env),
     bpsCharged: quote.bpsCharged,
     ...(input.txHash ? { txHash: input.txHash } : {}),
     ...(input.milestoneIndex !== undefined ? { milestoneIndex: input.milestoneIndex } : {}),
@@ -209,7 +225,20 @@ export async function listRevenueRecords(env: KVEnv): Promise<RevenueRecord[]> {
       const raw = await env.DEALS_KV.get(k.name);
       if (!raw) continue;
       try {
-        out.push(JSON.parse(raw) as RevenueRecord);
+        const rec = JSON.parse(raw) as RevenueRecord;
+        // Shape-check before it reaches BigInt() sums in the caps /
+        // revenue paths: one malformed record must not 500 every
+        // cap check and dashboard read (security review 2026-12-27).
+        if (
+          typeof rec?.settledAt !== 'number' ||
+          !/^\d+$/.test(String(rec?.amountRaw ?? '')) ||
+          !/^\d+$/.test(String(rec?.feeRaw ?? '')) ||
+          !/^\d+$/.test(String(rec?.feeSinkShare ?? '')) ||
+          !/^\d+$/.test(String(rec?.referrerShare ?? ''))
+        ) {
+          continue;
+        }
+        out.push(rec);
       } catch {
         // Skip a corrupt record rather than failing the whole dashboard.
       }
