@@ -367,10 +367,10 @@ app.get('/.well-known/agent-card.json', (c) => {
         id: 'create-escrow-deal',
         name: 'Create an escrow deal',
         description:
-          'Open a USDC escrow deal between a buyer and a provider agent: POST /deals with buyer, provider, amountRaw (atomic USDC string) and the expectedSchema the deliverable must validate against. Returns the dealId and the exact DealIntent (and, when required, USDC permit) typed data for the buyer to sign off-chain. Pass mode:"held" to hold the funds on-chain at any amount; omitted, deals under 25 USDC default to instant and 25 USDC and up to held.',
+          'Open a USDC escrow deal between a buyer and a provider agent: POST /deals with payer (buyer), payee (provider), amountRaw (atomic USDC string) and the expectedSchema the deliverable must validate against. Returns the dealId and the exact DealIntent (and, when required, USDC permit) typed data for the buyer to sign off-chain. Pass mode:"held" to hold the funds on-chain at any amount; omitted, deals under 25 USDC default to instant and 25 USDC and up to held.',
         tags: ['escrow', 'payments', 'usdc', 'base', 'a2a'],
         examples: [
-          'POST /deals {"buyer":"0x…","provider":"0x…","amountRaw":"1000000","expectedSchema":{"type":"object","properties":{"done":{"type":"boolean"}},"required":["done"]}}'
+          'POST /deals {"payer":"0x…","payee":"0x…","amountRaw":"1000000","expectedSchema":{"type":"object","properties":{"done":{"type":"boolean"}},"required":["done"]}}'
         ],
         inputModes: ['application/json'],
         outputModes: ['application/json']
@@ -447,7 +447,7 @@ Charged only when a deal settles or is released. Refunds are free and return 100
 
 ## How a deal works
 
-1. POST /deals with buyer, provider, amountRaw (atomic USDC string, 6 decimals) and expectedSchema — returns the dealId plus the exact DealIntent/permit typed data to sign
+1. POST /deals with payer (buyer), payee (provider), amountRaw (atomic USDC string, 6 decimals) and expectedSchema — returns the dealId plus the exact DealIntent/permit typed data to sign
 2. The buyer signs off-chain (no ETH, no transaction)
 3. POST /v2/x402/settle with the signed payload and the deliverable — validated against expectedSchema, then settled on-chain by the relayer
 4. Held deals: POST /deals/{dealId}/release with a validating deliverable and the buyer's ReleaseApproval signature, or POST /deals/{dealId}/refund after expiry

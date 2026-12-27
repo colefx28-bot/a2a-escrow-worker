@@ -1,7 +1,6 @@
 import { Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { Address, verifyTypedData } from 'viem';
-import Ajv from 'ajv';
 import { DealIntent, RelayerRequest } from './types';
 import {
   DEAL_INTENT_TYPES,
@@ -20,6 +19,7 @@ import {
   validateIntentShape
 } from './utils/dealIntent';
 import { atomicToUsdc, quoteFee, quoteZeroFee, usdcToAtomic } from './utils/fees';
+import { deliverableErrors, schemaProblem } from './utils/schema';
 import { getSafetyCaps, getSettledVolumeLast24h, getCommittedVolumeLast24h } from './utils/limits';
 import {
   bucketize,
@@ -98,54 +98,12 @@ app.onError((err, c) => {
 });
 app.notFound((c) => c.json({ error: 'NOT_FOUND' }, 404));
 
-// --- Deliverable schema validation (security review 2026-12-27) -----------
-// Fresh Ajv per compile: the old shared instance threw
-// 'schema with id ... already exists' on the SECOND deal carrying the
-// same $id, 500ing its settle forever (after the lock was reserved).
-// $async schemas compile to an async validator whose return value is a
-// Promise — always truthy — so `if (!validate(payload))` passed ANY
-// deliverable. Async schemas are rejected at creation, and validation
-// requires the result to be exactly `true`.
-// Catastrophic-regex patterns (nested quantifiers, e.g. (a+)+$) hang
-// validation for seconds on a 31-char input (verified) — rejected at
-// creation by heuristic; pattern length is capped too.
-const NESTED_QUANTIFIER = /\([^)]*[+*][^)]*\)[+*{]/;
-function schemaProblem(schema: unknown): string | null {
-  if (typeof schema !== 'object' || schema === null || Array.isArray(schema)) {
-    return 'expectedSchema must be a JSON Schema object (boolean schemas are not accepted: `true` would accept any deliverable).';
-  }
-  const stack: unknown[] = [schema];
-  let nodes = 0;
-  while (stack.length) {
-    const node: any = stack.pop();
-    if (++nodes > 5000) return 'expectedSchema is too deeply nested.';
-    if (node && typeof node === 'object') {
-      if (node.$async) return 'Async JSON Schemas ($async) are not supported.';
-      for (const k of ['pattern', 'patternProperties']) {
-        const v = node[k];
-        const patterns = k === 'pattern' ? [v] : v && typeof v === 'object' ? Object.keys(v) : [];
-        for (const pat of patterns) {
-          if (typeof pat !== 'string') continue;
-          if (pat.length > 200) return 'Schema pattern exceeds 200 characters.';
-          if (NESTED_QUANTIFIER.test(pat)) {
-            return 'Schema pattern contains a nested quantifier (catastrophic-backtracking risk) and is not accepted.';
-          }
-        }
-      }
-      for (const v of Object.values(node)) stack.push(v);
-    }
-  }
-  return null;
-}
-function compileSchema(schema: unknown) {
-  return new Ajv().compile(schema as any);
-}
-/** Returns null when the deliverable is valid, else Ajv errors. */
-function deliverableErrors(schema: unknown, payload: unknown): unknown | null {
-  const validate = compileSchema(schema);
-  const result = validate(payload);
-  return result === true ? null : (validate.errors ?? [{ message: 'schema mismatch' }]);
-}
+// --- Deliverable schema validation -------------------------------------
+// Implemented in utils/schema.ts with a pure-interpreter validator
+// (@cfworker/json-schema). ajv was removed 2026-12-27: its compile()
+// uses `new Function`, which Cloudflare Workers forbids, so deal
+// creation and settle validation threw in production while local
+// (Node) tests passed. See utils/schema.ts for parity/hardening notes.
 
 const HELD_TIER_THRESHOLD = 25_000_000n;
 
@@ -763,13 +721,13 @@ app.post('/deals', async (c) => {
   ) {
     return c.json({ error: 'INVALID_PARTY_ADDRESSES' }, 400);
   }
-  // Schema must COMPILE at creation (audit fix 2026-12-25): previously
-  // only presence was checked, and every settle/release handler runs
-  // ajv.compile(deal.expectedSchema) inline — an invalid schema made
-  // those endpoints throw 500 forever for that deal (and, on the
-  // settle path, after the idempotency lock was reserved). A schema
-  // that compiles here compiles deterministically at settle time.
-  // Size is capped for the same reason (compile cost per request).
+  // Schema must be VALID at creation (audit fix 2026-12-25): previously
+  // only presence was checked, and an invalid schema made settle/release
+  // throw 500 forever for that deal (on the settle path, after the
+  // idempotency lock was reserved). schemaProblem meta-validates the
+  // schema and rejects unresolvable refs / uncompilable patterns, so a
+  // schema accepted here validates deterministically at settle time.
+  // Size is capped for the same reason (validation cost per request).
   {
     const schemaJson = JSON.stringify(expectedSchema);
     if (schemaJson.length > MAX_SCHEMA_CHARS) {
@@ -781,11 +739,6 @@ app.post('/deals', async (c) => {
     const problem = schemaProblem(expectedSchema);
     if (problem) {
       return c.json({ error: 'INVALID_SCHEMA', detail: problem }, 400);
-    }
-    try {
-      compileSchema(expectedSchema);
-    } catch (err: any) {
-      return c.json({ error: 'INVALID_SCHEMA', detail: String(err?.message ?? err) }, 400);
     }
   }
   // Self-referral earns nothing on-chain (contract treats buyer/provider
@@ -1782,7 +1735,7 @@ app.post('/services', async (c) => {
     return c.json({ error: 'MISSING_EXPECTED_SCHEMA' }, 400);
   }
   // Same schema bounds as deal creation (security review 2026-12-27):
-  // listings previously stored an unbounded, uncompiled schema in KV.
+  // listings previously stored an unbounded, unvalidated schema in KV.
   {
     const schemaJson = JSON.stringify(expectedSchema);
     if (schemaJson.length > MAX_SCHEMA_CHARS) {
@@ -1790,11 +1743,6 @@ app.post('/services', async (c) => {
     }
     const problem = schemaProblem(expectedSchema);
     if (problem) return c.json({ error: 'INVALID_SCHEMA', detail: problem }, 400);
-    try {
-      compileSchema(expectedSchema);
-    } catch (err: any) {
-      return c.json({ error: 'INVALID_SCHEMA', detail: String(err?.message ?? err) }, 400);
-    }
   }
   let amountRaw: string;
   try {
