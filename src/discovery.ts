@@ -142,9 +142,10 @@ package (paylane-mcp) with the same tools ships in the repo under mcp/.
 - POST /deals, GET /deals/{dealId}, GET /deals/{dealId}/receipt
 - POST /v2/x402/settle, POST /x402/settle, GET /x402/pay
 - POST /deals/{dealId}/release, /refund, /dispute, /dispute/resolve
-- GET /fees/quote?amount=<atomic>&held=true|false
+- GET /fees/quote?amountUsdc=<dollars>&mode=instant|held (or amount=<atomic>&held=true|false); /fees is an alias
 - GET /registry, GET /revenue, GET /revenue/{dealId}
-- POST /services, GET /services, GET /services/{id}
+- POST /services, GET /services (with providerStats), GET /services/{id}
+- GET /providers/{address}/reputation — validation-backed settled-deal track record (self-dealing possible, stated in response)
 - GET /erc8004/reputation, GET /erc8004/agent, GET /erc8004/feedback/{dealId}[/calldata]
 - GET /dashboard — human read-only status page; GET /dashboard/data — public aggregates
 

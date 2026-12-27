@@ -1574,9 +1574,25 @@ app.post('/deals/:id/release-split', async (c) => {
 // slice (or a remainder) — the tier is picked from the deal total, the
 // fee from `amount` (2026-11-10, see fees.ts G7). Omit it for a
 // whole-deal quote, where amount and total are the same.
-app.get('/fees/quote', async (c) => {
-  const amount = c.req.query('amount');
-  const heldParam = c.req.query('held');
+// Human-friendly alias (2026-12-27 competitor teardown): pricing pages
+// and humans think in dollars, not atomic units. amountUsdc=10&mode=held
+// is accepted alongside the original atomic amount + held=true|false.
+// /fees is an alias so the natural URL never 404s.
+const feesQuoteHandler = async (c: any) => {
+  let amount = c.req.query('amount');
+  const amountUsdcParam = c.req.query('amountUsdc');
+  if (!amount && amountUsdcParam) {
+    try {
+      amount = usdcToAtomic(amountUsdcParam).toString();
+    } catch {
+      return c.json({ error: 'INVALID_AMOUNT_USDC' }, 400);
+    }
+  }
+  const modeParam = c.req.query('mode');
+  if (modeParam !== undefined && !['instant', 'held'].includes(modeParam)) {
+    return c.json({ error: 'INVALID_MODE_MUST_BE_instant_or_held' }, 400);
+  }
+  const heldParam = c.req.query('held') ?? (modeParam === 'held' ? 'true' : undefined);
   const buyer = c.req.query('buyer');
   const referrer = c.req.query('referrer');
   const taskType = c.req.query('taskType');
@@ -1613,7 +1629,9 @@ app.get('/fees/quote', async (c) => {
     ...(taskType !== undefined ? { taskType } : {}),
     ...(dealTotal !== undefined ? { dealTotalRaw: dealTotal, dealTotalUsdc: atomicToUsdc(dealTotal) } : {})
   });
-});
+};
+app.get('/fees/quote', feesQuoteHandler);
+app.get('/fees', feesQuoteHandler);
 
 // POST /admin/premium {buyer, premium:boolean} — owner-only.
 // Auth: header X-Admin-Secret must equal env ADMIN_SECRET. Unset secret =>
@@ -1838,10 +1856,63 @@ app.get('/services', async (c) => {
     }
   }
   services.sort((a, b) => b.createdAt - a.createdAt);
+  // Validation-backed track record per provider (2026-12-27): settled
+  // deals are schema-validated releases recorded in revenue. Honest
+  // limits: listings are unauthenticated and self-dealing is possible,
+  // so stats are evidence, not endorsement.
+  const records = await listRevenueRecords(c.env);
+  for (const svc of services) {
+    svc.providerStats = providerStats(records, String(svc.provider ?? '').toLowerCase());
+  }
   return c.json({
     services,
     count: services.length,
+    note: 'Listings are unauthenticated and unmoderated. providerStats counts schema-validated settled deals recorded by this worker; self-dealing is possible.',
     ...(page.list_complete ? {} : { cursor: page.cursor })
+  });
+});
+
+// GET /providers/:address/reputation — validation-backed track record:
+// settled (schema-validated) deals, volume, distinct buyers, refunds.
+// The reputation signal competitors cannot fake without settling real
+// validated deals through escrow. Still gameable by self-dealing —
+// stated in the response, never hidden.
+function providerStats(records: Awaited<ReturnType<typeof listRevenueRecords>>, provider: string) {
+  const mine = records.filter((r) => r.payee === provider);
+  const settled = mine.filter((r) => r.mode !== 'refund');
+  const refunds = mine.filter((r) => r.mode === 'refund');
+  const volume = settled.reduce((a, r) => a + BigInt(r.amountRaw), 0n);
+  const fees = settled.reduce((a, r) => a + BigInt(r.feeRaw), 0n);
+  return {
+    settledDeals: settled.length,
+    volumeUsdc: atomicToUsdc(volume),
+    feesPaidUsdc: atomicToUsdc(fees),
+    distinctBuyers: new Set(settled.map((r) => r.payer)).size,
+    refunds: refunds.length,
+    lastSettledAt: settled.length ? Math.max(...settled.map((r) => r.settledAt)) : null
+  };
+}
+
+app.get('/providers/:address/reputation', async (c) => {
+  const address = c.req.param('address');
+  if (!HEX40.test(address)) return c.json({ error: 'INVALID_PROVIDER_ADDRESS' }, 400);
+  const provider = address.toLowerCase();
+  const records = await listRevenueRecords(c.env);
+  const svcPage = await c.env.DEALS_KV.list({ prefix: 'service:', limit: 1000 });
+  let listings = 0;
+  for (const k of svcPage.keys) {
+    const raw = await c.env.DEALS_KV.get(k.name);
+    if (!raw) continue;
+    try {
+      if (String(JSON.parse(raw).provider ?? '').toLowerCase() === provider) listings++;
+    } catch { /* skip corrupt listing */ }
+  }
+  return c.json({
+    provider,
+    ...providerStats(records, provider),
+    activeListings: listings,
+    basis: 'Schema-validated settled deals recorded by this worker (revenue records).',
+    limitations: 'No identity verification; self-dealing between wallets the same party controls is possible. Treat as evidence, not endorsement.'
   });
 });
 

@@ -611,7 +611,7 @@ contracts are not externally audited yet.
 - Settle: POST /v2/x402/settle
 - Release held deal: POST /deals/{dealId}/release
 - Refund held deal: POST /deals/{dealId}/refund
-- Fee quote: GET /fees/quote
+- Fee quote: GET /fees/quote?amountUsdc=10&mode=instant
 - Registry (vaults, fees, caps): GET /registry
 
 ## Contracts (Base mainnet)
@@ -637,7 +637,7 @@ contracts are not externally audited yet.
 - [Full document (llms-full.txt)](${origin}/llms-full.txt)
 - [SDK manifest / truth ledger](${origin}/sdk-manifest.json)
 - [OpenAPI](${origin}/openapi.json)
-- Validation receipts: GET /deals/{dealId}/receipt; ERC-8004: GET /erc8004/reputation, GET /erc8004/agent
+- Validation receipts: GET /deals/{dealId}/receipt; provider reputation: GET /providers/{address}/reputation; ERC-8004: GET /erc8004/reputation, GET /erc8004/agent
 - [Human dashboard](${origin}/dashboard): live health, totals, cap usage, recent settlements (read-only); aggregates at GET /dashboard/data
 - [Website](https://paylane-site.colefx28.workers.dev): product page (pay-lane.com pending DNS)
 - Operator: Low Level Logic Labs

@@ -15,7 +15,8 @@
     "test:schema": "tsx test/schema.ts",
     "test:assets": "tsx test/assets.ts",
     "test:read-everything": "tsx test/read-everything.ts",
-    "test:dashboard": "tsx test/dashboard.ts"
+    "test:dashboard": "tsx test/dashboard.ts",
+    "test:gaps": "tsx test/competitor-gaps.ts"
   },
   "dependencies": {
     "@cfworker/json-schema": "^4.2.0",
