@@ -95,6 +95,19 @@ function chainIdForVault(env: { VAULT_ADDRESS: Address }): number {
   return v === V1_VAULT_ADDRESS.toLowerCase() || v === V2_VAULT_ADDRESS.toLowerCase() ? CHAIN_SEPOLIA : CHAIN_MAINNET;
 }
 
+// x402 exact-scheme chain follows the configured vault, same rule as the
+// deal path: a known Sepolia vault => base-sepolia / Sepolia USDC, any
+// other (mainnet) vault => base / mainnet USDC. The USDC EIP-712 domain
+// name/version are "USD Coin" / "2" on BOTH chains (mainnet verified
+// on-chain 2026-12-27 via name()/version() reads on the Base USDC
+// contract); only chainId + verifyingContract differ.
+function x402Chain(env: { VAULT_ADDRESS: Address }): { chainId: number; network: string; usdc: string } {
+  const chainId = chainIdForVault(env);
+  return chainId === CHAIN_SEPOLIA
+    ? { chainId, network: 'base-sepolia', usdc: USDC_SEPOLIA }
+    : { chainId, network: 'base', usdc: USDC_MAINNET };
+}
+
 type RelayerResult = { ok: boolean; txHash?: string; error?: string };
 
 async function submitToRelayer(
@@ -389,7 +402,7 @@ function remainingAmount(deal: any): bigint {
   return BigInt(deal.amountRaw) - released;
 }
 
-/** Chain id for revenue records (v1 vault = Base Sepolia). */
+/** Chain id for revenue records (follows the configured vault). */
 function chainIdForRevenue(env: Bindings): number {
   return chainIdForVault(env);
 }
@@ -1486,7 +1499,8 @@ app.get('/revenue/:dealId', async (c) => {
 });
 
 // ---------------------------------------------------------------------------
-// "Earn as a provider" — public service listings (Sepolia testnet only).
+// "Earn as a provider" — public service listings (chain follows the
+// configured vault; live worker is Base mainnet).
 // NO AUTH on listing in this version — anyone can list anything. Spam /
 // abuse / impersonation is a KNOWN GAP: listings are not moderated, not
 // verified, and carry no reputation. Do not present a listing as vetted.
@@ -1967,20 +1981,21 @@ app.post('/deals/:id/dispute/resolve', async (c) => {
 // A future v2 vault that accepts EIP-3009 authorizations directly would let
 // bare x402 clients settle with no second signature.
 // ---------------------------------------------------------------------------
-function x402Accepts(amount: string, payTo: string, resource: string, description: string, taskType?: string) {
+function x402Accepts(env: Bindings, amount: string, payTo: string, resource: string, description: string, taskType?: string) {
+  const xc = x402Chain(env);
   return {
     x402Version: 1,
     accepts: [
       {
         scheme: 'exact',
-        network: 'base-sepolia',
+        network: xc.network,
         maxAmountRequired: amount,
         resource,
         description,
         mimeType: 'application/json',
         payTo,
         maxTimeoutSeconds: 3600,
-        asset: USDC_SEPOLIA,
+        asset: xc.usdc,
         extra: {
           name: 'USD Coin',
           version: '2',
@@ -2005,10 +2020,11 @@ app.get('/x402/pay', async (c) => {
     return c.json({ error: 'INVALID_PAYTO_ADDRESS' }, 400);
   }
 
-  return c.json(x402Accepts(amount, payTo, resource, description, taskType), 402);
+  return c.json(x402Accepts(c.env, amount, payTo, resource, description, taskType), 402);
 });
 
 app.post('/x402/settle', async (c) => {
+  const xc = x402Chain(c.env);
   const header = c.req.header('X-PAYMENT');
   if (!header) {
     return c.json(
@@ -2016,7 +2032,7 @@ app.post('/x402/settle', async (c) => {
         x402Version: 1,
         success: false,
         error: 'MISSING_X_PAYMENT_HEADER',
-        hint: 'GET /x402/pay?amount=<atomic>&payTo=<0x...> first, sign the authorization, then POST with header X-PAYMENT: base64(JSON {x402Version:1,scheme:"exact",network:"base-sepolia",payload:{signature,authorization:{from,to,value,validAfter,validBefore,nonce}}})'
+        hint: `GET /x402/pay?amount=<atomic>&payTo=<0x...> first, sign the authorization, then POST with header X-PAYMENT: base64(JSON {x402Version:1,scheme:"exact",network:"${xc.network}",payload:{signature,authorization:{from,to,value,validAfter,validBefore,nonce}}})`
       },
       402
     );
@@ -2036,9 +2052,9 @@ app.post('/x402/settle', async (c) => {
   if (envelope?.scheme !== 'exact') {
     return c.json({ x402Version: 1, success: false, error: 'UNSUPPORTED_SCHEME' }, 402);
   }
-  if (envelope?.network !== 'base-sepolia') {
+  if (envelope?.network !== xc.network) {
     return c.json(
-      { x402Version: 1, success: false, error: 'UNSUPPORTED_NETWORK', supportedNetworks: ['base-sepolia'] },
+      { x402Version: 1, success: false, error: 'UNSUPPORTED_NETWORK', supportedNetworks: [xc.network] },
       402
     );
   }
@@ -2062,7 +2078,7 @@ app.post('/x402/settle', async (c) => {
   try {
     authValid = await verifyTypedData({
       address: auth.from as Address,
-      domain: { name: 'USD Coin', version: '2', chainId: CHAIN_SEPOLIA, verifyingContract: USDC_SEPOLIA as Address },
+      domain: { name: 'USD Coin', version: '2', chainId: xc.chainId, verifyingContract: xc.usdc as Address },
       types: {
         TransferWithAuthorization: [
           { name: 'from', type: 'address' },
@@ -2132,7 +2148,7 @@ app.post('/x402/settle', async (c) => {
           domain: {
             name: 'A2AEscrowMonopolyEngine',
             version: '6',
-            chainId: CHAIN_SEPOLIA,
+            chainId: xc.chainId,
             verifyingContract: c.env.VAULT_ADDRESS
           },
           types: {
@@ -2166,7 +2182,7 @@ app.post('/x402/settle', async (c) => {
   try {
     intentSigValid = await verifyTypedData({
       address: intent.buyer,
-      domain: escrowDomain(CHAIN_SEPOLIA, c.env.VAULT_ADDRESS),
+      domain: escrowDomain(xc.chainId, c.env.VAULT_ADDRESS),
       types: DEAL_INTENT_TYPES,
       primaryType: 'DealIntent',
       message: intentMessage(intent),
@@ -2288,7 +2304,7 @@ app.post('/x402/settle', async (c) => {
     payer: intent.buyer,
     payee: intent.provider,
     referrer: x402Referrer,
-    chainId: CHAIN_SEPOLIA,
+    chainId: xc.chainId,
     txHash: result.txHash
   });
 
@@ -2296,7 +2312,7 @@ app.post('/x402/settle', async (c) => {
     x402Version: 1,
     success: true,
     txHash: result.txHash,
-    network: 'base-sepolia',
+    network: xc.network,
     payer: intent.buyer,
     payee: intent.provider,
     amountRaw: intent.amount,

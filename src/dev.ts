@@ -102,7 +102,7 @@ const idempotencyNS = makeIdempotencyNS();
 
 const PORT = Number(process.env.PORT ?? 8787);
 console.log(`[+] Paylane worker (local dev) on http://localhost:${PORT}`);
-console.log(`[+] Vault: ${VAULT_ADDRESS} (Base Sepolia 84532)`);
+console.log(`[+] Vault: ${VAULT_ADDRESS} (chain follows VAULT_ADDRESS; dev default is Base Sepolia 84532)`);
 
 serve({
   fetch: (req) => {

@@ -14,7 +14,10 @@
 // Notes: amounts are USDC atomic units (6 decimals) on the wire. The v1
 // vault settles a signed EIP-712 DealIntent (domain A2AEscrowMonopolyEngine
 // v6, verifyingContract = vault). Milestone/split release need the v2 vault
-// and 501 on the v1 vault. Sepolia testnet only until a mainnet vault exists.
+// and 501 on the v1 vault. Defaults target Base MAINNET (chainId 8453,
+// live v1 vault, real USDC — caps 100 USDC/deal, 500 USDC/day, NOT
+// audited). For Base Sepolia testnet pass
+// { chainId: 84532, vaultAddress: VAULT_SEPOLIA } explicitly.
 import { PrivateKeyAccount, parseSignature, verifyTypedData } from 'viem';
 import type { DealIntent } from '../types';
 import {
@@ -35,6 +38,12 @@ import { quoteFee } from '../utils/fees';
 export const USDC_SEPOLIA = '0x036CbD53842c5426634e7929541eC2318f3dCF7e';
 export const USDC_MAINNET = '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913';
 export const VAULT_SEPOLIA = '0xdbe6429d7f436Bded3F1e620c7878afe18fD221f';
+export const VAULT_MAINNET = '0xe088BF7A912D546fc250c74535E5Ee66d19b8F2d';
+export const VAULT_V2_SEPOLIA = '0xcbd4D168De6eD2B4F65F3B43edc3d11e698F91cb';
+export const VAULT_V2_MAINNET = '0xf40892457D2540388287fE1DDDB0f738F0E3A0d7';
+export const DEFAULT_WORKER_URL = 'https://a2a-escrow-worker.colefarrar70.workers.dev';
+export const CHAIN_MAINNET = 8453;
+export const CHAIN_SEPOLIA = 84532;
 export const FEE_SINK = '0x44b28353654bf6E94687aD3af17583263c2d6834';
 export const HELD_TIER_THRESHOLD_USDC = 25;
 
@@ -97,10 +106,23 @@ export class PaylaneClient {
   readonly vaultAddress: `0x${string}`;
   agentJson: any | null = null;
 
-  constructor(baseUrl: string, opts?: { chainId?: number; vaultAddress?: `0x${string}` }) {
+  constructor(baseUrl: string = DEFAULT_WORKER_URL, opts?: { chainId?: number; vaultAddress?: `0x${string}` }) {
     this.baseUrl = baseUrl.replace(/\/$/, '');
-    this.chainId = opts?.chainId ?? 84532; // Base Sepolia; live vault chain
-    this.vaultAddress = opts?.vaultAddress ?? (VAULT_SEPOLIA as `0x${string}`);
+    // Defaults: Base mainnet + live v1 vault. A lone explicit chainId or
+    // vaultAddress pulls its pair along (84532 <=> Sepolia vaults) so the
+    // EIP-712 domain can never silently mix chains.
+    const vault = opts?.vaultAddress?.toLowerCase();
+    const vaultIsSepolia =
+      vault === VAULT_SEPOLIA.toLowerCase() || vault === VAULT_V2_SEPOLIA.toLowerCase();
+    this.chainId = opts?.chainId ?? (vaultIsSepolia ? CHAIN_SEPOLIA : CHAIN_MAINNET);
+    this.vaultAddress =
+      opts?.vaultAddress ??
+      ((this.chainId === CHAIN_SEPOLIA ? VAULT_SEPOLIA : VAULT_MAINNET) as `0x${string}`);
+  }
+
+  /** x402 exact-scheme network name for this client's chain. */
+  get network(): string {
+    return this.chainId === CHAIN_SEPOLIA ? 'base-sepolia' : 'base';
   }
 
   private async req(path: string, init?: RequestInit): Promise<any> {
@@ -513,7 +535,10 @@ export class PaylaneClient {
     signature: `0x${string}`;
     chainId?: number;
   }): Promise<any> {
-    return this.req('/verify-escrow', { method: 'POST', body: JSON.stringify(params) });
+    return this.req('/verify-escrow', {
+      method: 'POST',
+      body: JSON.stringify({ ...params, chainId: params.chainId ?? this.chainId })
+    });
   }
 
   // --- Standard x402 flow -------------------------------------------------
@@ -542,12 +567,13 @@ export class PaylaneClient {
   static buildXPaymentHeader(
     authorization: { from: string; to: string; value: string; validAfter: string; validBefore: string; nonce: string },
     signature: `0x${string}`,
-    intentSignature?: `0x${string}`
+    intentSignature?: `0x${string}`,
+    network: string = 'base'
   ): string {
     const envelope: any = {
       x402Version: 1,
       scheme: 'exact',
-      network: 'base-sepolia',
+      network,
       payload: { signature, authorization, ...(intentSignature ? { intentSignature } : {}) }
     };
     return btoa(JSON.stringify(envelope));
@@ -588,7 +614,7 @@ export async function createEscrowAuthorization({
   sellerAddress,
   amountUsdc,
   validDurationSeconds = 3600,
-  isMainnet = false
+  isMainnet = true
 }: CreateAuthorizationParams) {
   const usdcAddress = isMainnet
     ? '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913'

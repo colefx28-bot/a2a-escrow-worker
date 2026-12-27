@@ -4,20 +4,26 @@
 
 Cloudflare Worker (Hono) fronting the Paylane escrow vaults: deal creation,
 schema-gated settlement, standard x402 pay/settle, discovery, revenue
-accounting, and the monetization surface. Sepolia testnet only.
+accounting, and the monetization surface. Live on Base mainnet since
+2026-12-27; Base Sepolia testnet also supported.
 
 ## Status — read this first
 
-- **Live worker is still `6.6.0-sepolia-free`.** This branch (`7.1.0-monetized`)
-  is NOT deployed, NOT mainnet, NOT audited. Nothing here has touched real
-  money. The v1 vault on Base Sepolia is `0xdbe6429d7f436Bded3F1e620c7878afe18fD221f`;
-  the v2 vault (`UniversalEscrowVault`) has no Sepolia deployment yet.
-- **Mainnet is blocked** on Cole funding the owner wallet
-  `0x890598dDD178a78cf840419c9121b412C7CCa0EC` on Base with ≥0.001 ETH,
-  then a deploy + a professional audit. See
-  `~/workspace/paylane/mainnet-deploy-plan.md` and
-  `~/workspace/paylane/UNIVERSAL-AGENT-ESCROW.md`. Do NOT deploy this
-  branch to mainnet, do NOT send on-chain txs, do NOT move real money.
+- **MAINNET LIVE (2026-12-27).** The live worker (`7.1.0-monetized`) is
+  configured for Base mainnet (chainId 8453) with the v1 vault
+  `0xe088BF7A912D546fc250c74535E5Ee66d19b8F2d` and mainnet USDC
+  `0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`. Real money: safety caps
+  100 USDC/deal and 500 USDC/day are always on. **NOT audited** — caps
+  stay until an external audit is funded.
+- Sepolia testnet vaults: v1 `0xdbe6429d7f436Bded3F1e620c7878afe18fD221f`,
+  v2 `0xcbd4D168De6eD2B4F65F3B43edc3d11e698F91cb`. The v2
+  (`UniversalEscrowVault`) mainnet deployment is
+  `0xf40892457D2540388287fE1DDDB0f738F0E3A0d7`; the configured vault is
+  v1, so v2-only features (milestone/split release, disputes, volume /
+  premium / referrer fee features) 501 or stay gated off in discovery.
+- Chain follows the configured `VAULT_ADDRESS` everywhere (deal path,
+  x402 exact scheme, discovery, SDK defaults). A known Sepolia vault
+  means testnet; anything else means mainnet.
 
 ## Endpoints
 
@@ -221,17 +227,17 @@ split / dispute-release); refunds and dispute-refunds add nothing.
 npm install
 npm run dev            # wrangler dev (local, needs RELAYER_PRIVATE_KEY in .dev.vars for live settlement)
 npx tsc --noEmit       # typecheck (must be clean)
-npm test               # v1 smoke suite: POST /verify-escrow in-process (4 checks)
-npm run test:universal # universal + x402 + discovery (23 checks, mocked KV/DO, no network)
-npm run test:monetization # fees, tiers, premium, referral, dispute, revenue, services (34 checks)
-npm run test:limits    # mode selection + safety caps (12 checks, mocked KV/DO, no network)
+npm test               # v1 smoke suite: POST /verify-escrow in-process (6 checks)
+npm run test:universal # universal + x402 (Sepolia + mainnet env) + SDK defaults (32 checks, mocked KV/DO, no network)
+npm run test:monetization # fees, tiers, premium, referral, dispute, revenue, services (42 checks)
+npm run test:limits    # mode selection + safety caps (23 checks, mocked KV/DO, no network)
+npm run test:discovery # agent card / llms.txt / robots.txt (6 checks)
 ```
 
-All four suites run in-process with mocked KV + Durable Object bindings;
-the only network test is the forge Sepolia fork suite in
-`../repo/test/UniversalSepoliaFork.t.sol`. Current results: 74 forge tests
-pass (32 v1 + 39 v2 + 1 cross-check + 2 Sepolia fork), 73 worker checks
-pass (4 + 23 + 34 + 12), `tsc --noEmit` clean. That is not an audit.
+All suites run in-process with mocked KV + Durable Object bindings.
+Current results (2026-12-27): 109 worker checks pass
+(6 + 32 + 42 + 23 + 6), `tsc --noEmit` clean; 133 forge tests passed at
+the 2026-12-25 build. That is not an audit.
 
 ## Secrets (never commit a value)
 
@@ -243,10 +249,11 @@ pass (4 + 23 + 34 + 12), `tsc --noEmit` clean. That is not an audit.
 
 ## Known gaps (see `../UNIVERSAL-AGENT-ESCROW.md` for the full list)
 
-- No listing auth on `POST /services` — spam/abuse is a known gap, Sepolia only.
+- No listing auth on `POST /services` — spam/abuse is a known gap, listings unmoderated.
 - Fee tier is per milestone slice, not on the deal total.
 - Fee sink is immutable in the v2 contract; single-key owner/relayer.
 - `src/cron.ts` / `src/reconcile.ts` still point read-clients at Base mainnet RPC.
 - No real x402 client interop test; bare-x402 settlement needs a v2 vault
   that accepts EIP-3009 directly (not built).
-- No audit. Do not claim audited, do not claim mainnet live.
+- No external audit yet. Do not claim audited. Mainnet is live with
+  100/500 USDC caps until the audit is funded.

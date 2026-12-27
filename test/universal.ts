@@ -9,9 +9,17 @@ declare const process: { exit(code: number): never };
 import { privateKeyToAccount, generatePrivateKey } from 'viem/accounts';
 import { encodeAbiParameters, keccak256 } from 'viem';
 import app from '../src/index';
+import {
+  PaylaneClient,
+  VAULT_MAINNET as SDK_VAULT_MAINNET,
+  VAULT_SEPOLIA as SDK_VAULT_SEPOLIA,
+  DEFAULT_WORKER_URL
+} from '../src/sdk/index';
 
 const VAULT = '0xdbe6429d7f436Bded3F1e620c7878afe18fD221f' as `0x${string}`;
 const USDC_SEPOLIA = '0x036CbD53842c5426634e7929541eC2318f3dCF7e' as `0x${string}`;
+const VAULT_MAINNET = '0xe088BF7A912D546fc250c74535E5Ee66d19b8F2d' as `0x${string}`;
+const USDC_MAINNET = '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913' as `0x${string}`;
 const MOCK_TX = '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 
 // --- Mocks ---------------------------------------------------------------
@@ -676,6 +684,152 @@ async function main() {
     eq(r.status, 200);
     eq(r.json.status, 'VERIFIED');
     eq(r.json.grossValueUsdc, '2.500000');
+  });
+
+
+  // --- x402 exact scheme on a MAINNET-configured worker (2026-12-27) -----
+  // Same mocks, VAULT_ADDRESS = mainnet v1 vault. The exact-scheme path
+  // must flip to network 'base', chainId 8453, mainnet USDC domain; the
+  // Sepolia tests above prove testnet config still works.
+  const mainnetEnv: any = { ...env, IDEMPOTENCY_DO: makeIdempotencyNS(), VAULT_ADDRESS: VAULT_MAINNET };
+  async function callMainnet(method: string, path: string, opts?: { body?: any; headers?: Record<string, string> }) {
+    const req = new Request(`http://test${path}`, {
+      method,
+      headers: { 'Content-Type': 'application/json', ...(opts?.headers ?? {}) },
+      body: opts?.body !== undefined ? JSON.stringify(opts.body) : undefined
+    });
+    const res = await app.fetch(req, mainnetEnv);
+    const text = await res.text();
+    let json: any = null;
+    try { json = JSON.parse(text); } catch { /* non-JSON */ }
+    return { status: res.status, json, text };
+  }
+  const MAINNET_ESCROW_DOMAIN = {
+    name: 'A2AEscrowMonopolyEngine', version: '6', chainId: 8453, verifyingContract: VAULT_MAINNET
+  } as const;
+  async function signEIP3009Mainnet(signer: any, authM: any) {
+    return signer.signTypedData({
+      domain: { name: 'USD Coin', version: '2', chainId: 8453, verifyingContract: USDC_MAINNET },
+      types: {
+        TransferWithAuthorization: [
+          { name: 'from', type: 'address' }, { name: 'to', type: 'address' },
+          { name: 'value', type: 'uint256' }, { name: 'validAfter', type: 'uint256' },
+          { name: 'validBefore', type: 'uint256' }, { name: 'nonce', type: 'bytes32' }
+        ]
+      },
+      primaryType: 'TransferWithAuthorization',
+      message: {
+        from: authM.from, to: authM.to, value: BigInt(authM.value),
+        validAfter: BigInt(authM.validAfter), validBefore: BigInt(authM.validBefore),
+        nonce: authM.nonce
+      }
+    });
+  }
+
+  await check('mainnet env: GET /x402/pay returns exact/base + mainnet USDC', async () => {
+    const r = await callMainnet('GET', `/x402/pay?amount=2500000&payTo=${seller.address}`);
+    eq(r.status, 402);
+    const a = r.json.accepts[0];
+    eq(a.scheme, 'exact');
+    eq(a.network, 'base');
+    eq(a.asset, USDC_MAINNET);
+    eq(a.extra.name, 'USD Coin');
+    eq(a.extra.version, '2');
+  });
+
+  await check('mainnet env: agent.json + registry x402 discovery flips to base', async () => {
+    const r = await callMainnet('GET', '/.well-known/agent.json');
+    eq(r.status, 200);
+    includes(r.json.x402.networks, 'base');
+    eq(r.json.x402.asset, USDC_MAINNET);
+    const reg = await callMainnet('GET', '/registry');
+    includes(reg.json.x402.networks, 'base');
+    eq(reg.json.x402.asset, USDC_MAINNET);
+  });
+
+  const authM = {
+    from: buyer.address, to: seller.address, value: '2500000',
+    validAfter: '0', validBefore: String(Math.floor(Date.now() / 1000) + 3600),
+    nonce: randomNonce()
+  };
+  const authSigM = await signEIP3009Mainnet(buyer, authM);
+  const xpayM = (sig: string, extra: any = {}, network = 'base') =>
+    Buffer.from(JSON.stringify({
+      x402Version: 1, scheme: 'exact', network,
+      payload: { signature: sig, authorization: authM, ...extra }
+    })).toString('base64');
+
+  await check('mainnet env: base-sepolia envelope -> 402 UNSUPPORTED_NETWORK [base]', async () => {
+    const r = await callMainnet('POST', '/x402/settle', { headers: { 'X-PAYMENT': xpayM(authSigM, {}, 'base-sepolia') } });
+    eq(r.status, 402);
+    eq(r.json.error, 'UNSUPPORTED_NETWORK');
+    eq(r.json.supportedNetworks[0], 'base');
+  });
+
+  await check('mainnet env: Sepolia-domain EIP-3009 sig in base envelope -> 422', async () => {
+    const sepoliaSig = await signEIP3009(buyer, authM);
+    const r = await callMainnet('POST', '/x402/settle', { headers: { 'X-PAYMENT': xpayM(sepoliaSig) } });
+    eq(r.status, 422);
+    eq(r.json.error, 'SIGNATURE_VERIFICATION_FAILED');
+  });
+
+  await check('mainnet env: valid mainnet EIP-3009, no intentSignature -> 422 + mainnet typed data', async () => {
+    const before = relayerCalls.length;
+    const r = await callMainnet('POST', '/x402/settle', { headers: { 'X-PAYMENT': xpayM(authSigM) } });
+    eq(r.status, 422);
+    eq(r.json.error, 'INTENT_SIGNATURE_REQUIRED');
+    eq(r.json.typedDataToSign.domain.chainId, 8453);
+    eq(r.json.typedDataToSign.domain.verifyingContract, VAULT_MAINNET);
+    eq(relayerCalls.length, before, 'relayer must not be called');
+  });
+
+  await check('mainnet env: valid mainnet EIP-3009 + intentSignature -> success, network base', async () => {
+    const intentM = {
+      buyer: buyer.address.toLowerCase(), provider: seller.address.toLowerCase(),
+      amount: authM.value, nonce: authM.nonce, expiry: authM.validBefore, mode: 0
+    };
+    const intentSigM = await buyer.signTypedData({
+      domain: MAINNET_ESCROW_DOMAIN, types: DEAL_INTENT_TYPES, primaryType: 'DealIntent',
+      message: {
+        buyer: intentM.buyer as `0x${string}`, provider: intentM.provider as `0x${string}`,
+        amount: BigInt(intentM.amount), nonce: intentM.nonce,
+        expiry: BigInt(intentM.expiry), mode: 0, deliveryWindow: 0n
+      }
+    });
+    const before = relayerCalls.length;
+    const r = await callMainnet('POST', '/x402/settle', { headers: { 'X-PAYMENT': xpayM(authSigM, { intentSignature: intentSigM }) } });
+    eq(r.status, 200);
+    eq(r.json.success, true);
+    eq(r.json.network, 'base');
+    eq(relayerCalls.length, before + 1);
+    eq(relayerCalls[relayerCalls.length - 1].fn, 'fundAndSettle');
+  });
+
+  // --- SDK defaults (mainnet) ---------------------------------------------
+  await check('SDK defaults: mainnet worker/vault/chain, base network header', async () => {
+    const client = new PaylaneClient();
+    eq(client.baseUrl, DEFAULT_WORKER_URL);
+    eq(client.chainId, 8453);
+    eq(client.vaultAddress, SDK_VAULT_MAINNET);
+    eq(client.network, 'base');
+    const header = PaylaneClient.buildXPaymentHeader(
+      { from: buyer.address, to: seller.address, value: '1', validAfter: '0', validBefore: '1', nonce: randomNonce() },
+      '0x' + '11'.repeat(65) as `0x${string}`
+    );
+    eq(JSON.parse(Buffer.from(header, 'base64').toString('utf8')).network, 'base');
+  });
+
+  await check('SDK testnet selectable: explicit chainId/vault pull their pair', async () => {
+    const byChain = new PaylaneClient(undefined, { chainId: 84532 });
+    eq(byChain.vaultAddress, SDK_VAULT_SEPOLIA);
+    eq(byChain.network, 'base-sepolia');
+    const byVault = new PaylaneClient(undefined, { vaultAddress: SDK_VAULT_SEPOLIA as `0x${string}` });
+    eq(byVault.chainId, 84532);
+    const header = PaylaneClient.buildXPaymentHeader(
+      { from: buyer.address, to: seller.address, value: '1', validAfter: '0', validBefore: '1', nonce: randomNonce() },
+      '0x' + '11'.repeat(65) as `0x${string}`, undefined, 'base-sepolia'
+    );
+    eq(JSON.parse(Buffer.from(header, 'base64').toString('utf8')).network, 'base-sepolia');
   });
 
   console.log(`\n${passed} passed, ${failed} failed${failed ? ` — FAILED: ${failures.join(', ')}` : ''}`);

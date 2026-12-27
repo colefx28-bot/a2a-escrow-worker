@@ -7,7 +7,8 @@
 // work) must match these numbers exactly; if it lands different numbers the
 // parent reconciles — this file is the worker's side of that contract.
 //
-// FEE TABLE (implemented here, Sepolia testnet only, NOT audited, NOT mainnet):
+// FEE TABLE (implemented here; live on Base mainnet since 2026-12-27,
+// Sepolia testnet also supported; NOT audited):
 //   Schedule decided 2026-12-23 (Cole), replacing the old 250/100 instant
 //   and 300/150 held tables:
 //   Instant deals (default < 25 USDC): 150 bps flat (no size tier).

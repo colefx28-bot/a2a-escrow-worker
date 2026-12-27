@@ -18,7 +18,10 @@ If it is not installed, sign_deal_intent() raises with instructions. With `cast`
     # then pass the 0x signature as intent_signature to x402_settle / settle.
 Note: hashlib.sha3_256 is NOT keccak-256, so this file ships a small pure-Python
 keccak-256 (verified against known vectors) for derive_deal_id().
-Sepolia testnet only until a mainnet vault exists. Never commit a private key.
+Defaults target Base MAINNET (chainId 8453, live v1 vault, real USDC;
+caps 100 USDC/deal, 500 USDC/day, NOT audited). For Base Sepolia testnet
+pass chain_id=84532, vault_address=VAULT_SEPOLIA explicitly.
+Never commit a private key.
 """
 
 import base64
@@ -33,6 +36,12 @@ import urllib.request
 USDC_SEPOLIA = "0x036CbD53842c5426634e7929541eC2318f3dCF7e"
 USDC_MAINNET = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
 VAULT_SEPOLIA = "0xdbe6429d7f436Bded3F1e620c7878afe18fD221f"
+VAULT_MAINNET = "0xe088BF7A912D546fc250c74535E5Ee66d19b8F2d"
+VAULT_V2_SEPOLIA = "0xcbd4D168De6eD2B4F65F3B43edc3d11e698F91cb"
+VAULT_V2_MAINNET = "0xf40892457D2540388287fE1DDDB0f738F0E3A0d7"
+DEFAULT_WORKER_URL = "https://a2a-escrow-worker.colefarrar70.workers.dev"
+CHAIN_MAINNET = 8453
+CHAIN_SEPOLIA = 84532
 FEE_SINK = "0x44b28353654bf6E94687aD3af17583263c2d6834"
 HELD_TIER_THRESHOLD_USDC = 25
 
@@ -184,10 +193,17 @@ class PaylaneError(Exception):
 
 
 class PaylaneClient:
-    def __init__(self, base_url, chain_id=84532, vault_address=VAULT_SEPOLIA):
+    def __init__(self, base_url=DEFAULT_WORKER_URL, chain_id=None,
+                 vault_address=None):
         self.base_url = base_url.rstrip("/")
-        self.chain_id = chain_id
-        self.vault_address = vault_address
+        # Defaults: Base mainnet + live v1 vault. A lone explicit chain_id
+        # or vault_address pulls its pair along (84532 <=> Sepolia vaults).
+        vault_is_sepolia = (vault_address or "").lower() in (
+            VAULT_SEPOLIA.lower(), VAULT_V2_SEPOLIA.lower())
+        self.chain_id = chain_id if chain_id is not None else (
+            CHAIN_SEPOLIA if vault_is_sepolia else CHAIN_MAINNET)
+        self.vault_address = vault_address or (
+            VAULT_SEPOLIA if self.chain_id == CHAIN_SEPOLIA else VAULT_MAINNET)
         self.agent_json = None
 
     # -- HTTP ---------------------------------------------------------------
@@ -553,12 +569,18 @@ class PaylaneClient:
                 return e.body
             raise
 
+    @property
+    def network(self):
+        """x402 exact-scheme network name for this client's chain."""
+        return "base-sepolia" if self.chain_id == CHAIN_SEPOLIA else "base"
+
     @staticmethod
-    def build_x_payment_header(authorization, signature, intent_signature=None):
+    def build_x_payment_header(authorization, signature, intent_signature=None,
+                               network="base"):
         payload = {"signature": signature, "authorization": authorization}
         if intent_signature:
             payload["intentSignature"] = intent_signature
-        envelope = {"x402Version": 1, "scheme": "exact", "network": "base-sepolia",
+        envelope = {"x402Version": 1, "scheme": "exact", "network": network,
                     "payload": payload}
         return base64.b64encode(json.dumps(envelope).encode()).decode()
 

@@ -19,6 +19,7 @@ app.route('/', x402App);
 const VERSION = '7.1.0-monetized';
 const VAULT_SEPOLIA = '0xdbe6429d7f436Bded3F1e620c7878afe18fD221f';
 const VAULT_MAINNET = '0xe088BF7A912D546fc250c74535E5Ee66d19b8F2d';
+const VAULT_V2_SEPOLIA = '0xcbd4D168De6eD2B4F65F3B43edc3d11e698F91cb';
 const USDC_SEPOLIA = '0x036CbD53842c5426634e7929541eC2318f3dCF7e';
 const USDC_MAINNET = '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913';
 const FEE_SINK = '0x44b28353654bf6E94687aD3af17583263c2d6834';
@@ -31,6 +32,17 @@ const FEE_SINK = '0x44b28353654bf6E94687aD3af17583263c2d6834';
 function configuredVaultIsV1(env: any): boolean {
   const v = String(env?.VAULT_ADDRESS ?? VAULT_SEPOLIA).toLowerCase();
   return v === VAULT_SEPOLIA.toLowerCase() || v === VAULT_MAINNET.toLowerCase();
+}
+
+// x402 exact-scheme discovery follows the configured vault (same rule as
+// src/x402.ts x402Chain): known Sepolia vault => base-sepolia, otherwise
+// Base mainnet. Unset VAULT_ADDRESS defaults to the Sepolia vault above.
+function configuredX402(env: any): { network: string; asset: string } {
+  const v = String(env?.VAULT_ADDRESS ?? VAULT_SEPOLIA).toLowerCase();
+  const sepolia = v === VAULT_SEPOLIA.toLowerCase() || v === VAULT_V2_SEPOLIA.toLowerCase();
+  return sepolia
+    ? { network: 'base-sepolia', asset: USDC_SEPOLIA }
+    : { network: 'base', asset: USDC_MAINNET };
 }
 
 // Agent discovery: agents (and test-live.js / register-agent.js) look here
@@ -82,8 +94,8 @@ app.get('/.well-known/agent.json', (c) => {
     x402: {
       payEndpoint: 'GET /x402/pay',
       settleEndpoint: 'POST /x402/settle',
-      networks: ['base-sepolia'],
-      asset: USDC_SEPOLIA,
+      networks: [configuredX402(c.env as any).network],
+      asset: configuredX402(c.env as any).asset,
       scheme: 'exact',
       version: 1,
       note: 'Standard x402 clients sign an EIP-3009 authorization; the v1 vault additionally requires a DealIntent-domain signature (payload.intentSignature) — see POST /x402/settle INTENT_SIGNATURE_REQUIRED. A future v2 vault accepting EIP-3009 directly will settle bare x402 payments.'
@@ -159,7 +171,7 @@ app.get('/.well-known/agent.json', (c) => {
       services: {
         create: 'POST /services',
         list: 'GET /services',
-        note: 'No auth on listing in this version — spam/abuse is a known gap, listings are Sepolia testnet only and unmoderated.'
+        note: 'No auth on listing in this version — spam/abuse is a known gap, listings are unmoderated and not vetted.'
       }
     },
     dealModes: {
@@ -227,8 +239,8 @@ app.get('/registry', (c) => {
     x402: {
       payEndpoint: 'GET /x402/pay',
       settleEndpoint: 'POST /x402/settle',
-      networks: ['base-sepolia'],
-      asset: USDC_SEPOLIA
+      networks: [configuredX402(c.env as any).network],
+      asset: configuredX402(c.env as any).asset
     },
     universal: {
       taskTypes: ['any'],
@@ -342,7 +354,7 @@ Charged only when a deal settles or is released. Refunds are free and return 100
 - Held escrow: 2% under 100 USDC; 1.5% at or above 100 USDC
 - Minimum fee: 0.001 USDC on instant settlements, 0.01 USDC on held settlements, never more than the settled amount
 - Dispute resolution (v2 vault): 1%, charged only on resolution (a dispute the owner lets time out refunds in full with no dispute fee)
-- Volume discounts, premium zero-fee deals and a 20% referrer share of the fee exist ONLY on the v2 (universal) vault, which is not yet deployed. The currently configured v1 vault charges the base schedule above to every buyer — none of those features apply.
+- Volume discounts, premium zero-fee deals and a 20% referrer share of the fee exist ONLY on the v2 (universal) vault. The v2 vault is deployed (Base mainnet 0xf40892457D2540388287fE1DDDB0f738F0E3A0d7) but is not the configured vault; the currently configured v1 vault charges the base schedule above to every buyer — none of those features apply.
 
 ## Safety properties
 
@@ -357,7 +369,7 @@ Charged only when a deal settles or is released. Refunds are free and return 100
 
 - Release of a held deal is executed by the operator (owner/relayer) key, triggered through the API by presenting a deliverable that validates against the deal's expectedSchema AND the buyer's EIP-712 ReleaseApproval signature over the deal. No release happens without both; the buyer cannot veto a release it has signed for, and a provider cannot release its own deal.
 - v1 vault: there is no dispute function (the API returns 501 VAULT_V1_NO_DISPUTES). A held deal that is never released simply sits until expiry, after which the permissionless refund returns the full amount to the buyer — a stalled v1 deal resolves in the buyer's favor, and the provider has no on-chain recourse.
-- v2 vault (not yet deployed): buyer or provider can raise a dispute once while the deal is held (via the API with an EIP-712 DisputeRaise signature; the worker submits raiseDisputeWithSig on-chain), freezing it — no release or refund, even after expiry — and starting a 14-day resolution deadline. Resolution is owner-only and binary — release the amount still held to the provider or refund it to the buyer; there is no split. The dispute fee is 1% of the amount still held, charged on resolution either way and deducted from the payout. If the owner does not resolve within 14 days, resolution closes and anyone can call refund(): the buyer recovers the full amount still held with NO dispute fee. The arbiter is the contract owner, a single key; ownership transfer is two-step (the new owner must accept).
+- v2 vault (deployed, not the configured vault): buyer or provider can raise a dispute once while the deal is held (via the API with an EIP-712 DisputeRaise signature; the worker submits raiseDisputeWithSig on-chain), freezing it — no release or refund, even after expiry — and starting a 14-day resolution deadline. Resolution is owner-only and binary — release the amount still held to the provider or refund it to the buyer; there is no split. The dispute fee is 1% of the amount still held, charged on resolution either way and deducted from the payout. If the owner does not resolve within 14 days, resolution closes and anyone can call refund(): the buyer recovers the full amount still held with NO dispute fee. The arbiter is the contract owner, a single key; ownership transfer is two-step (the new owner must accept).
 
 ## How a deal works
 

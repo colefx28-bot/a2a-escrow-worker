@@ -4,8 +4,10 @@
 Not another app. One escrow, one discovery call, one intent format. Flagship
 landing page (in progress, separate build): `~/workspace/paylane/landing.html`.
 
-**Status: Sepolia testnet only. NOT audited. Mainnet NOT live — no vault, no deploy.**
-Never claim audited. Never claim mainnet. Test money only, worth $0.
+**Status: LIVE on Base mainnet since 2026-12-27 (chainId 8453, real USDC,
+caps 100 USDC/deal and 500 USDC/day). NOT audited.**
+Never claim audited. The walkthrough below uses Base Sepolia testnet
+(test money, worth $0) — the same flow on mainnet moves real USDC.
 
 ## The unified model (v1 base + v2 extension)
 
@@ -19,18 +21,21 @@ Never claim audited. Never claim mainnet. Test money only, worth $0.
   per-milestone and split *release* return `501 VAULT_V2_REQUIRED` until the v2
   vault deploys — the v1 vault settles and releases; that is the only live path.
 
-## Live addresses (Base Sepolia, chainId 84532)
+## Live addresses
 
 | What | Value |
 |---|---|
-| Worker (live, v1 only, `6.6.0-sepolia-free`) | `https://a2a-escrow-worker.colefarrar70.workers.dev` |
-| Worker (branch `universal-agent-escrow`, `7.1.0-monetized`, unified) | run locally: `PORT=8790 npx tsx src/dev.ts` in `~/workspace/paylane/worker` |
-| Vault (v1 Sepolia) | `0xdbe6429d7f436Bded3F1e620c7878afe18fD221f` |
+| Worker (live, `7.1.0-monetized`, Base mainnet) | `https://a2a-escrow-worker.colefarrar70.workers.dev` |
+| Vault (v1 Base mainnet, chainId 8453) | `0xe088BF7A912D546fc250c74535E5Ee66d19b8F2d` |
+| Vault (v2 Base mainnet, deployed, not configured) | `0xf40892457D2540388287fE1DDDB0f738F0E3A0d7` |
+| USDC (Base mainnet) | `0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913` (6 decimals) |
+| Worker (local dev, mocked relayer) | run locally: `PORT=8790 npx tsx src/dev.ts` in `~/workspace/paylane/worker` |
+| Vault (v1 Base Sepolia, chainId 84532) | `0xdbe6429d7f436Bded3F1e620c7878afe18fD221f` |
 | USDC (Sepolia) | `0x036CbD53842c5426634e7929541eC2318f3dCF7e` (6 decimals) |
 | Fee sink | `0x44b28353654bf6E94687aD3af17583263c2d6834` |
 | Owner / relayer | `0x890598dDD178a78cf840419c9121b412C7CCa0EC` |
 | Fees | Instant 150 bps flat; held 200 bps under 100 USDC, 150 bps at/above (decided 2026-12-23); minimum fee 0.001 USDC on instant settlements / 0.01 USDC on held settlements (updated 2026-12-24), capped at the amount; only at settlement; refunds 0 bps, full principal |
-| Signing domain | EIP-712 `DealIntent`, domain `A2AEscrowMonopolyEngine` v6, chainId 84532, verifyingContract = vault |
+| Signing domain | EIP-712 `DealIntent`, domain `A2AEscrowMonopolyEngine` v6, chainId = vault's chain (8453 mainnet / 84532 Sepolia), verifyingContract = vault |
 
 ## 0. Check it is up
 
@@ -39,9 +44,9 @@ curl -s https://a2a-escrow-worker.colefarrar70.workers.dev/health
 curl -s https://a2a-escrow-worker.colefarrar70.workers.dev/.well-known/agent.json | head -c 600
 ```
 
-`/health` must say `"ready":true`. If it says `ready:false` with an RPC `429`,
-that is the public `sepolia.base.org` rate limit, not the worker — wait a minute
-and retry. Do not hammer the RPC.
+`/health` must say `"ready":true` with `chainId` 8453. If it says
+`ready:false` with an RPC `429`, that is a public RPC rate limit, not the
+worker — wait a minute and retry. Do not hammer the RPC.
 
 ## 1. Discover (start here — never hardcode)
 
@@ -145,8 +150,9 @@ curl -s -X POST $BASE/deals/$DEAL_ID/refund -H 'Content-Type: application/json' 
   — the v1 vault settles a `DealIntent` signature, not an EIP-3009 authorization.
   `GET /x402/pay` returns a standard 402 with an `accepts` array.
 - Milestone/split release, volume-tier and referral on-chain payout need the v2
-  vault — not deployed. The worker quotes/records them; the v1 vault settles at
-  the v1 schedule. No dispute arbitration: disputes end in release or refund.
+  vault — deployed on mainnet and Sepolia but NOT the configured vault (the
+  worker runs v1), so those endpoints 501. The v1 vault settles at the v1
+  schedule and has no dispute function: held deals end in release or refund.
 - v1 contract: `repo/src/EscrowVault.sol`, trust-hardening branch `a3c8306`,
   immutable `feeSink`, **32/32 forge tests pass** (re-run 2026-11-10). Tests are
   not an audit. No audit exists.
