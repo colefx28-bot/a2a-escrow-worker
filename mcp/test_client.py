@@ -1,6 +1,10 @@
-"""Smoke test for the Paylane MCP server: spawns server.py over stdio,
+"""Smoke test for the Paylane MCP server: spawns the server over stdio,
 lists its tools, and calls the read-only tools (health, discover,
-get_fees_quote) against the live worker. No writes, no funds.
+get_fees_quote, get_revenue) against the live worker. No writes, no funds.
+
+Spawns the installed `paylane-mcp` console command when it sits next to
+the running interpreter (venv install), else falls back to the source
+checkout's server.py shim.
 
 Run:  .venv/bin/python test_client.py
 """
@@ -21,9 +25,15 @@ def _text(result):
 
 
 async def main():
+    entry = os.path.join(os.path.dirname(sys.executable), "paylane-mcp")
+    if os.path.exists(entry):
+        command, args = entry, []
+    else:
+        command, args = sys.executable, [os.path.join(HERE, "server.py")]
+    print("SPAWNING: %s %s" % (command, " ".join(args)))
     params = StdioServerParameters(
-        command=sys.executable,
-        args=[os.path.join(HERE, "server.py")],
+        command=command,
+        args=args,
         env={**os.environ},
     )
     async with stdio_client(params) as (read, write):
@@ -42,11 +52,10 @@ async def main():
             print("\n== discover (key fields) ==")
             print(json.dumps({
                 "name": d.get("name"), "version": d.get("version"),
-                "chain": d.get("chain"), "token": d.get("token"),
-                "contracts": d.get("contracts"), "fees": d.get("fees"),
-                "baseUrl": d.get("baseUrl"),
-                "endpoints": [e["method"] + " " + e["path"]
-                              for e in d.get("endpoints", [])],
+                "configuredChainId": d.get("configuredChainId"),
+                "configuredVault": d.get("configuredVault"),
+                "token": d.get("token"), "feeTiers": d.get("feeTiers"),
+                "endpoints": d.get("endpoints"),
             }, indent=2))
 
             quote = await session.call_tool(

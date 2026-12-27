@@ -1,0 +1,31 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "description": "USDC escrow for AI-agent payments on Base: schema-verified settlement and held escrow.",
+  "name": "io.github.colefx28-bot/paylane",
+  "packages": [
+    {
+      "environmentVariables": [
+        {
+          "default": "https://a2a-escrow-worker.colefarrar70.workers.dev",
+          "description": "Paylane worker base URL. Defaults to the live worker; override for a local or branch worker.",
+          "isRequired": false,
+          "isSecret": false,
+          "name": "PAYLANE_BASE_URL"
+        }
+      ],
+      "identifier": "paylane-mcp",
+      "registryType": "pypi",
+      "transport": {
+        "type": "stdio"
+      },
+      "version": "0.1.0"
+    }
+  ],
+  "repository": {
+    "source": "github",
+    "url": "https://github.com/colefx28-bot/a2a-escrow-worker"
+  },
+  "title": "Paylane",
+  "version": "0.1.0",
+  "websiteUrl": "https://a2a-escrow-worker.colefarrar70.workers.dev/.well-known/agent.json"
+}

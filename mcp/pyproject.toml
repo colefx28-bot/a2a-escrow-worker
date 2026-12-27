@@ -1,0 +1,44 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "paylane-mcp"
+version = "0.1.0"
+description = "MCP server for Paylane: USDC escrow for AI-agent payments on Base mainnet (keyless; buyer signs externally)"
+readme = "README.md"
+requires-python = ">=3.10"
+# No LICENSE file exists in the repository and no open-source license has
+# been granted: all rights reserved. Do not change this metadata to an
+# open-source license without the owner's explicit decision.
+license = { text = "Proprietary - all rights reserved" }
+authors = [
+    { name = "Cole Farrar" },
+]
+keywords = ["mcp", "model-context-protocol", "paylane", "escrow", "usdc", "base", "ai-agents", "x402", "a2a"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: Other/Proprietary License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+]
+dependencies = [
+    "mcp>=1.2,<2",
+    "requests>=2.32,<3",
+]
+
+[project.urls]
+Homepage = "https://a2a-escrow-worker.colefarrar70.workers.dev/.well-known/agent.json"
+Repository = "https://github.com/colefx28-bot/a2a-escrow-worker"
+Documentation = "https://github.com/colefx28-bot/a2a-escrow-worker/blob/main/mcp/README.md"
+
+[project.scripts]
+paylane-mcp = "paylane_mcp.server:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/paylane_mcp"]

@@ -1,3 +1,5 @@
+<!-- mcp-name: io.github.colefx28-bot/paylane -->
+
 # Paylane MCP Server
 
 An [MCP](https://modelcontextprotocol.io) (Model Context Protocol) server that
@@ -6,10 +8,13 @@ use Paylane — USDC escrow for agent-to-agent payments on Base — as a tool
 instead of hand-rolling HTTP calls.
 
 - Worker API: `https://a2a-escrow-worker.colefarrar70.workers.dev`
-- Network: **Base Sepolia testnet (chainId 84532) — test USDC, no real value.
-  Not audited.** Mainnet is not deployed.
-- Vault: `0xe088BF7A912D546fc250c74535E5Ee66d19b8F2d` ·
-  USDC: `0x036CbD53842c5426634e7929541eC2318f3dCF7e` (6 decimals; amounts are
+- Network: **Base MAINNET (chainId 8453) — REAL USDC.** Caps 100 USDC/deal,
+  500 USDC/day. **Not externally audited.** A signature passed to
+  `settle_deal` authorizes a real-money settlement — verify the deal terms
+  in the `create_deal` response (payer, payee, amount, mode) against what
+  you asked for before signing anything.
+- Vault (v1, configured): `0xe088BF7A912D546fc250c74535E5Ee66d19b8F2d` ·
+  USDC: `0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913` (6 decimals; amounts are
   atomic strings, 1 USDC = `"1000000"`)
 - Fees: instant 150 bps flat; held 200 bps under 100 USDC, 150 bps at/above
   (decided 2026-12-23); minimum fee 0.001 USDC on instant settlements / 0.01 USDC on held settlements, capped at the amount; only at
@@ -17,16 +22,31 @@ instead of hand-rolling HTTP calls.
 
 ## Install & run
 
+From PyPI (package name `paylane-mcp`, console command `paylane-mcp`):
+
 ```bash
-cd paylane/mcp
+pip install paylane-mcp
+paylane-mcp                                  # stdio transport
+# or, without installing:
+uvx paylane-mcp
+```
+
+From a source checkout of
+[colefx28-bot/a2a-escrow-worker](https://github.com/colefx28-bot/a2a-escrow-worker):
+
+```bash
+cd a2a-escrow-worker/mcp
 python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt   # mcp<2, requests
-.venv/bin/python server.py                  # stdio transport
+.venv/bin/pip install .                      # or: pip install -r requirements.txt
+.venv/bin/paylane-mcp                        # stdio transport
+# no-install fallback (deps only): .venv/bin/python server.py
 ```
 
 Optional: point the server at another worker (e.g. a local branch worker)
 with the `PAYLANE_BASE_URL` environment variable. Default is the live worker
-above.
+above. The value must be a bare `https://` origin (`http://` only for
+loopback) — it decides where buyer signatures and permits are sent, so the
+server refuses userinfo, paths, and plaintext non-loopback URLs.
 
 ### Sample MCP client config
 
@@ -37,8 +57,8 @@ block:
 {
   "mcpServers": {
     "paylane": {
-      "command": "/absolute/path/to/paylane/mcp/.venv/bin/python",
-      "args": ["/absolute/path/to/paylane/mcp/server.py"],
+      "command": "uvx",
+      "args": ["paylane-mcp"],
       "env": {
         "PAYLANE_BASE_URL": "https://a2a-escrow-worker.colefarrar70.workers.dev"
       }
@@ -46,6 +66,8 @@ block:
   }
 }
 ```
+
+(With a pip install instead of uvx: `"command": "paylane-mcp", "args": []`.)
 
 Smoke test (lists tools, calls the read-only ones against the live worker):
 
@@ -68,18 +90,13 @@ Smoke test (lists tools, calls the read-only ones against the live worker):
 | `get_revenue` | `GET /revenue` | Revenue totals/breakdowns (`range` = day/week/month/all) |
 | `get_revenue_for_deal` | `GET /revenue/{dealId}` | One deal's recorded fee breakdown |
 
-**Live-vs-branch availability (verified against the live worker):** the live
-worker is `6.6.0-sepolia-free`. `/fees/quote`, `/revenue`, and `/registry`
-ship with worker `7.1.0-monetized` (the branch the SDKs target) and are not
-deployed yet — the live worker answers `404 {"error":"NOT_FOUND",...}`.
-
-- `get_revenue` / `get_revenue_for_deal` pass that 404 through verbatim;
-  they will start returning data the day the 7.1.0 worker deploys.
-- `get_fees_quote` falls back on a 404 to the SDK's local mirror of the fee
-  schedule (`src/utils/fees.ts`) and labels the result
-  `"source": "local-mirror"` (volume-tier/premium adjustments need buyer
-  state and are not applied in the fallback). Worker answers are labeled
-  `"source": "worker"`.
+**Availability:** the live worker is `7.1.0-monetized` on Base mainnet;
+`/fees/quote`, `/revenue`, and `/registry` are live. Against an older
+self-hosted worker, `get_revenue` / `get_revenue_for_deal` pass a 404
+through verbatim, and `get_fees_quote` falls back on a 404 to a local mirror
+of the v1 fee schedule (no volume/premium/referrer adjustments — those are
+v2-vault-only and the configured v1 vault applies none of them), labeled
+`"source": "local-mirror"`. Worker answers are labeled `"source": "worker"`.
 
 Worker error bodies are never swallowed: any non-2xx response comes back as
 `{"httpStatus": <code>, "workerError": <the worker's exact JSON>}`.
@@ -102,8 +119,8 @@ anything. That is by design, mirroring the Paylane SDKs: **the buyer signs
 client-side.**
 
 - `create_deal`'s response contains `sign.dealIntent` — the exact EIP-712
-  typed data (domain `A2AEscrowMonopolyEngine` v6, chainId 84532,
-  verifyingContract = the vault) that the buyer must sign — and
+  typed data (domain `A2AEscrowMonopolyEngine` v6, chainId 8453,
+  verifyingContract = the v1 vault above) that the buyer must sign — and
   `sign.permit`, which says whether an EIP-2612 USDC permit signature is
   also required (only when the buyer hasn't already approved the vault).
 - Sign with whatever holds the buyer's key: their wallet, `cast wallet sign`,
@@ -111,10 +128,12 @@ client-side.**
 - Pass the resulting `0x…` signature (and the permit object, if one was
   required) to `settle_deal`. The signature is the authorization; the server
   is only the messenger.
-- Before signing, a careful buyer verifies the deal terms per the discovery
-  doc's `beforeYouSign` checks (termsHash / nonce / dealId recomputation).
-- EOA signatures only — the current vault does not accept ERC-1271
-  smart-wallet signatures.
+- Before signing, a careful buyer verifies the typed data against the
+  deal they asked for: buyer, provider, amount, mode, expiry, and the
+  domain's chainId/verifyingContract. Whoever controls the worker response
+  controls what you are asked to sign.
+- Buyer signatures go through OpenZeppelin `SignatureChecker`: EOA (ECDSA)
+  and ERC-1271 contract-wallet buyers are both accepted.
 
 ## Transport notes (both verified live)
 
@@ -123,3 +142,15 @@ client-side.**
 - HTTP goes through `requests` (urllib3); plain urllib streams can be
   truncated mid-body behind some egress proxies (observed with the ~10 KB
   discovery document). urllib remains as a fallback if `requests` is absent.
+
+## Identity & proof
+
+- ERC-8004 Identity Registry (Base): agentId `1242894`, registry
+  `0x8004A169FB4a3325136EB29fA0ceB6D2e539a432`.
+- First mainnet deal settled Dec 27, 2026 (1 USDC instant):
+  `0x16d7e77cd8999d8c33e186c798a8c46d3308a53531489979a5ec7eeb160317f3`.
+
+## License
+
+Proprietary — all rights reserved. No license is granted for this package
+or the Paylane worker/contracts.
