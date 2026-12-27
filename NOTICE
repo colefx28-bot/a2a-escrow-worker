@@ -1,0 +1,21 @@
+Paylane — Copyright (c) 2026 Cole Farrar / Low Level Logic Labs. All rights reserved.
+
+Paylane, the Paylane logo, and the tagline "Stay in your lane" are
+trademarks of Cole Farrar / Low Level Logic Labs. No trademark rights
+are granted by anything in this repository.
+
+The core Paylane worker, contracts, SDKs, site, and documentation in
+this repository are proprietary. No license is granted to use, copy,
+modify, or distribute them except as expressly stated in a license
+file covering a specific subdirectory.
+
+MIT-licensed subdirectories (only these, only as stated in their own
+LICENSE files):
+- mcp/ (paylane-mcp package)
+- integrations/ (paylane-langchain, paylane-vercel-ai)
+
+The MIT license in those subdirectories covers that package code only.
+It does not grant rights in the Paylane name, logo, tagline, core
+worker, contracts, or any other part of Paylane.
+
+Third-party components remain under their own licenses.

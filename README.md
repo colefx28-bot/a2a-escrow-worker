@@ -257,3 +257,11 @@ the 2026-12-25 build. That is not an audit.
   that accepts EIP-3009 directly (not built).
 - No external audit yet. Do not claim audited. Mainnet is live with
   100/500 USDC caps until the audit is funded.
+
+---
+
+© 2026 Cole Farrar / Low Level Logic Labs. All rights reserved.
+Paylane, the Paylane logo, and "Stay in your lane" are trademarks of
+Cole Farrar / Low Level Logic Labs. Core worker/contracts/SDKs are
+proprietary; only `mcp/` and `integrations/` are MIT-licensed, as
+stated in their own LICENSE files. See `NOTICE`.
