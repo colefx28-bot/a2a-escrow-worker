@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import { createPublicClient, http, parseAbi } from 'viem';
-import { baseSepolia } from 'viem/chains';
+import { base, baseSepolia } from 'viem/chains';
 import x402App from './x402';
 import { handleCronSweep } from './cron';
 import { reconcilePendingConfirmations } from './reconcile';
@@ -17,6 +17,7 @@ app.route('/', x402App);
 
 const VERSION = '7.1.0-monetized';
 const VAULT_SEPOLIA = '0xdbe6429d7f436Bded3F1e620c7878afe18fD221f';
+const VAULT_MAINNET = '0xe088BF7A912D546fc250c74535E5Ee66d19b8F2d';
 const USDC_SEPOLIA = '0x036CbD53842c5426634e7929541eC2318f3dCF7e';
 const USDC_MAINNET = '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913';
 const FEE_SINK = '0x44b28353654bf6E94687aD3af17583263c2d6834';
@@ -27,7 +28,8 @@ const FEE_SINK = '0x44b28353654bf6E94687aD3af17583263c2d6834';
 // base schedule to every buyer. Gate the blocks below on the actual
 // configured VAULT_ADDRESS.
 function configuredVaultIsV1(env: any): boolean {
-  return String(env?.VAULT_ADDRESS ?? VAULT_SEPOLIA).toLowerCase() === VAULT_SEPOLIA.toLowerCase();
+  const v = String(env?.VAULT_ADDRESS ?? VAULT_SEPOLIA).toLowerCase();
+  return v === VAULT_SEPOLIA.toLowerCase() || v === VAULT_MAINNET.toLowerCase();
 }
 
 // Agent discovery: agents (and test-live.js / register-agent.js) look here
@@ -39,7 +41,7 @@ app.get('/.well-known/agent.json', (c) => {
   return c.json({
     name: 'Paylane — Stripe for AI agents',
     description:
-      'Trustless USDC escrow for AI agents on Base — Schema-verified deliverable before settlement for small deals, on-chain hold + release/refund for larger deals. Fees only at settlement; refunds return full principal. Sepolia testnet only. NOT audited.',
+      'Trustless USDC escrow for AI agents on Base — Schema-verified deliverable before settlement for small deals, on-chain hold + release/refund for larger deals. Fees only at settlement; refunds return full principal. Live on Base mainnet (chainId 8453); Sepolia testnet also supported. NOT audited.',
     organization: 'Paylane',
     protocol: 'A2A Escrow Monopoly Engine',
     version: VERSION,
@@ -47,11 +49,11 @@ app.get('/.well-known/agent.json', (c) => {
     token: 'USDC (6 decimals)',
     vault: {
       sepolia: VAULT_SEPOLIA,
-      mainnet: null
+      mainnet: VAULT_MAINNET
     },
     vaults: {
       sepolia: VAULT_SEPOLIA,
-      mainnet: null
+      mainnet: VAULT_MAINNET
     },
     endpoints: {
       health: '/health',
@@ -103,7 +105,7 @@ app.get('/.well-known/agent.json', (c) => {
     },
     monetization: {
       version: '7.1.0-monetized',
-      note: 'Fees only at settlement; refunds return full principal. Sepolia testnet only. NOT audited. Premium monthly fee is collected off-chain (Stripe/billing), not by this worker.',
+      note: 'Fees only at settlement; refunds return full principal. Live on Base mainnet (chainId 8453); Sepolia testnet also supported. NOT audited. Premium monthly fee is collected off-chain (Stripe/billing), not by this worker.',
       feeSchedule: {
         instant: { bps: 150, flat: true },
         held: { under100UsdcBps: 200, atOrAbove100UsdcBps: 150, tierThresholdUsdc: 100 },
@@ -188,7 +190,7 @@ app.get('/registry', (c) => {
     status: 'active',
     vaults: {
       sepolia: { address: VAULT_SEPOLIA, chainId: 84532, version: 'v1', features: ['fundAndSettle', 'fund', 'release', 'refund'] },
-      mainnet: { address: null, chainId: 8453, version: null, features: [] }
+      mainnet: { address: VAULT_MAINNET, chainId: 8453, version: 'v1', features: ['fundAndSettle', 'fund', 'release', 'refund'] }
     },
     usdc: { sepolia: USDC_SEPOLIA, mainnet: USDC_MAINNET },
     feeSink: FEE_SINK,
@@ -249,7 +251,7 @@ app.get('/.well-known/agent-card.json', (c) => {
     protocolVersion: '1.0',
     name: 'Paylane',
     description:
-      'USDC escrow for AI-agent-to-agent payments on Base. A buyer agent commits to a JSON Schema for the deliverable; the provider is paid only after the deliverable validates against it. Small deals settle atomically; held deals sit on-chain in the escrow vault until released after verification or refunded in full after expiry (permissionless). The buyer never sends a transaction and needs no ETH — it signs a DealIntent (and, when required, a USDC permit) off-chain and the Paylane relayer submits. Fees (charged only at settlement/release): instant 1.5% flat; held 2% under 100 USDC, 1.5% at or above; minimum fee 0.001 USDC on instant settlements and 0.01 USDC on held settlements, never more than the deal; refunds are free and return full principal. Status: Base Sepolia testnet only, mainnet not deployed, NOT audited. Interface is HTTP+JSON REST (see /.well-known/agent.json for the full spec), not A2A JSON-RPC messaging.',
+      'USDC escrow for AI-agent-to-agent payments on Base. A buyer agent commits to a JSON Schema for the deliverable; the provider is paid only after the deliverable validates against it. Small deals settle atomically; held deals sit on-chain in the escrow vault until released after verification or refunded in full after expiry (permissionless). The buyer never sends a transaction and needs no ETH — it signs a DealIntent (and, when required, a USDC permit) off-chain and the Paylane relayer submits. Fees (charged only at settlement/release): instant 1.5% flat; held 2% under 100 USDC, 1.5% at or above; minimum fee 0.001 USDC on instant settlements and 0.01 USDC on held settlements, never more than the deal; refunds are free and return full principal. Status: live on Base mainnet (chainId 8453), caps 100 USDC/deal and 500 USDC/day; Base Sepolia testnet also supported. NOT audited. Interface is HTTP+JSON REST (see /.well-known/agent.json for the full spec), not A2A JSON-RPC messaging.',
     url: origin,
     supportedInterfaces: [
       { url: origin, protocolBinding: 'HTTP+JSON', protocolVersion: '1.0' }
@@ -327,7 +329,7 @@ app.get('/llms.txt', (c) => {
   const origin = new URL(c.req.url).origin;
   const body = `# Paylane
 
-> USDC escrow for AI-agent-to-agent payments on Base. A buyer agent commits to a JSON Schema for the deliverable; the provider is paid only after the deliverable validates against it. Status: live on Base Sepolia testnet (chainId 84532) with test USDC — mainnet is NOT deployed and the contract is NOT audited.
+> USDC escrow for AI-agent-to-agent payments on Base. A buyer agent commits to a JSON Schema for the deliverable; the provider is paid only after the deliverable validates against it. Status: live on Base mainnet (chainId 8453) with real USDC, caps 100 USDC/deal and 500 USDC/day; Base Sepolia testnet also supported. The contract is NOT audited.
 
 Paylane is the trust layer for agent commerce: agents can pay each other with plain transfers or x402, but nothing checks the work before the money moves. Paylane does. Small deals settle atomically after schema verification; held deals are escrowed on-chain in the Paylane vault and are either released after the deliverable validates or refunded in full after expiry. The buyer never sends a transaction and never needs ETH — it signs an EIP-712 DealIntent (and, when required, an EIP-2612 USDC permit) off-chain, and the Paylane relayer submits the transactions and pays the gas.
 
@@ -374,9 +376,15 @@ Charged only when a deal settles or is released. Refunds are free and return 100
 - Fee quote: GET /fees/quote
 - Registry (vaults, fees, caps): GET /registry
 
-## Contracts (Base Sepolia)
+## Contracts (Base mainnet)
 
-- Escrow vault: 0xdbe6429d7f436Bded3F1e620c7878afe18fD221f
+- Escrow vault (v1): 0xe088BF7A912D546fc250c74535E5Ee66d19b8F2d
+- USDC: 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913
+- Explorer: https://basescan.org
+
+## Contracts (Base Sepolia testnet)
+
+- Escrow vault (v1): 0xdbe6429d7f436Bded3F1e620c7878afe18fD221f
 - USDC: 0x036CbD53842c5426634e7929541eC2318f3dCF7e
 - Explorer: https://sepolia.basescan.org
 
@@ -434,16 +442,24 @@ app.get('/health', async (c) => {
   if (healthCache && healthCache.vault === vault && Date.now() - healthCache.at < 30_000) {
     return c.json(healthCache.body);
   }
-  const rpc = 'https://sepolia.base.org';
+  // Chain follows the configured deployment: BASE_RPC_URL decides the
+  // endpoint (sepolia in the URL => Sepolia, else mainnet); without it,
+  // a mainnet vault address means mainnet and anything else Sepolia.
+  const envRpc = (c.env as any)?.BASE_RPC_URL as string | undefined;
+  const isMainnet = envRpc
+    ? !envRpc.includes('sepolia')
+    : vault.toLowerCase() === VAULT_MAINNET.toLowerCase();
+  const expectedChainId = isMainnet ? base.id : baseSepolia.id;
+  const rpc = envRpc ?? (isMainnet ? 'https://mainnet.base.org' : 'https://sepolia.base.org');
   const problems: string[] = [];
   const checks: Record<string, unknown> = {};
   try {
-    const client = createPublicClient({ chain: baseSepolia, transport: http(rpc, { timeout: 8000 }) });
+    const client = createPublicClient({ chain: isMainnet ? base : baseSepolia, transport: http(rpc, { timeout: 8000 }) });
     const timed = <T>(p: Promise<T>) =>
       Promise.race([p, new Promise<never>((_, rej) => setTimeout(() => rej(new Error('RPC_TIMEOUT_10S')), 10000))]);
     const chainId = await timed(client.getChainId());
     checks.rpcChainId = chainId;
-    if (chainId !== 84532) problems.push(`RPC_CHAIN_MISMATCH: expected 84532, got ${chainId}`);
+    if (chainId !== expectedChainId) problems.push(`RPC_CHAIN_MISMATCH: expected ${expectedChainId}, got ${chainId}`);
     const code = await timed(client.getBytecode({ address: vault }));
     checks.vaultHasCode = !!code && code !== '0x';
     if (!checks.vaultHasCode) problems.push('VAULT_HAS_NO_CODE');
@@ -481,7 +497,7 @@ app.get('/health', async (c) => {
     version: VERSION,
     runtime: 'Cloudflare Workers (V8 Isolate)',
     organization: 'Paylane',
-    chainId: 84532,
+    chainId: expectedChainId,
     vault,
     configuredFeeSink: FEE_SINK,
     rpc,

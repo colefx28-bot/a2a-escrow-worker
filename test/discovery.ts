@@ -144,9 +144,9 @@ async function main_() {
     const card = await call('GET', '/.well-known/agent-card.json');
     const aj = await call('GET', '/.well-known/agent.json');
     eq(card.json.version, aj.json.version);
-    includes(card.json.description, 'Base Sepolia testnet only');
+    includes(card.json.description, 'live on Base mainnet');
     includes(card.json.description, 'NOT audited');
-    includes(card.json.description, 'mainnet not deployed');
+    includes(card.json.description, 'chainId 8453');
   });
 
   await check('llms.txt: 200 text/plain with the locked fee schedule', async () => {
@@ -165,7 +165,7 @@ async function main_() {
     includes(r.text, 'ANY amount');
     includes(r.text, 'Permissionless refund');
     includes(r.text, 'max 100 USDC per deal');
-    includes(r.text, 'mainnet is NOT deployed');
+    includes(r.text, 'live on Base mainnet');
     includes(r.text, 'NOT audited');
     includes(r.text, '/.well-known/agent.json');
     includes(r.text, '/.well-known/agent-card.json');

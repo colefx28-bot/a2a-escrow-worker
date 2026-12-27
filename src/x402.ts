@@ -68,14 +68,17 @@ const INTENT_EXPIRY_GRACE_SECONDS = 300;
 // buyer's favor with no dispute fee.
 const DISPUTE_TIMEOUT_SECONDS = 14 * 24 * 60 * 60;
 
-// Live v1 vault (Sepolia). Milestone/split release need the v2 vault;
-// while VAULT_ADDRESS is this address those endpoints 501.
+// Live v1 vaults (Sepolia + Base mainnet, deployed 2026-12-27).
+// Milestone/split release need the v2 vault; while VAULT_ADDRESS is
+// either v1 address those endpoints 501.
 export const V1_VAULT_ADDRESS = '0xdbe6429d7f436Bded3F1e620c7878afe18fD221f';
-// v2 (universal) vault, also on Base Sepolia. chainIdForVault must map
-// it to Sepolia too — the old address-sniffing returned MAINNET for
-// every non-v1 address, which would have computed v2 EIP-712 domains
-// for the wrong chain (audit fix 2026-12-25).
+export const V1_MAINNET_VAULT_ADDRESS = '0xe088BF7A912D546fc250c74535E5Ee66d19b8F2d';
+// v2 (universal) vaults, Sepolia + Base mainnet. chainIdForVault must
+// map the Sepolia ones to Sepolia — the old address-sniffing returned
+// MAINNET for every non-v1 address, which would have computed v2
+// EIP-712 domains for the wrong chain (audit fix 2026-12-25).
 export const V2_VAULT_ADDRESS = '0xcbd4D168De6eD2B4F65F3B43edc3d11e698F91cb';
+export const V2_MAINNET_VAULT_ADDRESS = '0xf40892457D2540388287fE1DDDB0f738F0E3A0d7';
 const USDC_SEPOLIA = '0x036CbD53842c5426634e7929541eC2318f3dCF7e';
 const USDC_MAINNET = '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913';
 const FEE_SINK = '0x44b28353654bf6E94687aD3af17583263c2d6834';
@@ -83,7 +86,8 @@ const CHAIN_SEPOLIA = 84532;
 const CHAIN_MAINNET = 8453;
 
 function isV1Vault(env: { VAULT_ADDRESS: Address }): boolean {
-  return (env.VAULT_ADDRESS ?? '').toLowerCase() === V1_VAULT_ADDRESS.toLowerCase();
+  const v = (env.VAULT_ADDRESS ?? '').toLowerCase();
+  return v === V1_VAULT_ADDRESS.toLowerCase() || v === V1_MAINNET_VAULT_ADDRESS.toLowerCase();
 }
 
 function chainIdForVault(env: { VAULT_ADDRESS: Address }): number {

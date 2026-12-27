@@ -248,7 +248,7 @@ async function main() {
     eq(r.status, 200);
     eq(r.json.version, '7.1.0-monetized');
     eq(r.json.vaults.sepolia, VAULT);
-    eq(r.json.vaults.mainnet, null);
+    eq(r.json.vaults.mainnet, '0xe088BF7A912D546fc250c74535E5Ee66d19b8F2d');
     includes(r.json.x402.networks, 'base-sepolia');
     eq(r.json.x402.asset, USDC_SEPOLIA);
     eq(r.json.universal.milestones, true);

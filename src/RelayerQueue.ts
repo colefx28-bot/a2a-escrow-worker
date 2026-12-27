@@ -158,12 +158,16 @@ const VAULT_ABI = [
 // launch configuration); anything else refuses every submission.
 export const V1_SEPOLIA_VAULT = '0xdbe6429d7f436Bded3F1e620c7878afe18fD221f';
 export const V2_SEPOLIA_VAULT = '0xcbd4D168De6eD2B4F65F3B43edc3d11e698F91cb';
+export const V1_MAINNET_VAULT = '0xe088BF7A912D546fc250c74535E5Ee66d19b8F2d';
+export const V2_MAINNET_VAULT = '0xf40892457D2540388287fE1DDDB0f738F0E3A0d7';
 
 function chainForVault(vaultAddress: Address, env: Env) {
   const v = vaultAddress.toLowerCase();
   if (v === V1_SEPOLIA_VAULT.toLowerCase() || v === V2_SEPOLIA_VAULT.toLowerCase()) {
     return { chain: baseSepolia, rpc: 'https://sepolia.base.org' };
   }
+  // Known mainnet vaults (deployed 2026-12-27) and any other explicit
+  // address still require the RELAYER_ALLOW_MAINNET=1 opt-in.
   if (env.RELAYER_ALLOW_MAINNET === '1') {
     return { chain: base, rpc: env.BASE_RPC_URL ?? 'https://mainnet.base.org' };
   }
