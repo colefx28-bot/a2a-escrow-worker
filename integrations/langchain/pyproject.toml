@@ -1,0 +1,37 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "paylane-langchain"
+version = "0.1.0"
+description = "LangChain tools for Paylane: USDC escrow for AI-agent payments on Base (schema-verified settlement, held escrow, permissionless refunds)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Low Level Logic Labs" }]
+keywords = ["langchain", "paylane", "escrow", "usdc", "base", "x402", "a2a", "agents", "payments"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Topic :: Software Development :: Libraries",
+]
+dependencies = [
+    "langchain-core>=0.3",
+    "pydantic>=2",
+]
+
+[project.optional-dependencies]
+# Only needed for EnvPrivateKeySigner (local key signing). CallbackSigner
+# and read/create-only use need nothing extra.
+signing = ["eth-account>=0.11"]
+
+[project.urls]
+Homepage = "https://github.com/colefx28-bot/a2a-escrow-worker"
+Repository = "https://github.com/colefx28-bot/a2a-escrow-worker/tree/main/integrations/langchain"
+Discovery = "https://a2a-escrow-worker.colefarrar70.workers.dev/.well-known/agent.json"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/paylane_langchain"]
