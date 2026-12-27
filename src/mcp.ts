@@ -4,7 +4,7 @@
 // SDK dependency in the worker bundle): initialize, ping, tools/list,
 // tools/call. No sessions, no SSE stream (GET/DELETE answer 405, as
 // the streamable-HTTP spec allows for stateless servers), no auth —
-// keyless is the point: the same 10 tools as the stdio paylane-mcp
+// keyless is the point: the same 13 tools as the stdio paylane-mcp
 // package, mapped 1:1 onto the live REST routes by internal dispatch,
 // so every existing validation, cap and rate limit applies unchanged
 // (the caller's CF-Connecting-IP is forwarded into the dispatch).
@@ -289,6 +289,64 @@ export const MCP_TOOLS: McpTool[] = [
     },
     annotations: { title: 'Revenue for one deal', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     route: (a) => ({ method: 'GET', path: `/revenue/${seg(a.deal_id)}` })
+  }  ,
+  {
+    name: 'get_provider_profile',
+    title: 'Provider profile',
+    description:
+      'Full provider profile: GET /providers/{address} — settled-deal stats, settled volume, distinct-buyer count, refunds and refund rate, breakdowns by mode and task type, validation record, and current service listings. Aggregated from schema-validated settled deals recorded by the worker; aggregate-only (no buyer addresses enumerated). validationPassRate is null by design: failed validations are not persisted, so no honest denominator exists. Listings are unauthenticated and self-dealing is possible — evidence, not endorsement. Read-only.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        provider: { ...ADDR, description: 'Provider (payee) address to profile.' }
+      },
+      required: ['provider'],
+      additionalProperties: false
+    },
+    annotations: { title: 'Provider profile', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    route: (a) => ({ method: 'GET', path: `/providers/${seg(a.provider)}` })
+  },
+  {
+    name: 'get_provider_reputation',
+    title: 'Provider reputation',
+    description:
+      'Provider reputation summary: GET /providers/{address}/reputation — schema-validated settled deals, volume, fees paid, distinct buyers, refunds, last settlement, active listings. The compact form of get_provider_profile. Self-dealing between wallets the same party controls is possible and stated in the response; treat as evidence, not endorsement. Read-only.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        provider: { ...ADDR, description: 'Provider (payee) address to check.' }
+      },
+      required: ['provider'],
+      additionalProperties: false
+    },
+    annotations: { title: 'Provider reputation', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    route: (a) => ({ method: 'GET', path: `/providers/${seg(a.provider)}/reputation` })
+  },
+  {
+    name: 'search_services',
+    title: 'Search provider services',
+    description:
+      'Search provider service listings: GET /services with optional provider (exact address), task_type (exact), and q (case-insensitive substring over title/description/task type) filters, plus limit (1-50). Each listing carries providerStats from schema-validated settled deals. Listings are unauthenticated and unmoderated — a listing is not vetted; check get_provider_profile before paying. Read-only.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        provider: { ...ADDR, description: 'Optional exact provider address filter.' },
+        task_type: { type: 'string', description: 'Optional exact task-type filter.' },
+        q: { type: 'string', description: 'Optional free-text substring matched against title, description and task type.' },
+        limit: { type: 'integer', minimum: 1, maximum: 50, default: 20, description: 'Maximum listings to return (1-50).' }
+      },
+      additionalProperties: false
+    },
+    annotations: { title: 'Search provider services', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    route: (a) => {
+      const q = new URLSearchParams();
+      if (a.provider) q.set('provider', String(a.provider));
+      if (a.task_type) q.set('taskType', String(a.task_type));
+      if (a.q) q.set('q', String(a.q));
+      if (a.limit !== undefined) q.set('limit', String(a.limit));
+      const qs = q.toString();
+      return { method: 'GET', path: `/services${qs ? `?${qs}` : ''}` };
+    }
   }
 ];
 

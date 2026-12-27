@@ -130,4 +130,15 @@ export interface Env {
   // resolution). Set with `wrangler secret put ADMIN_SECRET` — NEVER commit
   // a value, never put one in wrangler.jsonc. Unset => admin endpoints 503.
   ADMIN_SECRET?: string;
+  // ERC-8021 Builder Code attribution opt-in: only '1' enables the
+  // bc_2j2byqhu calldata suffix on relayer submissions. Default OFF
+  // until Sepolia settle+refund prove the vault ignores trailing
+  // calldata (see utils/builderCode.ts).
+  BUILDER_CODE_ATTRIBUTION?: string;
+  // Dedicated low-value receipt-signing key (secp256k1, 0x + 64 hex),
+  // set with `wrangler secret put RECEIPT_SIGNING_KEY` — NEVER the
+  // relayer/owner key, never committed. Unset => receipts served
+  // unsigned (current behavior). Set-but-malformed => receipt route
+  // fails closed (500), never silently downgrades to unsigned.
+  RECEIPT_SIGNING_KEY?: string;
 }

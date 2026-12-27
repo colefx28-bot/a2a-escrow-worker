@@ -89,6 +89,9 @@ Smoke test (lists tools, calls the read-only ones against the live worker):
 | `refund_deal` | `POST /deals/{dealId}/refund` | Permissionless full-principal refund after expiry |
 | `get_revenue` | `GET /revenue` | Revenue totals/breakdowns (`range` = day/week/month/all) |
 | `get_revenue_for_deal` | `GET /revenue/{dealId}` | One deal's recorded fee breakdown |
+| `get_provider_profile` | `GET /providers/{address}` | Full provider profile: stats, settled volume, services, validation record (aggregate-only) |
+| `get_provider_reputation` | `GET /providers/{address}/reputation` | Provider reputation summary from schema-validated settled deals |
+| `search_services` | `GET /services?provider&taskType&q` | Search service listings (each with providerStats; listings unmoderated) |
 
 **Availability:** the live worker is `7.1.0-monetized` on Base mainnet;
 `/fees/quote`, `/revenue`, and `/registry` are live. Against an older

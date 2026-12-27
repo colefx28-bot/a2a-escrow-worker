@@ -2,6 +2,7 @@ import { createWalletClient, createPublicClient, Address, encodeFunctionData, ke
 import { privateKeyToAccount } from 'viem/accounts';
 import { base, baseSepolia } from 'viem/chains';
 import { RelayerRequest } from './types';
+import { maybeAppendBuilderCode } from './utils/builderCode';
 import {
   failoverTransport,
   rpcUrlsForChain,
@@ -14,6 +15,9 @@ interface Env {
   VAULT_ADDRESS: Address;
   BASE_RPC_URL?: string;
   RELAYER_ALLOW_MAINNET?: string;
+  // ERC-8021 Builder Code attribution opt-in ('1' enables; default
+  // OFF — see utils/builderCode.ts for why and the enable gate).
+  BUILDER_CODE_ATTRIBUTION?: string;
 }
 
 // v1 vault ABI — verified against repo/src/EscrowVault.sol.
@@ -364,7 +368,14 @@ export class RelayerQueue implements DurableObject {
       // broadcast-phase error that is not provably definitive returns
       // CONFIRMATION_TIMEOUT_PENDING_UNKNOWN with the hash — handlers
       // finalize the lock and reconcile resolves by hash.
-      const data = encodeFunctionData({ abi: VAULT_ABI, functionName: req.fn, args: args as any });
+      // ERC-8021 Builder Code suffix (bc_2j2byqhu), appended before
+      // estimation so a vault that rejected trailing calldata fails
+      // here — nothing broadcasts, no funds move. Flag off (default)
+      // leaves calldata byte-identical. See utils/builderCode.ts.
+      const data = maybeAppendBuilderCode(
+        encodeFunctionData({ abi: VAULT_ABI, functionName: req.fn, args: args as any }),
+        this.env
+      );
       let gasEstimate: bigint;
       try {
         gasEstimate = await this.publicClient.estimateGas({
@@ -482,7 +493,7 @@ export class RelayerQueue implements DurableObject {
           await this.publicClient.call({
             account: this.account.address,
             to: this.env.VAULT_ADDRESS,
-            data: encodeFunctionData({ abi: VAULT_ABI, functionName: req.fn, args: args as any })
+            data
           });
         } catch (callErr: any) {
           const msg = String(callErr?.message ?? '');

@@ -21,7 +21,7 @@ import {
 import { atomicToUsdc, quoteFee, quoteZeroFee, usdcToAtomic } from './utils/fees';
 import { deliverableErrors, schemaProblem } from './utils/schema';
 import { canonicalHash } from './utils/canonical';
-import { buildReceipt, dealHasReceipt } from './utils/receipt';
+import { buildReceipt, dealHasReceipt, receiptSignerAddress, signReceipt } from './utils/receipt';
 import { getSafetyCaps, getSettledVolumeLast24h, getCommittedVolumeLast24h } from './utils/limits';
 import {
   bucketize,
@@ -45,6 +45,11 @@ type Bindings = {
   // invalid => conservative defaults (100 per deal / 500 daily); always on.
   MAX_DEAL_USDC?: string;
   DAILY_VOLUME_CAP_USDC?: string;
+  // Dedicated receipt-signing secret (see utils/receipt.ts). Unset =>
+  // unsigned receipts; malformed => receipt route fails closed.
+  RECEIPT_SIGNING_KEY?: string;
+  // Read only to refuse receipt-signing with the relayer key.
+  RELAYER_PRIVATE_KEY?: string;
 };
 
 const app = new Hono<{ Bindings: Bindings }>();
@@ -91,6 +96,7 @@ app.use('/v2/x402/settle', rateLimit(60));
 app.use('/x402/settle', rateLimit(60));
 app.use('/verify-escrow', rateLimit(60));
 app.use('/deals/*', rateLimit(60));
+app.use('/providers/*', rateLimit(60));
 
 // Unhandled throws (malformed JSON bodies, KV errors, ...) must return
 // a clean JSON 500 — never a stack trace or internal message.
@@ -989,9 +995,10 @@ app.get('/deals/:id', async (c) => {
 });
 
 // GET /deals/:id/receipt — validation receipt for a schema-validated
-// settlement (read-everything build, 2026-12-27). Unsigned canonical
-// receipt + receiptHash; see utils/receipt.ts for the signing
-// decision. 409 until the deal actually settles/releases.
+// settlement (read-everything build, 2026-12-27). Canonical receipt
+// + receiptHash, unsigned unless a dedicated RECEIPT_SIGNING_KEY is
+// bound; see utils/receipt.ts for the signing decision. 409 until
+// the deal actually settles/releases.
 app.get('/deals/:id/receipt', async (c) => {
   const deal = await loadDeal(c.env, c.req.param('id'));
   if (!deal) return c.json({ error: 'UNKNOWN_DEAL' }, 404);
@@ -1005,13 +1012,33 @@ app.get('/deals/:id/receipt', async (c) => {
     );
   }
   const origin = new URL(c.req.url).origin;
-  return c.json(
-    buildReceipt(deal, {
-      chainId: chainIdForVault(c.env),
-      vault: String(c.env.VAULT_ADDRESS ?? V1_VAULT_ADDRESS),
-      origin
-    })
-  );
+  const ctx = {
+    chainId: chainIdForVault(c.env),
+    vault: String(c.env.VAULT_ADDRESS ?? V1_VAULT_ADDRESS),
+    origin
+  };
+  // Receipt signing (2026-12-27): only when a dedicated
+  // RECEIPT_SIGNING_KEY secret is bound. Absent/empty => unsigned,
+  // byte-identical to before. Present but malformed, or equal to
+  // the relayer key => fail closed with a clean 500; never silently
+  // downgrade to unsigned and never sign with the relayer/owner key.
+  const signingKey = c.env.RECEIPT_SIGNING_KEY;
+  if (signingKey === undefined || signingKey === '') {
+    return c.json(buildReceipt(deal, ctx));
+  }
+  try {
+    if (
+      c.env.RELAYER_PRIVATE_KEY &&
+      signingKey.toLowerCase() === c.env.RELAYER_PRIVATE_KEY.toLowerCase()
+    ) {
+      throw new Error('RECEIPT_SIGNING_KEY must not be the relayer key');
+    }
+    const signer = receiptSignerAddress(signingKey);
+    return c.json(await signReceipt(buildReceipt(deal, ctx, { signer }), signingKey));
+  } catch (err: any) {
+    console.error('receipt signing misconfigured:', err?.message ?? String(err));
+    return c.json({ error: 'RECEIPT_SIGNING_MISCONFIGURED' }, 500);
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -1840,10 +1867,22 @@ app.post('/services', async (c) => {
 app.get('/services', async (c) => {
   const limit = Math.min(Math.max(parseInt(c.req.query('limit') ?? '20', 10) || 20, 1), 50);
   const cursor = c.req.query('cursor');
+  // Search filters (2026-12-27, MCP search_services parity):
+  // provider (exact address), taskType (exact), q (case-insensitive
+  // substring over title/description/taskType). Filtered reads scan
+  // up to 1000 listings then filter+slice — a page-then-filter read
+  // would silently miss matches on later pages.
+  const fProvider = c.req.query('provider')?.toLowerCase();
+  const fTaskType = c.req.query('taskType');
+  const fQ = c.req.query('q')?.toLowerCase();
+  if (fProvider !== undefined && !HEX40.test(fProvider)) {
+    return c.json({ error: 'INVALID_PROVIDER_ADDRESS' }, 400);
+  }
+  const filtered = fProvider !== undefined || fTaskType !== undefined || fQ !== undefined;
   const page: Awaited<ReturnType<KVNamespace['list']>> = await c.env.DEALS_KV.list({
     prefix: 'service:',
-    limit,
-    ...(cursor ? { cursor } : {})
+    limit: filtered ? 1000 : limit,
+    ...(cursor && !filtered ? { cursor } : {})
   });
   const services: any[] = [];
   for (const k of page.keys) {
@@ -1856,19 +1895,34 @@ app.get('/services', async (c) => {
     }
   }
   services.sort((a, b) => b.createdAt - a.createdAt);
+  let visible = services;
+  if (filtered) {
+    visible = services
+      .filter(
+        (svc) =>
+          (fProvider === undefined || String(svc.provider ?? '').toLowerCase() === fProvider) &&
+          (fTaskType === undefined || svc.taskType === fTaskType) &&
+          (fQ === undefined ||
+            `${svc.title ?? ''} ${svc.description ?? ''} ${svc.taskType ?? ''}`
+              .toLowerCase()
+              .includes(fQ))
+      )
+      .slice(0, limit);
+  }
   // Validation-backed track record per provider (2026-12-27): settled
   // deals are schema-validated releases recorded in revenue. Honest
   // limits: listings are unauthenticated and self-dealing is possible,
   // so stats are evidence, not endorsement.
   const records = await listRevenueRecords(c.env);
-  for (const svc of services) {
+  for (const svc of visible) {
     svc.providerStats = providerStats(records, String(svc.provider ?? '').toLowerCase());
   }
   return c.json({
-    services,
-    count: services.length,
+    services: visible,
+    count: visible.length,
     note: 'Listings are unauthenticated and unmoderated. providerStats counts schema-validated settled deals recorded by this worker; self-dealing is possible.',
-    ...(page.list_complete ? {} : { cursor: page.cursor })
+    ...(!filtered && !page.list_complete ? { cursor: page.cursor } : {}),
+    ...(filtered && !page.list_complete ? { scanTruncated: true } : {})
   });
 });
 
@@ -1913,6 +1967,107 @@ app.get('/providers/:address/reputation', async (c) => {
     activeListings: listings,
     basis: 'Schema-validated settled deals recorded by this worker (revenue records).',
     limitations: 'No identity verification; self-dealing between wallets the same party controls is possible. Treat as evidence, not endorsement.'
+  });
+});
+
+// GET /providers/:address — full provider profile (2026-12-27):
+// reputation stats + settled volume + services + validation record,
+// aggregated from the SAME existing data as /reputation (revenue
+// records + service listings). No invented fields: failed schema
+// validations are not persisted anywhere in this worker (a mismatch
+// 422s and writes nothing), so validationPassRate is honestly null
+// with the reason, not a fabricated percentage. Aggregate-only
+// privacy: counts and volumes, never payer addresses or deal ids
+// (those are on-chain public via tx hashes, but this surface does
+// not enumerate a provider's buyers).
+app.get('/providers/:address', async (c) => {
+  const address = c.req.param('address');
+  if (!HEX40.test(address)) return c.json({ error: 'INVALID_PROVIDER_ADDRESS' }, 400);
+  const provider = address.toLowerCase();
+  const records = await listRevenueRecords(c.env);
+  const mine = records.filter((r) => r.payee === provider);
+  const settled = mine.filter((r) => r.mode !== 'refund');
+  const refunds = mine.filter((r) => r.mode === 'refund');
+  const stats = providerStats(records, provider);
+
+  const byMode: Record<string, { deals: number; volumeUsdc: string }> = {};
+  const byTaskType: Record<string, { deals: number; volumeUsdc: string }> = {};
+  const modeVol = new Map<string, bigint>();
+  const taskVol = new Map<string, bigint>();
+  for (const r of settled) {
+    modeVol.set(r.mode, (modeVol.get(r.mode) ?? 0n) + BigInt(r.amountRaw));
+    taskVol.set(r.taskType, (taskVol.get(r.taskType) ?? 0n) + BigInt(r.amountRaw));
+  }
+  for (const [mode, vol] of [...modeVol.entries()].sort()) {
+    byMode[mode] = {
+      deals: settled.filter((r) => r.mode === mode).length,
+      volumeUsdc: atomicToUsdc(vol)
+    };
+  }
+  for (const [taskType, vol] of [...taskVol.entries()].sort()) {
+    byTaskType[taskType] = {
+      deals: settled.filter((r) => r.taskType === taskType).length,
+      volumeUsdc: atomicToUsdc(vol)
+    };
+  }
+
+  const svcPage = await c.env.DEALS_KV.list({ prefix: 'service:', limit: 1000 });
+  const services: any[] = [];
+  for (const k of svcPage.keys) {
+    const raw = await c.env.DEALS_KV.get(k.name);
+    if (!raw) continue;
+    try {
+      const svc = JSON.parse(raw);
+      if (String(svc.provider ?? '').toLowerCase() !== provider) continue;
+      // Listing summary only — full record (incl. expectedSchema)
+      // stays at GET /services/:id.
+      services.push({
+        serviceId: svc.serviceId,
+        taskType: svc.taskType,
+        title: svc.title,
+        description: svc.description ?? '',
+        priceUsdc: svc.priceUsdc,
+        createdAt: svc.createdAt
+      });
+    } catch { /* skip corrupt listing */ }
+  }
+  services.sort((a, b) => b.createdAt - a.createdAt);
+
+  const origin = new URL(c.req.url).origin;
+  return c.json({
+    provider,
+    profileUrl: `${origin}/providers/${provider}`,
+    reputationUrl: `${origin}/providers/${provider}/reputation`,
+    stats: {
+      ...stats,
+      firstSettledAt: settled.length ? Math.min(...settled.map((r) => r.settledAt)) : null,
+      refundVolumeUsdc: atomicToUsdc(
+        refunds.reduce((a, r) => a + BigInt(r.amountRaw), 0n)
+      ),
+      // Refunds as a share of recorded outcomes (settled + refunded);
+      // null when there is no history to divide by.
+      refundRate:
+        settled.length + refunds.length > 0
+          ? refunds.length / (settled.length + refunds.length)
+          : null,
+      byMode,
+      byTaskType
+    },
+    validation: {
+      // Every settled record here is a schema-validated release by
+      // construction: funds move only after the deliverable
+      // validates against the buyer's committed schema.
+      validatedSettlements: settled.length,
+      validationPassRate: null,
+      validationPassRateNote:
+        'Not recorded: failed validations reject before any state is written, so this worker has no denominator. validatedSettlements counts deliverables that passed and settled; a pass rate would be invented.'
+    },
+    services,
+    activeListings: services.length,
+    ...(svcPage.list_complete ? {} : { listingsScanTruncated: true }),
+    basis: 'Schema-validated settled deals recorded by this worker (revenue records) plus current service listings.',
+    limitations:
+      'No identity verification; listings are unauthenticated and unmoderated; self-dealing between wallets the same party controls is possible. Treat as evidence, not endorsement.'
   });
 });
 

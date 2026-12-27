@@ -3,6 +3,7 @@ import { baseSepolia, base } from 'viem/chains';
 import { privateKeyToAccount } from 'viem/accounts';
 import { EIP3009Authorization, Env } from '../types';
 import { failoverTransport, rpcUrlsForChain, RPC_WRITE_ATTEMPT_TIMEOUT_MS } from './rpc';
+import { builderCodeAttributionEnabled, erc8021Suffix } from './builderCode';
 
 const USDC_ABI = parseAbi([
   'function transferWithAuthorization(address from, address to, uint256 value, uint256 validAfter, uint256 validBefore, bytes32 nonce, uint8 v, bytes32 r, bytes32 s) external'
@@ -66,7 +67,11 @@ export async function submitEIP3009Relay(
       auth.v,
       auth.r,
       auth.s
-    ]
+    ],
+    // ERC-8021 Builder Code attribution (bc_2j2byqhu), same opt-in
+    // flag as the vault relayer path; off = no suffix. See
+    // utils/builderCode.ts.
+    ...(builderCodeAttributionEnabled(env) ? { dataSuffix: erc8021Suffix() } : {})
   });
 
   return txHash;

@@ -436,6 +436,58 @@ def get_revenue_for_deal(deal_id: Annotated[str, Field(description="Paylane deal
     return _req(f"/revenue/{_path_segment(deal_id)}")
 
 
+# ---------------------------------------------------------------------------
+# Provider discovery (profile / reputation / services search)
+# ---------------------------------------------------------------------------
+@mcp.tool(annotations=ToolAnnotations(title="Provider profile", readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False))
+def get_provider_profile(provider: Annotated[str, Field(description="Provider (payee) address to profile.")]) -> dict:
+    """Full provider profile: GET /providers/{address} — settled-deal
+    stats, settled volume, distinct-buyer count, refunds/refund rate,
+    mode/task-type breakdowns, validation record, current service
+    listings. Aggregate-only (no buyer addresses enumerated);
+    validationPassRate is null because failed validations are not
+    persisted. Listings unauthenticated, self-dealing possible —
+    evidence, not endorsement."""
+    if not _ADDR_RE.match(str(provider)):
+        return _bad_input("provider must be a 0x-prefixed 40-hex address")
+    return _req(f"/providers/{_path_segment(provider, 'provider')}")
+
+
+@mcp.tool(annotations=ToolAnnotations(title="Provider reputation", readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False))
+def get_provider_reputation(provider: Annotated[str, Field(description="Provider (payee) address to check.")]) -> dict:
+    """Provider reputation summary: GET /providers/{address}/reputation
+    — schema-validated settled deals, volume, fees paid, distinct
+    buyers, refunds, last settlement, active listings. Compact form
+    of get_provider_profile; self-dealing is possible and stated in
+    the response."""
+    if not _ADDR_RE.match(str(provider)):
+        return _bad_input("provider must be a 0x-prefixed 40-hex address")
+    return _req(f"/providers/{_path_segment(provider, 'provider')}/reputation")
+
+
+@mcp.tool(annotations=ToolAnnotations(title="Search provider services", readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False))
+def search_services(provider: Annotated[str | None, Field(description="Optional exact provider address filter.")] = None,
+                    task_type: Annotated[str | None, Field(description="Optional exact task-type filter.")] = None,
+                    q: Annotated[str | None, Field(description="Optional free-text substring over title/description/task type.")] = None,
+                    limit: Annotated[int, Field(description="Maximum listings to return (1-50).")] = 20) -> dict:
+    """Search provider service listings: GET /services with optional
+    provider / task_type / q filters. Each listing carries
+    providerStats from schema-validated settled deals. Listings are
+    unauthenticated and unmoderated — check get_provider_profile
+    before paying."""
+    if provider is not None and not _ADDR_RE.match(str(provider)):
+        return _bad_input("provider must be a 0x-prefixed 40-hex address")
+    if not isinstance(limit, int) or not 1 <= limit <= 50:
+        return _bad_input("limit must be an integer 1-50")
+    qs = urllib.parse.urlencode({
+        "limit": limit,
+        **({"provider": provider} if provider else {}),
+        **({"taskType": task_type} if task_type else {}),
+        **({"q": q} if q else {}),
+    })
+    return _req(f"/services?{qs}")
+
+
 def main():
     """Console entry point (paylane-mcp): serve MCP over stdio."""
     mcp.run(transport="stdio")

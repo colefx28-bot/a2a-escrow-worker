@@ -10,19 +10,30 @@
 // tx hash anyone can check on-chain.
 //
 // SIGNING DECISION (deliberate): receipts are served UNSIGNED with a
-// canonical receiptHash. The only key this worker holds is the
-// relayer key, which is also the vault owner key — using it to sign
-// arbitrary receipt payloads would widen the blast radius of the
-// single most sensitive key in the system for a cosmetic gain, and
-// there is no dedicated receipt-signing secret bound (ADMIN_SECRET is
-// unset in production). The receipt's evidentiary weight does not
-// depend on a signature: every field is either recomputable
-// (schemaHash from the published schema, deliverableHash from the
-// deliverable the buyer received) or verifiable on-chain (txHash,
-// amount, parties via the vault). If a dedicated low-value
-// RECEIPT_SIGNING_KEY is ever bound, add an EIP-712 signature over
-// receiptHash here — never the relayer/owner key.
-import { encodeFunctionData, parseAbi } from 'viem';
+// canonical receiptHash unless a dedicated low-value
+// RECEIPT_SIGNING_KEY secret is bound. The relayer key is also the
+// vault owner key — using it to sign arbitrary receipt payloads
+// would widen the blast radius of the single most sensitive key in
+// the system for a cosmetic gain, so it is NEVER used here (the
+// route refuses if the receipt key equals the relayer key). The
+// receipt's evidentiary weight does not depend on a signature:
+// every field is either recomputable (schemaHash from the published
+// schema, deliverableHash from the deliverable the buyer received)
+// or verifiable on-chain (txHash, amount, parties via the vault).
+//
+// RECEIPT SIGNING (code path added 2026-12-27, inert until the
+// secret is bound): ECDSA secp256k1 via viem (already a dependency),
+// EIP-712 typed data over receiptHash — chosen over HMAC because
+// anyone can verify against the published signer address without
+// sharing a secret. RECEIPT_SIGNING_KEY must be a dedicated key
+// holding no funds and no contract authority; compromise lets an
+// attacker forge receipt signatures only, and rotation is one
+// `wrangler secret put`. Absent/empty secret => unsigned behavior,
+// byte-identical to before. Present-but-malformed => the route
+// fails closed (500 RECEIPT_SIGNING_MISCONFIGURED), never a silent
+// downgrade to unsigned.
+import { encodeFunctionData, parseAbi, verifyTypedData } from 'viem';
+import { privateKeyToAccount } from 'viem/accounts';
 import { canonicalHash, canonicalJson, stringHash } from './canonical';
 import { atomicToUsdc } from './fees';
 
@@ -57,7 +68,11 @@ export interface ReceiptContext {
   origin: string;
 }
 
-export function buildReceipt(deal: any, ctx: ReceiptContext): Record<string, unknown> {
+export function buildReceipt(
+  deal: any,
+  ctx: ReceiptContext,
+  opts: { signer?: string } = {}
+): Record<string, unknown> {
   const txHash = deal.settlementTxHash ?? deal.releaseTxHash ?? deal.splitReleaseTxHash ?? null;
   const receipt: Record<string, unknown> = {
     schema: RECEIPT_SCHEMA,
@@ -104,12 +119,120 @@ export function buildReceipt(deal: any, ctx: ReceiptContext): Record<string, unk
     },
     hashAlgorithm:
       'keccak256 of canonical JSON (keys sorted, no whitespace) for schemaHash, deliverableHash and receiptHash',
+    // Always null in the receiptHash preimage; when a dedicated
+    // RECEIPT_SIGNING_KEY is bound, signReceipt() replaces this with
+    // the signature block AFTER hashing. Recompute receiptHash as
+    // canonicalHash(receipt minus receiptHash, signature normalized
+    // to null) — identical for signed and unsigned receipts.
     signature: null,
-    signingNote:
-      'Unsigned by design: the worker holds only the relayer/vault-owner key, which is never used to sign receipts. Verify schemaHash from the schema, deliverableHash from the deliverable, and txHash/amount/parties on-chain.'
+    signingNote: opts.signer
+      ? `Signed by dedicated receipt-signing key ${opts.signer} (EIP-712 over receiptHash; never the relayer/vault-owner key). Verify the signature against that signer, schemaHash from the schema, deliverableHash from the deliverable, and txHash/amount/parties on-chain.`
+      : 'Unsigned by design: no dedicated receipt-signing key is bound, and the relayer/vault-owner key is never used to sign receipts. Verify schemaHash from the schema, deliverableHash from the deliverable, and txHash/amount/parties on-chain.'
   };
   receipt.receiptHash = canonicalHash(receipt);
   return receipt;
+}
+
+// ---------------------------------------------------------------------------
+// Receipt signing (dedicated RECEIPT_SIGNING_KEY only — see header).
+// ---------------------------------------------------------------------------
+
+export const RECEIPT_SIGNATURE_SCHEME = 'eip712-secp256k1/v1';
+const RECEIPT_EIP712_TYPES = {
+  Receipt: [{ name: 'receiptHash', type: 'bytes32' }]
+} as const;
+
+function receiptDomain(chainId: number) {
+  return { name: 'Paylane Validation Receipt', version: '1', chainId } as const;
+}
+
+/** Validate a candidate RECEIPT_SIGNING_KEY and return its signer
+ *  address. Throws on anything malformed (not 0x+64 hex, zero key,
+ *  out of curve range) — callers fail closed, never fall back. */
+export function receiptSignerAddress(key: string): `0x${string}` {
+  if (typeof key !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(key)) {
+    throw new Error('RECEIPT_SIGNING_KEY_MALFORMED: expected 0x-prefixed 32-byte hex');
+  }
+  // privateKeyToAccount throws for zero / >= curve-order keys.
+  return privateKeyToAccount(key as `0x${string}`).address;
+}
+
+/** Sign a built receipt (buildReceipt with opts.signer set to this
+ *  key's address, so signingNote matches). Returns a copy with the
+ *  signature block filled in; receiptHash is unchanged. */
+export async function signReceipt(
+  receipt: Record<string, unknown>,
+  key: string
+): Promise<Record<string, unknown>> {
+  const signer = receiptSignerAddress(key); // throws if malformed
+  const receiptHash = receipt.receiptHash;
+  if (typeof receiptHash !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(receiptHash)) {
+    throw new Error('RECEIPT_HASH_MISSING: sign only a buildReceipt() output');
+  }
+  const account = privateKeyToAccount(key as `0x${string}`);
+  const signature = await account.signTypedData({
+    domain: receiptDomain(Number(receipt.chainId)),
+    types: RECEIPT_EIP712_TYPES,
+    primaryType: 'Receipt',
+    message: { receiptHash: receiptHash as `0x${string}` }
+  });
+  return {
+    ...receipt,
+    signature: {
+      scheme: RECEIPT_SIGNATURE_SCHEME,
+      signer,
+      signature,
+      signedField: 'receiptHash',
+      domain: receiptDomain(Number(receipt.chainId)),
+      types: RECEIPT_EIP712_TYPES,
+      primaryType: 'Receipt'
+    }
+  };
+}
+
+/** Verify a receipt end to end: receiptHash recomputes from the
+ *  canonical preimage AND (when a signature block is present) the
+ *  EIP-712 signature recovers to signature.signer — and to
+ *  expectedSigner when given. Unsigned receipts verify hash-only
+ *  and report signed:false. Never throws on malformed input. */
+export async function verifyReceipt(
+  receipt: any,
+  expectedSigner?: string
+): Promise<{ hashOk: boolean; signed: boolean; signatureOk: boolean | null; signer: string | null }> {
+  try {
+    if (!receipt || typeof receipt !== 'object') {
+      return { hashOk: false, signed: false, signatureOk: null, signer: null };
+    }
+    const { receiptHash, ...rest } = receipt;
+    const hashOk =
+      typeof receiptHash === 'string' &&
+      canonicalHash({ ...rest, signature: null }) === receiptHash;
+    const sig = receipt.signature;
+    if (!sig || typeof sig !== 'object') {
+      return { hashOk, signed: false, signatureOk: null, signer: null };
+    }
+    const signer = typeof sig.signer === 'string' ? sig.signer : null;
+    let signatureOk = false;
+    if (
+      hashOk &&
+      signer &&
+      typeof sig.signature === 'string' &&
+      /^0x[0-9a-fA-F]+$/.test(sig.signature) &&
+      (!expectedSigner || signer.toLowerCase() === expectedSigner.toLowerCase())
+    ) {
+      signatureOk = await verifyTypedData({
+        address: signer as `0x${string}`,
+        domain: receiptDomain(Number(receipt.chainId)),
+        types: RECEIPT_EIP712_TYPES,
+        primaryType: 'Receipt',
+        message: { receiptHash: receiptHash as `0x${string}` },
+        signature: sig.signature as `0x${string}`
+      }).catch(() => false);
+    }
+    return { hashOk, signed: true, signatureOk, signer };
+  } catch {
+    return { hashOk: false, signed: false, signatureOk: null, signer: null };
+  }
 }
 
 // ---------------------------------------------------------------------------

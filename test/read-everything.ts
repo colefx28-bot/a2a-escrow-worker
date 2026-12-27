@@ -103,12 +103,12 @@ async function main_() {
     const n = await call('POST', '/mcp', { jsonrpc: '2.0', method: 'notifications/initialized' });
     eq(n.status, 202);
   });
-  await check('mcp tools/list: 10 tools, annotations + param descriptions on all', async () => {
+  await check('mcp tools/list: 13 tools, annotations + param descriptions on all', async () => {
     const r = await rpc('tools/list');
     const tools = r.json.result.tools;
-    eq(tools.length, 10);
+    eq(tools.length, 13);
     const names = tools.map((t: any) => t.name).sort();
-    eq(JSON.stringify(names), JSON.stringify(['create_deal','discover','get_deal_status','get_fees_quote','get_revenue','get_revenue_for_deal','health','refund_deal','release_deal','settle_deal']));
+    eq(JSON.stringify(names), JSON.stringify(['create_deal','discover','get_deal_status','get_fees_quote','get_provider_profile','get_provider_reputation','get_revenue','get_revenue_for_deal','health','refund_deal','release_deal','search_services','settle_deal']));
     for (const t of tools) {
       if (!t.title || !t.description || t.description.length < 60) throw new Error(`${t.name}: weak title/description`);
       const a = t.annotations;
@@ -170,7 +170,7 @@ async function main_() {
     eq(r.json.amountUsdc, '1.000000');
     eq(r.json.txHash, '0x' + 'ef'.repeat(32));
     eq(r.json.signature, null);
-    includes(r.json.signingNote, 'Unsigned by design');
+    includes(r.json.signingNote, 'never used to sign receipts');
     const { receiptHash, ...rest } = r.json;
     eq(receiptHash, canonicalHash(rest), 'receiptHash recomputes');
   });

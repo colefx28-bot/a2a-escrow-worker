@@ -200,6 +200,8 @@ app.get('/.well-known/agent.json', (c) => {
       createService: 'POST /services',
       listServices: 'GET /services',
       getService: 'GET /services/:id',
+      providerProfile: 'GET /providers/:address',
+      providerReputation: 'GET /providers/:address/reputation',
       registry: 'GET /registry',
       mcp: 'POST /mcp (remote MCP, streamable HTTP, keyless)',
       dealReceipt: 'GET /deals/:id/receipt',
@@ -633,11 +635,11 @@ contracts are not externally audited yet.
 - [Registry](${origin}/registry)
 - [Worker source and framework adapters (GitHub)](https://github.com/colefx28-bot/a2a-escrow-worker): LangChain, Vercel AI SDK, Eliza, and A2A tool definitions, plus TypeScript and Python SDKs
 - [Contract source (GitHub)](https://github.com/colefx28-bot/paylane): EscrowVault contracts and test suite
-- MCP server: remote keyless streamable-HTTP at POST ${origin}/mcp (10 tools); a stdio wrapper (paylane-mcp) also ships in the project source (mcp/ directory)
+- MCP server: remote keyless streamable-HTTP at POST ${origin}/mcp (13 tools); a stdio wrapper (paylane-mcp) also ships in the project source (mcp/ directory)
 - [Full document (llms-full.txt)](${origin}/llms-full.txt)
 - [SDK manifest / truth ledger](${origin}/sdk-manifest.json)
 - [OpenAPI](${origin}/openapi.json)
-- Validation receipts: GET /deals/{dealId}/receipt; provider reputation: GET /providers/{address}/reputation; ERC-8004: GET /erc8004/reputation, GET /erc8004/agent
+- Validation receipts: GET /deals/{dealId}/receipt; provider profile: GET /providers/{address}; provider reputation: GET /providers/{address}/reputation; ERC-8004: GET /erc8004/reputation, GET /erc8004/agent
 - [Human dashboard](${origin}/dashboard): live health, totals, cap usage, recent settlements (read-only); aggregates at GET /dashboard/data
 - [Website](https://pay-lane.com): product page
 - Operator: Low Level Logic Labs

@@ -236,10 +236,11 @@ npm run test:schema    # schema validation hardening
 npm run test:assets    # asset registry
 npm run test:read-everything # remote MCP / receipts / ERC-8004 / discovery
 npm run test:dashboard # human dashboard aggregates
+npm run test:provider-builder-receipt # provider profiles / ERC-8021 / receipt signing
 ```
 
 All suites run in-process with mocked KV + Durable Object bindings.
-Current results (2026-12-27): 183 worker checks pass across all suites,
+Current results (2026-12-27): 205 worker checks pass across all suites,
 `tsc --noEmit` clean; 133 forge tests passed at the 2026-12-25 build.
 That is not an audit.
 
@@ -250,6 +251,15 @@ That is not an audit.
   settlement when it is missing or malformed.
 - `ADMIN_SECRET` — Cloudflare secret for owner-only endpoints
   (`POST /admin/premium`, dispute resolve). Unset → 503, never hardcoded.
+- `RECEIPT_SIGNING_KEY` — optional dedicated low-value secp256k1 key
+  (`wrangler secret put`) for EIP-712 validation-receipt signatures.
+  Unset → receipts served unsigned; malformed or equal to the relayer
+  key → receipt route fails closed (500). Never the relayer/owner key,
+  never holds funds or contract authority.
+- `BUILDER_CODE_ATTRIBUTION` — plain var, only `1` enables the
+  ERC-8021 Schema 0 Builder Code suffix (`bc_2j2byqhu`) on relayer
+  calldata. Default OFF until a Sepolia settle+refund proves the
+  vault ignores trailing calldata (see `src/utils/builderCode.ts`).
 
 ## Known gaps
 

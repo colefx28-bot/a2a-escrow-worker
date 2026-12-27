@@ -57,7 +57,7 @@ const LIMITATIONS = [
   'Release of held deals is executed by the operator (owner/relayer) key, gated by schema validation AND the buyer ReleaseApproval signature. The arbiter for v2 disputes is the contract owner — a single key, not decentralized arbitration.',
   'The configured vault is v1: no on-chain disputes, no milestone/split release, no volume/premium/referrer fee features (those exist on the deployed-but-unconfigured v2 vault). A stalled v1 held deal refunds in full to the buyer after expiry; the provider has no on-chain recourse.',
   'x402 support is v1 (exact scheme + DealIntent signature). Bazaar/Agentic.Market discovery needs x402 v2 + CDP facilitator settlement and is not live.',
-  'Validation receipts are unsigned by design (the worker holds only the relayer/owner key, never used for receipt signing); every receipt field is recomputable or on-chain verifiable instead.',
+  'Validation receipts are unsigned unless a dedicated RECEIPT_SIGNING_KEY is bound (the relayer/owner key is never used for receipt signing); every receipt field is recomputable or on-chain verifiable either way.',
   'ERC-8004 reputation starts empty: no feedback has been submitted yet, and Paylane never seeds its own. The on-chain registration file has known drift (agentId null, MCP endpoint pointing at the repo) — see GET /erc8004/agent.',
   'Service listings (POST /services) are unmoderated and unvetted.',
   'One deployment settles one chain. This worker settles the chain in /.well-known/agent.json configuredChainId only.'
@@ -102,7 +102,8 @@ Every schema-validated settlement has a portable receipt:
 GET /deals/{dealId}/receipt — {schemaHash, deliverableHash, result,
 amount, txHash, dealId, receiptHash}. Hashes are keccak256 of canonical
 JSON, recomputable by anyone; the tx is verifiable on-chain. Receipts
-are unsigned by design (see Limitations).
+are unsigned unless a dedicated receipt-signing key is bound — the
+relayer/owner key never signs receipts (see Limitations).
 
 Paylane is ERC-8004 agentId ${ERC8004_AGENT_ID} (${ERC8004_AGENT_REGISTRY_CAIP}).
 - GET /erc8004/reputation — live reputation summary from the registry
@@ -113,10 +114,11 @@ Paylane is ERC-8004 agentId ${ERC8004_AGENT_ID} (${ERC8004_AGENT_REGISTRY_CAIP})
 ## MCP (Model Context Protocol)
 
 Remote, keyless, stateless streamable-HTTP: POST ${origin}/mcp
-JSON-RPC initialize / tools/list / tools/call / ping. Ten tools:
+JSON-RPC initialize / tools/list / tools/call / ping. Thirteen tools:
 health, discover, get_fees_quote, create_deal, get_deal_status,
 settle_deal, release_deal, refund_deal, get_revenue,
-get_revenue_for_deal. The server holds no keys and never signs;
+get_revenue_for_deal, get_provider_profile, get_provider_reputation,
+search_services. The server holds no keys and never signs;
 settle/release take buyer signatures produced externally. A stdio
 package (paylane-mcp) with the same tools ships in the repo under mcp/.
 
@@ -144,7 +146,8 @@ package (paylane-mcp) with the same tools ships in the repo under mcp/.
 - POST /deals/{dealId}/release, /refund, /dispute, /dispute/resolve
 - GET /fees/quote?amountUsdc=<dollars>&mode=instant|held (or amount=<atomic>&held=true|false); /fees is an alias
 - GET /registry, GET /revenue, GET /revenue/{dealId}
-- POST /services, GET /services (with providerStats), GET /services/{id}
+- POST /services, GET /services (with providerStats; provider/taskType/q search filters), GET /services/{id}
+- GET /providers/{address} — full provider profile (stats, settled volume, services, validation record; aggregate-only, validationPassRate null because failed validations are not recorded)
 - GET /providers/{address}/reputation — validation-backed settled-deal track record (self-dealing possible, stated in response)
 - GET /erc8004/reputation, GET /erc8004/agent, GET /erc8004/feedback/{dealId}[/calldata]
 - GET /dashboard — human read-only status page; GET /dashboard/data — public aggregates
@@ -201,8 +204,8 @@ ${LIMITATIONS.map((l) => `- ${l}`).join('\n')}
         rest: { baseUrl: origin, discovery: `${origin}/.well-known/agent.json`, openapi: `${origin}/openapi.json` },
         dashboard: { url: `${origin}/dashboard`, data: `${origin}/dashboard/data`, auth: 'none', readOnly: true },
         website: { url: 'https://pay-lane.com', domain: 'pay-lane.com' },
-        mcpRemote: { url: `${origin}/mcp`, transport: 'streamable-http', auth: 'none', tools: 10 },
-        mcpStdio: { package: 'paylane-mcp', registry: 'pypi', repoPath: 'mcp/', tools: 10 },
+        mcpRemote: { url: `${origin}/mcp`, transport: 'streamable-http', auth: 'none', tools: 13 },
+        mcpStdio: { package: 'paylane-mcp', registry: 'pypi', repoPath: 'mcp/', tools: 13 },
         sdkTypescript: { repoPath: 'sdk/', note: 'In-repo SDK (worker/sdk), not yet on npm.' },
         sdkPython: { repoPath: 'sdk/paylane.py', note: 'In-repo SDK, not yet on PyPI.' },
         integrations: { repoPath: 'integrations/', frameworks: ['langchain', 'vercel-ai'], note: 'In-repo, not yet published.' },
@@ -338,7 +341,7 @@ ${LIMITATIONS.map((l) => `- ${l}`).join('\n')}
         '/deals/{dealId}/receipt': {
           get: {
             operationId: 'getDealReceipt',
-            summary: 'Validation receipt for a schema-validated settlement (unsigned, hash-anchored)',
+            summary: 'Validation receipt for a schema-validated settlement (hash-anchored; signed only if a dedicated receipt key is bound)',
             parameters: [dealIdParam],
             responses: { '200': json('paylane.validation-receipt/v1'), '404': json('UNKNOWN_DEAL'), '409': json('RECEIPT_NOT_AVAILABLE') }
           }
@@ -414,6 +417,8 @@ ${LIMITATIONS.map((l) => `- ${l}`).join('\n')}
           get: { operationId: 'listServices', summary: 'List provider services (unmoderated)', responses: { '200': json('Services') } },
           post: { operationId: 'createService', summary: 'List a provider service (unmoderated)', responses: { '201': json('SERVICE_LISTED') } }
         },
+        '/providers/{address}': { get: { operationId: 'providerProfile', summary: 'Full provider profile: stats, settled volume, services, validation record (aggregate-only)', responses: { '200': json('Provider profile'), '400': json('INVALID_PROVIDER_ADDRESS') } } },
+        '/providers/{address}/reputation': { get: { operationId: 'providerReputation', summary: 'Provider reputation summary from schema-validated settled deals', responses: { '200': json('Provider reputation'), '400': json('INVALID_PROVIDER_ADDRESS') } } },
         '/erc8004/reputation': { get: { operationId: 'erc8004Reputation', summary: 'ERC-8004 reputation summary for agentId 1242894 (live RPC read)', responses: { '200': json('Reputation summary'), '502': json('RPC unavailable') } } },
         '/erc8004/agent': { get: { operationId: 'erc8004Agent', summary: 'On-chain registration vs well-known file drift check', responses: { '200': json('Drift report'), '502': json('RPC unavailable') } } },
         '/erc8004/feedback/{dealId}': { get: { operationId: 'erc8004FeedbackFile', summary: 'Canonical ERC-8004 feedback file for a settled deal', parameters: [dealIdParam], responses: { '200': json('Feedback file (canonical bytes)'), '404': json('UNKNOWN_DEAL'), '409': json('Not settled') } } },
