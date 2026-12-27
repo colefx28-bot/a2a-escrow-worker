@@ -41,7 +41,7 @@ export async function submitEIP3009Relay(
       );
     }
   } else {
-    rpcUrl = isMainnet ? 'https://mainnet.base.org' : 'https://sepolia.base.org';
+    rpcUrl = isMainnet ? 'https://base-rpc.publicnode.com' : 'https://sepolia.base.org';
   }
   const transport = http(rpcUrl);
 

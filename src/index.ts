@@ -450,7 +450,7 @@ app.get('/health', async (c) => {
     ? !envRpc.includes('sepolia')
     : vault.toLowerCase() === VAULT_MAINNET.toLowerCase();
   const expectedChainId = isMainnet ? base.id : baseSepolia.id;
-  const rpc = envRpc ?? (isMainnet ? 'https://mainnet.base.org' : 'https://sepolia.base.org');
+  const rpc = envRpc ?? (isMainnet ? 'https://base-rpc.publicnode.com' : 'https://sepolia.base.org');
   const problems: string[] = [];
   const checks: Record<string, unknown> = {};
   try {

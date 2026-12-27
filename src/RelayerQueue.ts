@@ -169,7 +169,7 @@ function chainForVault(vaultAddress: Address, env: Env) {
   // Known mainnet vaults (deployed 2026-12-27) and any other explicit
   // address still require the RELAYER_ALLOW_MAINNET=1 opt-in.
   if (env.RELAYER_ALLOW_MAINNET === '1') {
-    return { chain: base, rpc: env.BASE_RPC_URL ?? 'https://mainnet.base.org' };
+    return { chain: base, rpc: env.BASE_RPC_URL ?? 'https://base-rpc.publicnode.com' };
   }
   throw new Error(
     `UNKNOWN_VAULT_CHAIN: VAULT_ADDRESS ${vaultAddress} is not a known Sepolia vault and RELAYER_ALLOW_MAINNET is not set — refusing to guess a chain for the relayer key.`

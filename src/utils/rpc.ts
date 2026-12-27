@@ -4,10 +4,14 @@
 // RULE (2026-11-10): the DEFAULT read chain is Sepolia. Mainnet is only
 // used when the deployment says so — either the configured VAULT_ADDRESS
 // is not the Sepolia v1 vault, or BASE_RPC_URL explicitly points at a
-// mainnet endpoint. Never hardcode https://mainnet.base.org again: the
-// old cron.ts / reconcile.ts did exactly that, so a Sepolia refund sweep
-// would have read mainnet state (wrong chain, wrong deals — silent no-op
-// at best, wrong refunds at worst).
+// mainnet endpoint. Never hardcode a mainnet RPC in a background path
+// again: the old cron.ts / reconcile.ts did exactly that, so a Sepolia
+// refund sweep would have read mainnet state (wrong chain, wrong deals
+// — silent no-op at best, wrong refunds at worst).
+//
+// Mainnet endpoint is base-rpc.publicnode.com, NOT mainnet.base.org:
+// the public Base RPC is unreachable from Cloudflare Workers egress
+// (live /health RPC_UNAVAILABLE, 2026-12-27) while publicnode answers.
 //
 // Env: BASE_RPC_URL overrides the endpoint; VAULT_ADDRESS picks the
 // chain when BASE_RPC_URL is unset. Both optional — unset means Sepolia.
@@ -15,7 +19,7 @@ import { createPublicClient, http, type Address, type Chain, type PublicClient }
 import { base, baseSepolia } from 'viem/chains';
 
 export const SEPOLIA_RPC_URL = 'https://sepolia.base.org';
-export const MAINNET_RPC_URL = 'https://mainnet.base.org';
+export const MAINNET_RPC_URL = 'https://base-rpc.publicnode.com';
 
 // Live vaults. Same constants as RelayerQueue.ts — the chain is
 // picked from the vault address in both places so the writer and the
