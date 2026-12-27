@@ -6,6 +6,7 @@ import x402App, { loadDeal, rateLimit } from './x402';
 import { createMcpApp } from './mcp';
 import { createErc8004App } from './erc8004';
 import { createDiscoveryApp } from './discovery';
+import { createDashboardApp } from './dashboard';
 import { handleCronSweep } from './cron';
 import { reconcilePendingConfirmations } from './reconcile';
 import { failoverTransport, rpcUrlsForChain } from './utils/rpc';
@@ -98,6 +99,23 @@ function configuredChain(env: any): { chainId: number; vault: string; network: s
 // hooks, discovery truth-ledger. Tool dispatch re-enters this app so
 // MCP calls hit the real routes/env/rate limits.
 app.use('/mcp', rateLimit(120));
+app.use('/dashboard', rateLimit(60));
+app.use('/dashboard/*', rateLimit(60));
+app.route(
+  '/',
+  createDashboardApp((env) => {
+    const cfg = configuredChain(env);
+    return {
+      version: VERSION,
+      chainId: cfg.chainId,
+      vault: cfg.vault,
+      vaultV2: cfg.chainId === 8453 ? VAULT_V2_MAINNET : VAULT_V2_SEPOLIA,
+      feeSink: FEE_SINK,
+      agentId: ERC8004_AGENT_ID,
+      agentRegistry: ERC8004_AGENT_REGISTRY
+    };
+  })
+);
 app.route(
   '/',
   createMcpApp(async (req, env) => app.fetch(req, env))
@@ -275,7 +293,8 @@ app.get('/.well-known/agent.json', (c) => {
             }
           }),
       revenue: {
-        dashboard: 'GET /revenue?range=day|week|month|all&taskType=&agent=',
+        dashboard: 'GET /dashboard (human page) and GET /dashboard/data (public aggregates: totals, cap usage, recent settlements)',
+        breakdowns: 'GET /revenue?range=day|week|month|all&taskType=&agent=',
         byDeal: 'GET /revenue/:dealId',
         note: 'Revenue records are written to KV (revenue:<dealId>) only after the relayer confirms success.'
       },
@@ -619,6 +638,7 @@ contracts are not externally audited yet.
 - [SDK manifest / truth ledger](${origin}/sdk-manifest.json)
 - [OpenAPI](${origin}/openapi.json)
 - Validation receipts: GET /deals/{dealId}/receipt; ERC-8004: GET /erc8004/reputation, GET /erc8004/agent
+- [Human dashboard](${origin}/dashboard): live health, totals, cap usage, recent settlements (read-only); aggregates at GET /dashboard/data
 `;
   return c.text(body, 200, { 'Content-Type': 'text/plain; charset=utf-8' });
 });
