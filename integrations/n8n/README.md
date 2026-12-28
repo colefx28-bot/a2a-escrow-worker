@@ -9,8 +9,8 @@ permissionless full-principal refund.
 **Status:** production worker is live on Base mainnet (chain 8453).
 Caps **100 USDC/deal, 500 USDC/day**, worker-enforced. **Not externally
 audited** — caps stay until an audit is funded and done. Fees: instant
-1.5% flat (under 25 USDC); held 2% under 100 USDC, 1.5% at/above;
-refunds free.
+1.5% flat (instant mode is for deals under 25 USDC); held 2% under
+100 USDC, 1.5% at/above; refunds free, full principal.
 
 ## Install
 

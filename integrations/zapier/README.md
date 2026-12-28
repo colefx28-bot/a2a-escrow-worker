@@ -12,7 +12,8 @@ claims a live Zapier listing.
 
 **Service status:** production worker live on Base mainnet (chain 8453),
 caps **100 USDC/deal, 500 USDC/day**, **not externally audited**. Fees:
-instant 1.5% (under 25 USDC); held 2% under 100 / 1.5% at/above;
+instant 1.5% flat (instant mode is for deals under 25 USDC); held 2%
+under 100 USDC / 1.5% at/above;
 refunds free, full principal.
 
 ## Auth: none

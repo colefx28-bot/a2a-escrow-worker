@@ -99,7 +99,12 @@ def _urllib_transport(method: str, url: str, body: Optional[dict]) -> "tuple[int
     )
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
-            return resp.status, json.loads(resp.read() or b"{}")
+            raw = resp.read() or b"{}"
+            try:
+                return resp.status, json.loads(raw)
+            except json.JSONDecodeError:
+                return resp.status, {"error": "NON_JSON_RESPONSE",
+                                     "detail": raw[:500].decode(errors="replace")}
     except urllib.error.HTTPError as e:
         raw = e.read() or b"{}"
         try:
@@ -141,10 +146,27 @@ class PaylaneClient:
 
     # -- HTTP -----------------------------------------------------------------
     def _req(self, path: str, method: str = "GET", body: Optional[dict] = None) -> Any:
-        status, payload = self._transport(method, self.base_url + path, body)
-        if status < 200 or status >= 300:
-            raise PaylaneError(status, payload)
-        return payload
+        # GETs are idempotent: one retry on a transport error or
+        # 502/503/504. POSTs are never auto-retried (signature-bearing).
+        # Transport failures surface as PaylaneError(0, TRANSPORT_ERROR),
+        # never a raw URLError/timeout.
+        for attempt in range(2):
+            try:
+                status, payload = self._transport(method, self.base_url + path, body)
+            except (urllib.error.URLError, TimeoutError, OSError) as e:
+                if method == "GET" and attempt == 0:
+                    time.sleep(0.25)
+                    continue
+                raise PaylaneError(0, {"error": "TRANSPORT_ERROR",
+                                       "detail": type(e).__name__}) from e
+            if method == "GET" and attempt == 0 and status in (502, 503, 504):
+                time.sleep(0.25)
+                continue
+            if status < 200 or status >= 300 or (
+                    isinstance(payload, dict)
+                    and payload.get("error") == "NON_JSON_RESPONSE"):
+                raise PaylaneError(status, payload)
+            return payload
 
     # -- Discovery / health ----------------------------------------------------
     def health(self) -> dict:

@@ -18,7 +18,7 @@ export const DEFAULT_BASE_URL =
 
 export type FetchFn = (
   url: string,
-  init?: { method?: string; headers?: Record<string, string>; body?: string },
+  init?: { method?: string; headers?: Record<string, string>; body?: string; signal?: AbortSignal },
 ) => Promise<{ status: number; json: () => Promise<unknown> }>;
 
 export interface CreateDealInput {
@@ -53,6 +53,16 @@ export class PaylaneClient {
   private readonly fetchFn: FetchFn;
 
   constructor(baseUrl: string = DEFAULT_BASE_URL, fetchFn?: FetchFn) {
+    // baseUrl decides where deal terms come from — https only
+    // (http loopback for a self-hosted Sepolia sandbox worker).
+    const parsed = new URL(baseUrl);
+    const loopback = ['localhost', '127.0.0.1', '::1'].includes(parsed.hostname);
+    if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && loopback)) {
+      throw new Error('baseUrl must be https:// (http:// only for loopback)');
+    }
+    if (parsed.username || parsed.password) {
+      throw new Error('baseUrl must not carry credentials');
+    }
     this.baseUrl = baseUrl.replace(/\/+$/, '');
     this.fetchFn =
       fetchFn ?? ((url, init) => fetch(url, init) as ReturnType<FetchFn>);
@@ -63,18 +73,34 @@ export class PaylaneClient {
     path: string,
     body?: unknown,
   ): Promise<Record<string, unknown>> {
-    const res = await this.fetchFn(`${this.baseUrl}${path}`, {
-      method,
-      headers: body === undefined ? undefined : { 'content-type': 'application/json' },
-      body: body === undefined ? undefined : JSON.stringify(body),
-    });
-    const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-    if (res.status < 200 || res.status >= 300) {
-      const code = typeof data.error === 'string' ? data.error : 'UNKNOWN_ERROR';
-      const detail = typeof data.detail === 'string' ? `: ${data.detail}` : '';
-      throw new Error(`Paylane ${method} ${path} failed (${res.status} ${code})${detail}`);
+    // 30s timeout per attempt. GETs are idempotent: one retry on a
+    // network error or 502/503/504. POST /deals is never auto-retried.
+    for (let attempt = 0; ; attempt++) {
+      let res: Awaited<ReturnType<FetchFn>>;
+      try {
+        res = await this.fetchFn(`${this.baseUrl}${path}`, {
+          method,
+          headers: body === undefined ? undefined : { 'content-type': 'application/json' },
+          body: body === undefined ? undefined : JSON.stringify(body),
+          signal: AbortSignal.timeout(30_000),
+        });
+      } catch (e) {
+        if (method === 'GET' && attempt === 0) {
+          await new Promise((r) => setTimeout(r, 250)); continue;
+        }
+        throw e;
+      }
+      const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+      if (res.status < 200 || res.status >= 300) {
+        if (method === 'GET' && attempt === 0 && [502, 503, 504].includes(res.status)) {
+          await new Promise((r) => setTimeout(r, 250)); continue;
+        }
+        const code = typeof data.error === 'string' ? data.error : 'UNKNOWN_ERROR';
+        const detail = typeof data.detail === 'string' ? `: ${data.detail}` : '';
+        throw new Error(`Paylane ${method} ${path} failed (${res.status} ${code})${detail}`);
+      }
+      return data;
     }
-    return data;
   }
 
   /** POST /deals — returns dealId + typed data for the buyer to sign. */
@@ -84,8 +110,19 @@ export class PaylaneClient {
     if (!/^\d+$/.test(input.amountRaw) || BigInt(input.amountRaw) === 0n) {
       throw new Error('amountRaw must be a positive atomic-USDC integer string');
     }
-    if (input.expectedSchema === undefined) {
-      throw new Error('expectedSchema is required (the JSON Schema the deliverable must validate against)');
+    if (input.payer.toLowerCase() === input.payee.toLowerCase()) {
+      throw new Error('payer and payee must differ');
+    }
+    if (typeof input.expectedSchema !== 'object' || input.expectedSchema === null ||
+        Array.isArray(input.expectedSchema) || Object.keys(input.expectedSchema).length === 0) {
+      throw new Error('expectedSchema must be a non-empty JSON Schema object');
+    }
+    if (input.mode !== undefined && input.mode !== 'instant' && input.mode !== 'held') {
+      throw new Error('mode must be "instant" or "held"');
+    }
+    if (input.expirySeconds !== undefined &&
+        (!Number.isInteger(input.expirySeconds) || input.expirySeconds <= 0)) {
+      throw new Error('expirySeconds must be a positive integer');
     }
     const body: Record<string, unknown> = {
       payer: input.payer,
@@ -113,6 +150,9 @@ export class PaylaneClient {
 
   /** GET /fees/quote?amount=<atomic>&held=<bool> */
   async quoteFees(amountRaw: string, held: boolean): Promise<Record<string, unknown>> {
+    if (!/^\d+$/.test(amountRaw) || BigInt(amountRaw) === 0n) {
+      throw new Error('amountRaw must be a positive atomic-USDC integer string');
+    }
     return this.request(
       'GET',
       `/fees/quote?amount=${encodeURIComponent(amountRaw)}&held=${held ? 'true' : 'false'}`,

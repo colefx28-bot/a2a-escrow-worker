@@ -7,6 +7,7 @@ wraps the live **Paylane** escrow worker API, so any MCP-capable AI agent can
 use Paylane — USDC escrow for agent-to-agent payments on Base — as a tool
 instead of hand-rolling HTTP calls.
 
+- Website: https://pay-lane.com
 - Worker API: `https://a2a-escrow-worker.colefarrar70.workers.dev`
 - Network: **Base MAINNET (chainId 8453) — REAL USDC.** Caps 100 USDC/deal,
   500 USDC/day. **Not externally audited.** A signature passed to

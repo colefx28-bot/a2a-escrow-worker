@@ -1,6 +1,6 @@
 # Paylane framework integrations
 
-Tool wrappers that let an agent framework pay through Paylane escrow
+Tool wrappers that let an agent framework pay through [Paylane](https://pay-lane.com) escrow
 (USDC on Base mainnet, schema-verified settlement, held escrow,
 permissionless refunds). Both packages expose the same 8 tools over the
 same worker API, with the same signer model: **signing happens only on the

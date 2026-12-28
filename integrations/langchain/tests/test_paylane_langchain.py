@@ -332,5 +332,29 @@ class SignerTests(unittest.TestCase):
         json.dumps({"sig": sig})  # JSON-serializable
 
 
+class TestTransportErrors(unittest.TestCase):
+    def test_get_retries_once_on_503_then_succeeds(self):
+        calls = []
+        def transport(method, url, body):
+            calls.append(method)
+            return (503, {"error": "DOWN"}) if len(calls) == 1 else (200, {"ready": True})
+        client = PaylaneClient(transport=transport)
+        self.assertEqual(client.health(), {"ready": True})
+        self.assertEqual(calls, ["GET", "GET"])
+
+    def test_post_never_retries_and_transport_error_is_paylane_error(self):
+        import urllib.error
+        calls = []
+        def transport(method, url, body):
+            calls.append(method)
+            raise urllib.error.URLError("down")
+        client = PaylaneClient(transport=transport)
+        with self.assertRaises(PaylaneError) as ctx:
+            client.create_deal(BUYER, SELLER, SCHEMA, amount_usdc="1")
+        self.assertEqual(ctx.exception.status, 0)
+        self.assertEqual(ctx.exception.code, "TRANSPORT_ERROR")
+        self.assertEqual(calls, ["POST"])
+
+
 if __name__ == "__main__":
     unittest.main()

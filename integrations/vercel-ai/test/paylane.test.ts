@@ -378,3 +378,33 @@ test('env signer missing env throws; real throwaway signature verifies', async (
   });
   assert.equal(valid, true);
 });
+
+test('client sets a timeout signal; GET retries once on 503, POST never', async () => {
+  let getCalls = 0;
+  const signals: unknown[] = [];
+  const flakyGet = async (_url: any, init: any = {}) => {
+    getCalls++;
+    signals.push(init.signal);
+    const status = getCalls === 1 ? 503 : 200;
+    return { ok: status === 200, status, json: async () => ({ ready: true }) };
+  };
+  const client = new PaylaneClient({ fetchFn: flakyGet as any });
+  assert.deepEqual(await client.health(), { ready: true });
+  assert.equal(getCalls, 2);
+  assert.ok(signals[0] instanceof AbortSignal);
+
+  let postCalls = 0;
+  const failingPost = async () => {
+    postCalls++;
+    return { ok: false, status: 503, json: async () => ({ error: 'DOWN' }) };
+  };
+  const client2 = new PaylaneClient({ fetchFn: failingPost as any });
+  await assert.rejects(
+    client2.createDeal({
+      payer: BUYER as any, payee: SELLER as any, amountUsdc: '1',
+      expectedSchema: SCHEMA,
+    }),
+    /503/,
+  );
+  assert.equal(postCalls, 1);
+});

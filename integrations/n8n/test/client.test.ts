@@ -84,3 +84,43 @@ test('quoteFees and health use the documented routes', async () => {
   assert.equal(calls[0][0], 'https://example.test/fees/quote?amount=10000000&held=false');
   assert.equal(calls[1][0], 'https://example.test/health');
 });
+
+test('baseUrl must be https; validation rejects self-deal/null schema/bad quote', async () => {
+  assert.throws(() => new PaylaneClient('http://example.test'), /https/);
+  const client = new PaylaneClient('https://example.test', mockFetch(200, {}, []));
+  await assert.rejects(
+    client.createDeal({ payer: PAYER, payee: PAYER, amountRaw: '1000000', expectedSchema: SCHEMA }),
+    /must differ/,
+  );
+  await assert.rejects(
+    client.createDeal({ payer: PAYER, payee: PAYEE, amountRaw: '1000000', expectedSchema: null }),
+    /non-empty JSON Schema/,
+  );
+  await assert.rejects(client.quoteFees('0', false), /positive atomic/);
+});
+
+test('GET retries once on 503 with a timeout signal; POST does not', async () => {
+  let calls = 0;
+  const signals: unknown[] = [];
+  const flaky: FetchFn = async (_url, init) => {
+    calls++;
+    signals.push(init?.signal);
+    return { status: calls === 1 ? 503 : 200, json: async () => ({ ready: true }) };
+  };
+  const client = new PaylaneClient('https://example.test', flaky);
+  assert.deepEqual(await client.health(), { ready: true });
+  assert.equal(calls, 2);
+  assert.ok(signals[0] instanceof AbortSignal);
+
+  let postCalls = 0;
+  const down: FetchFn = async () => {
+    postCalls++;
+    return { status: 503, json: async () => ({ error: 'DOWN' }) };
+  };
+  const client2 = new PaylaneClient('https://example.test', down);
+  await assert.rejects(
+    client2.createDeal({ payer: PAYER, payee: PAYEE, amountRaw: '1000000', expectedSchema: SCHEMA }),
+    /503/,
+  );
+  assert.equal(postCalls, 1);
+});

@@ -33,7 +33,18 @@ function usdcToRaw(amountUsdc) {
 }
 
 function baseUrl() {
-  return (process.env.PAYLANE_BASE_URL || DEFAULT_BASE_URL).replace(/\/+$/, '');
+  const raw = (process.env.PAYLANE_BASE_URL || DEFAULT_BASE_URL).replace(/\/+$/, '');
+  // PAYLANE_BASE_URL decides where deal terms come from — https only
+  // (http loopback for a self-hosted Sepolia sandbox worker).
+  const parsed = new URL(raw);
+  const loopback = ['localhost', '127.0.0.1', '::1'].includes(parsed.hostname);
+  if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && loopback)) {
+    throw new Error('PAYLANE_BASE_URL must be https:// (http:// only for loopback)');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('PAYLANE_BASE_URL must not carry credentials');
+  }
+  return raw;
 }
 
 async function request(z, method, path, body) {
@@ -59,7 +70,20 @@ async function createDeal(z, input) {
       throw new Error('expectedSchema must be valid JSON (the schema the deliverable must validate against)');
     }
   }
-  if (expectedSchema === undefined) throw new Error('expectedSchema is required');
+  if (input.payer.toLowerCase() === input.payee.toLowerCase()) {
+    throw new Error('payer and payee must differ');
+  }
+  if (typeof expectedSchema !== 'object' || expectedSchema === null ||
+      Array.isArray(expectedSchema) || Object.keys(expectedSchema).length === 0) {
+    throw new Error('expectedSchema must be a non-empty JSON Schema object');
+  }
+  if (input.mode && input.mode !== 'instant' && input.mode !== 'held') {
+    throw new Error('mode must be "instant" or "held"');
+  }
+  if (input.expirySeconds !== undefined && input.expirySeconds !== '' &&
+      (!Number.isInteger(Number(input.expirySeconds)) || Number(input.expirySeconds) <= 0)) {
+    throw new Error('expirySeconds must be a positive integer');
+  }
   const body = {
     payer: input.payer,
     payee: input.payee,

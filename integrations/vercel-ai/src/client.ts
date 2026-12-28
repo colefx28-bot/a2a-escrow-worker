@@ -153,13 +153,32 @@ export class PaylaneClient {
   }
 
   private async req(path: string, init?: RequestInit): Promise<any> {
-    const res = await this.fetchFn(`${this.baseUrl}${path}`, {
-      ...init,
-      headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
-    });
-    const body = await res.json().catch(() => ({}));
-    if (!res.ok) throw new PaylaneError(res.status, body);
-    return body;
+    // 30s timeout on every call (caller signal wins). GETs are
+    // idempotent: one retry on a network error or 502/503/504. POSTs
+    // (create/settle/release/refund) are never auto-retried — replaying
+    // a signature-bearing request must be a deliberate caller act.
+    const isGet = !init?.method || init.method.toUpperCase() === 'GET';
+    for (let attempt = 0; ; attempt++) {
+      let res: Response;
+      try {
+        res = await this.fetchFn(`${this.baseUrl}${path}`, {
+          ...init,
+          headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
+          signal: init?.signal ?? AbortSignal.timeout(30_000),
+        });
+      } catch (e) {
+        if (isGet && attempt === 0) { await new Promise((r) => setTimeout(r, 250)); continue; }
+        throw e;
+      }
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        if (isGet && attempt === 0 && [502, 503, 504].includes(res.status)) {
+          await new Promise((r) => setTimeout(r, 250)); continue;
+        }
+        throw new PaylaneError(res.status, body);
+      }
+      return body;
+    }
   }
 
   health(): Promise<any> {

@@ -232,16 +232,43 @@ class PaylaneClient:
 
     # -- HTTP ---------------------------------------------------------------
     def _req(self, path, method="GET", body=None, headers=None):
-        data = json.dumps(body).encode() if body is not None else None
-        req = urllib.request.Request(
-            self.base_url + path, data=data, method=method,
-            headers={"Content-Type": "application/json", **(headers or {})})
-        try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                return json.loads(resp.read() or b"{}")
-        except urllib.error.HTTPError as e:
-            payload = json.loads(e.read() or b"{}")
-            raise PaylaneError(e.code, payload)
+        # GETs are idempotent: one retry on a transport error or
+        # 502/503/504. POSTs are never auto-retried (signature-bearing).
+        # Every failure surfaces as PaylaneError — never a raw URLError,
+        # timeout, or JSONDecodeError. Transport failures use status 0.
+        for attempt in range(2):
+            data = json.dumps(body).encode() if body is not None else None
+            req = urllib.request.Request(
+                self.base_url + path, data=data, method=method,
+                headers={"Content-Type": "application/json", **(headers or {})})
+            try:
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    raw = resp.read() or b"{}"
+                    try:
+                        return json.loads(raw)
+                    except ValueError:
+                        raise PaylaneError(resp.status, {
+                            "error": "NON_JSON_RESPONSE",
+                            "detail": raw[:500].decode(errors="replace")})
+            except urllib.error.HTTPError as e:
+                raw = e.read() or b"{}"
+                if method == "GET" and attempt == 0 and e.code in (502, 503, 504):
+                    time.sleep(0.25)
+                    continue
+                try:
+                    payload = json.loads(raw)
+                except ValueError:
+                    payload = {"error": "NON_JSON_RESPONSE",
+                               "detail": raw[:500].decode(errors="replace")}
+                raise PaylaneError(e.code, payload)
+            except PaylaneError:
+                raise
+            except (urllib.error.URLError, TimeoutError, OSError) as e:
+                if method == "GET" and attempt == 0:
+                    time.sleep(0.25)
+                    continue
+                raise PaylaneError(0, {"error": "TRANSPORT_ERROR",
+                                       "detail": type(e).__name__}) from e
 
     # -- Discovery ----------------------------------------------------------
     def discover(self):

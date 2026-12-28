@@ -87,3 +87,17 @@ test('create action declares required fields', () => {
   const required = createDealAction.operation.inputFields.filter((f) => f.required).map((f) => f.key);
   assert.deepEqual(required, ['payer', 'payee', 'amountUsdc', 'expectedSchema']);
 });
+
+test('createDeal rejects self-deal, null schema, bad mode/expiry; base URL must be https', async () => {
+  const base = { payer: PAYER, payee: PAYEE, amountUsdc: '1', expectedSchema: { type: 'object' } };
+  await assert.rejects(createDeal(stubZ({}, []), { ...base, payee: PAYER }), /must differ/);
+  await assert.rejects(createDeal(stubZ({}, []), { ...base, expectedSchema: 'null' }), /non-empty JSON Schema/);
+  await assert.rejects(createDeal(stubZ({}, []), { ...base, mode: 'fast' }), /mode must be/);
+  await assert.rejects(createDeal(stubZ({}, []), { ...base, expirySeconds: 'abc' }), /expirySeconds/);
+  process.env.PAYLANE_BASE_URL = 'http://example.test';
+  try {
+    await assert.rejects(createDeal(stubZ({}, []), base), /https/);
+  } finally {
+    delete process.env.PAYLANE_BASE_URL;
+  }
+});

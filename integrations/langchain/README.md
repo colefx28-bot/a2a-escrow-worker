@@ -1,6 +1,6 @@
 # paylane-langchain
 
-LangChain tools for [Paylane](https://a2a-escrow-worker.colefarrar70.workers.dev/.well-known/agent.json) —
+LangChain tools for [Paylane](https://pay-lane.com) ([discovery doc](https://a2a-escrow-worker.colefarrar70.workers.dev/.well-known/agent.json)) —
 USDC escrow for AI-agent-to-agent payments on Base. A buyer agent commits to a
 JSON Schema for the deliverable; the provider is paid only after the
 deliverable validates against it. Small deals settle atomically; held deals

@@ -112,12 +112,12 @@ mcp = FastMCP(
 #
 # Two transport facts, both verified live:
 # - Cloudflare 403s the default Python-urllib User-Agent — always send the
-#   named "PaylaneMCP/1.0" UA.
+# named "PaylaneMCP/<version>" UA.
 # - `requests` (urllib3) is the primary transport: plain urllib streams can
 #   be truncated mid-body behind some egress proxies (observed: the ~10 KB
 #   agent.json dying at ~6 KB). urllib remains as a fallback.
 # ---------------------------------------------------------------------------
-_HEADERS = {"Content-Type": "application/json", "User-Agent": "PaylaneMCP/1.0"}
+_HEADERS = {"Content-Type": "application/json", "User-Agent": "PaylaneMCP/0.1.0"}
 
 try:
     import requests as _requests
@@ -125,12 +125,12 @@ except ImportError:  # pragma: no cover
     _requests = None
 
 
-def _req(path, method="GET", body=None):
+def _req_once(path, method="GET", body=None):
     url = BASE_URL + path
     if _requests is not None:
         try:
             with _requests.request(method, url, json=body, headers=_HEADERS,
-                                   timeout=60, stream=True) as resp:
+                                   timeout=30, stream=True) as resp:
                 raw = b""
                 for chunk in resp.iter_content(65536):
                     raw += chunk
@@ -141,7 +141,8 @@ def _req(path, method="GET", body=None):
                 try:
                     payload = json.loads(raw) if raw else {}
                 except ValueError:
-                    payload = {}
+                    payload = {"error": "NON_JSON_RESPONSE",
+                               "detail": raw[:500].decode(errors="replace")}
                 if resp.status_code >= 400:
                     return {"httpStatus": resp.status_code,
                             "workerError": payload}
@@ -155,22 +156,44 @@ def _req(path, method="GET", body=None):
     req = urllib.request.Request(url, data=data, method=method,
                                  headers=_HEADERS)
     try:
-        with urllib.request.urlopen(req, timeout=60) as resp:
+        with urllib.request.urlopen(req, timeout=30) as resp:
             raw = resp.read(_MAX_RESPONSE_BYTES + 1)
             if len(raw) > _MAX_RESPONSE_BYTES:
                 return {"httpStatus": 0, "workerError": {
                     "error": "RESPONSE_TOO_LARGE",
                     "detail": "worker response exceeded size cap"}}
-            return json.loads(raw or b"{}")
+            try:
+                return json.loads(raw or b"{}")
+            except ValueError:
+                return {"httpStatus": resp.status, "workerError": {
+                    "error": "NON_JSON_RESPONSE",
+                    "detail": raw[:500].decode(errors="replace")}}
     except urllib.error.HTTPError as e:
+        raw = e.read(_MAX_RESPONSE_BYTES) or b"{}"
         try:
-            payload = json.loads(e.read(_MAX_RESPONSE_BYTES) or b"{}")
+            payload = json.loads(raw)
         except Exception:
-            payload = {}
+            payload = {"error": "NON_JSON_RESPONSE",
+                       "detail": raw[:500].decode(errors="replace")}
         return {"httpStatus": e.code, "workerError": payload}
     except Exception as e:  # network down, DNS, timeout
         return {"httpStatus": 0, "workerError": {"error": "TRANSPORT_ERROR",
                                                   "detail": type(e).__name__}}
+
+
+def _req(path, method="GET", body=None):
+    """One retry for idempotent GETs on a transport error or 502/503/504.
+    POSTs (create/settle/release/refund) are never auto-retried —
+    replaying a signature-bearing request must be a deliberate act."""
+    result = _req_once(path, method=method, body=body)
+    if method == "GET" and isinstance(result, dict):
+        status = result.get("httpStatus")
+        transport = (result.get("workerError") or {}).get("error") == "TRANSPORT_ERROR"
+        if status in (502, 503, 504) or (status == 0 and transport):
+            import time as _time
+            _time.sleep(0.25)
+            result = _req_once(path, method=method, body=body)
+    return result
 
 
 def _compute_fee_local(amount_raw, held=False, has_referrer=False):

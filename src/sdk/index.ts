@@ -145,19 +145,34 @@ export class PaylaneClient {
   }
 
   private async req(path: string, init?: RequestInit): Promise<any> {
-    const res = await fetch(`${this.baseUrl}${path}`, {
-      headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
-      signal: AbortSignal.timeout(30_000),
-      ...init
-    });
-    const body = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      const err: any = new Error(`Paylane ${res.status}: ${JSON.stringify(body)}`);
-      err.status = res.status;
-      err.body = body;
-      throw err;
+    // GETs are idempotent: one retry on a network error or 502/503/504.
+    // POSTs (create/settle/release/refund) are never auto-retried — a
+    // replayed signature-bearing request must be a deliberate caller act.
+    const isGet = !init?.method || init.method.toUpperCase() === 'GET';
+    for (let attempt = 0; ; attempt++) {
+      let res: Response;
+      try {
+        res = await fetch(`${this.baseUrl}${path}`, {
+          ...init,
+          headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
+          signal: init?.signal ?? AbortSignal.timeout(30_000)
+        });
+      } catch (e) {
+        if (isGet && attempt === 0) { await new Promise((r) => setTimeout(r, 250)); continue; }
+        throw e;
+      }
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        if (isGet && attempt === 0 && [502, 503, 504].includes(res.status)) {
+          await new Promise((r) => setTimeout(r, 250)); continue;
+        }
+        const err: any = new Error(`Paylane ${res.status}: ${JSON.stringify(body)}`);
+        err.status = res.status;
+        err.body = body;
+        throw err;
+      }
+      return body;
     }
-    return body;
   }
 
   /** GET /.well-known/agent.json — discover vaults, endpoints, fees. */
@@ -590,8 +605,12 @@ export class PaylaneClient {
       ...(params.description ? { description: params.description } : {}),
       ...(params.taskType ? { taskType: params.taskType } : {})
     });
-    const res = await fetch(`${this.baseUrl}/x402/pay?${q}`);
-    return res.json();
+    const res = await fetch(`${this.baseUrl}/x402/pay?${q}`, {
+      signal: AbortSignal.timeout(30_000)
+    });
+    // 402 IS the expected answer here (payment requirements), so the body
+    // is returned for any status; a non-JSON body still must not throw raw.
+    return res.json().catch(() => ({ error: 'NON_JSON_RESPONSE', httpStatus: res.status }));
   }
 
   /** Build an X-PAYMENT header value from a signed EIP-3009 authorization.
@@ -616,7 +635,8 @@ export class PaylaneClient {
   async x402Settle(xPaymentHeader: string): Promise<any> {
     const res = await fetch(`${this.baseUrl}/x402/settle`, {
       method: 'POST',
-      headers: { 'X-PAYMENT': xPaymentHeader }
+      headers: { 'X-PAYMENT': xPaymentHeader },
+      signal: AbortSignal.timeout(30_000)
     });
     const body = await res.json().catch(() => ({}));
     if (!res.ok) {
@@ -654,6 +674,10 @@ export async function createEscrowAuthorization({
     : '0x036CbD53842c5426634e7929541eC2318f3dCF7e';
 
   const chainId = isMainnet ? 8453 : 84532;
+  if (!Number.isFinite(amountUsdc) || amountUsdc <= 0 ||
+      Math.abs(amountUsdc * 1_000_000 - Math.round(amountUsdc * 1_000_000)) > 1e-6) {
+    throw new Error('createEscrowAuthorization amountUsdc must be a positive number with at most 6 decimal places');
+  }
   const value = BigInt(Math.round(amountUsdc * 1_000_000));
   const validAfter = 0;
   const validBefore = Math.floor(Date.now() / 1000) + validDurationSeconds;
