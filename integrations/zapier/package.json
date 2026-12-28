@@ -1,0 +1,24 @@
+{
+  "author": "Low Level Logic Labs",
+  "dependencies": {
+    "zapier-platform-core": "^19.4.0"
+  },
+  "description": "Zapier app for Paylane: USDC escrow for AI-agent payments on Base (schema-verified settlement). No auth \u2014 keyless API, signing stays with the buyer.",
+  "engines": {
+    "node": ">=18"
+  },
+  "homepage": "https://pay-lane.com",
+  "license": "MIT",
+  "main": "index.js",
+  "name": "paylane-zapier",
+  "private": true,
+  "repository": {
+    "directory": "integrations/zapier",
+    "type": "git",
+    "url": "https://github.com/colefx28-bot/a2a-escrow-worker.git"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "version": "0.1.0"
+}

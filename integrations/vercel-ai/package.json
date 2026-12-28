@@ -1,5 +1,8 @@
 {
   "author": "Low Level Logic Labs",
+  "bugs": {
+    "url": "https://github.com/colefx28-bot/a2a-escrow-worker/issues"
+  },
   "description": "Vercel AI SDK tools for Paylane: USDC escrow for AI-agent payments on Base (schema-verified settlement, held escrow, permissionless refunds)",
   "devDependencies": {
     "@types/node": "^22.0.0",
@@ -44,6 +47,9 @@
     "viem": "^2.19.0",
     "zod": "^4.0.0"
   },
+  "publishConfig": {
+    "access": "public"
+  },
   "repository": {
     "directory": "integrations/vercel-ai",
     "type": "git",
@@ -51,9 +57,11 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
+    "prepublishOnly": "npm run build && npm test",
     "test": "tsx --test test/paylane.test.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
+  "sideEffects": false,
   "type": "module",
   "types": "./dist/index.d.ts",
   "version": "0.1.0"

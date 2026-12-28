@@ -11,10 +11,21 @@ signature from the host app) — the model never sees a key.
 |---|---|---|
 | [`langchain/`](langchain/) | LangChain (Python) | `paylane-langchain` (PyPI) |
 | [`vercel-ai/`](vercel-ai/) | Vercel AI SDK (TypeScript) | `paylane-vercel-ai` (npm) |
+| [`n8n/`](n8n/) | n8n community node (TypeScript) | `n8n-nodes-paylane` (npm) |
+| [`zapier/`](zapier/) | Zapier Platform CLI app (prep, not registered) | — (Zapier app directory, after review) |
 
 Tools: `paylane_health`, `paylane_discover`, `paylane_quote_fees`,
 `paylane_create_deal`, `paylane_get_deal`, `paylane_settle_deal`,
 `paylane_release_deal`, `paylane_refund_deal`.
+
+The n8n node and Zapier app are the no-code surface over the same API
+with **auth: none** (the API is keyless): create deal, get deal, get
+receipt, quote fees, health. They never hold keys, so they cannot
+settle/release — Create Deal returns the typed data the buyer signs in
+their own agent/host app. No Zapier triggers yet (no webhook surface;
+poll Get Receipt instead). Sepolia sandbox for all four:
+https://pay-lane.com/#sandbox (run your own worker; no hosted testnet
+endpoint).
 
 **Status:** live on Base mainnet (chainId 8453). Caps **100 USDC/deal,
 500 USDC/day**. **Not externally audited** — caps stay until an audit is
@@ -34,6 +45,8 @@ not touch the worker deploy bundle.
 ```bash
 cd langchain && python -m unittest discover -s tests -v   # 24 tests
 cd vercel-ai && npm install && npm test                   # 16 tests
+cd n8n && npm install && npm test                         # 5 tests + tsc build
+cd zapier && npm test                                     # 6 tests, no deps needed
 ```
 
 ## Publishing (owner steps — not done yet)
@@ -55,6 +68,16 @@ PyPI no distribution) — recheck at publish time, names are first-come:
 2. `cd integrations/vercel-ai && npm install && npm test && npm run build`
 3. `npm publish --access public` (unscoped names are public by default;
    scoped needs the flag).
+
+**npm (`n8n-nodes-paylane`)** — name checked unclaimed 2026-12-27
+(registry 404). `cd integrations/n8n && npm install && npm test &&
+npm publish --access public`; n8n Cloud availability additionally
+needs n8n verification.
+
+**Zapier** — prep only, not registered. Owner steps (developer
+account, `zapier register`, push, app review) are in
+[`zapier/README.md`](zapier/README.md). `.zapierapprc` is
+account-specific and gitignored — never commit it.
 
 Bump `version` in `pyproject.toml` / `package.json` (and
 `paylane_langchain.__version__`) together on each release.
