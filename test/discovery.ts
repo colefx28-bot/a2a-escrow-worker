@@ -190,7 +190,7 @@ async function main_() {
   await check('agent-card.json: skills cover create/settle/release/refund, each fully formed', async () => {
     const r = await call('GET', '/.well-known/agent-card.json');
     const ids = (r.json.skills ?? []).map((s: any) => s.id).sort();
-    eq(JSON.stringify(ids), JSON.stringify(['create-escrow-deal', 'refund-held-deal', 'release-held-deal', 'settle-deal']));
+    eq(JSON.stringify(ids), JSON.stringify(['create-escrow-deal', 'refund-held-deal', 'release-held-deal', 'settle-deal', 'validate-deliverable']));
     for (const s of r.json.skills) {
       if (!s.name || !s.description) throw new Error(`skill ${s.id} missing name/description`);
       if (!Array.isArray(s.tags) || s.tags.length === 0) throw new Error(`skill ${s.id} missing tags`);

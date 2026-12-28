@@ -60,7 +60,8 @@ const LIMITATIONS = [
   'Validation receipts are unsigned unless a dedicated RECEIPT_SIGNING_KEY is bound (the relayer/owner key is never used for receipt signing); every receipt field is recomputable or on-chain verifiable either way.',
   'ERC-8004 reputation starts empty: no feedback has been submitted yet, and Paylane never seeds its own. The on-chain registration file has known drift (agentId null, MCP endpoint pointing at the repo) — see GET /erc8004/agent.',
   'Service listings (POST /services) are unmoderated and unvetted.',
-  'One deployment settles one chain. This worker settles the chain in /.well-known/agent.json configuredChainId only.'
+  'One deployment settles one chain. This worker settles the chain in /.well-known/agent.json configuredChainId only.',
+  'A2A interface scope: SendMessage/GetTask only (HTTP+JSON POST /message:send, GET /tasks/{id}; JSON-RPC at POST /a2a). A task IS an escrow deal (id = dealId) — there is no chat task store, no streaming, no push notifications, no task list/cancel (those answer UnsupportedOperation -32004; unknown ids answer TaskNotFound -32001). Creating a deal via A2A moves no funds: the buyer must still sign the DealIntent and settle via POST /v2/x402/settle.'
 ];
 
 export function createDiscoveryApp(ctxForEnv: CtxForEnv): Hono {
@@ -141,6 +142,9 @@ package (paylane-mcp) with the same tools ships in the repo under mcp/.
 - GET /sdk-manifest.json — truth ledger (versions, surfaces, limitations)
 - GET /llms.txt, GET /llms-full.txt — LLM summaries
 - POST /mcp — remote MCP (streamable HTTP, keyless)
+- POST /message:send — A2A HTTP+JSON SendMessage (data part {payer,payee,amountRaw,expectedSchema} opens a deal, returns Task id=dealId state input-required; {action:"validate",schema,data} validates; plain text returns a Message naming required fields)
+- GET /tasks/{dealId} — A2A GetTask (task = deal; unknown id -> 404 TaskNotFound -32001)
+- POST /a2a — A2A JSON-RPC 2.0 SendMessage/GetTask (aliases message/send, tasks/get; also POST /)
 - POST /deals, GET /deals/{dealId}, GET /deals/{dealId}/receipt
 - POST /v2/x402/settle, POST /x402/settle, GET /x402/pay
 - POST /deals/{dealId}/release, /refund, /dispute, /dispute/resolve
@@ -205,6 +209,12 @@ ${LIMITATIONS.map((l) => `- ${l}`).join('\n')}
         dashboard: { url: `${origin}/dashboard`, data: `${origin}/dashboard/data`, auth: 'none', readOnly: true },
         website: { url: 'https://pay-lane.com', domain: 'pay-lane.com' },
         mcpRemote: { url: `${origin}/mcp`, transport: 'streamable-http', auth: 'none', tools: 13 },
+        a2a: {
+          httpJson: { messageSend: `${origin}/message:send`, getTask: `${origin}/tasks/{dealId}` },
+          jsonRpc: { url: `${origin}/a2a`, methods: ['SendMessage', 'GetTask', 'message/send', 'tasks/get'] },
+          agentCard: `${origin}/.well-known/agent-card.json`,
+          taskModel: 'task = escrow deal (id = dealId); created deals are input-required until buyer signs + settles; no streaming/push/list/cancel (-32004), unknown task -32001'
+        },
         mcpStdio: { package: 'paylane-mcp', registry: 'pypi', repoPath: 'mcp/', tools: 13 },
         sdkTypescript: { repoPath: 'sdk/', note: 'In-repo SDK (worker/sdk), not yet on npm.' },
         sdkPython: { repoPath: 'sdk/paylane.py', note: 'In-repo SDK, not yet on PyPI.' },
@@ -423,6 +433,60 @@ ${LIMITATIONS.map((l) => `- ${l}`).join('\n')}
         '/erc8004/agent': { get: { operationId: 'erc8004Agent', summary: 'On-chain registration vs well-known file drift check', responses: { '200': json('Drift report'), '502': json('RPC unavailable') } } },
         '/erc8004/feedback/{dealId}': { get: { operationId: 'erc8004FeedbackFile', summary: 'Canonical ERC-8004 feedback file for a settled deal', parameters: [dealIdParam], responses: { '200': json('Feedback file (canonical bytes)'), '404': json('UNKNOWN_DEAL'), '409': json('Not settled') } } },
         '/erc8004/feedback/{dealId}/calldata': { get: { operationId: 'erc8004FeedbackCalldata', summary: 'Unsigned giveFeedback calldata for the buyer wallet', parameters: [dealIdParam], responses: { '200': json('{to, data, value, feedbackURI, feedbackHash}'), '404': json('UNKNOWN_DEAL'), '409': json('Not settled') } } },
+        '/message:send': {
+          post: {
+            operationId: 'a2aSendMessage',
+            summary: 'A2A HTTP+JSON SendMessage: data part {payer,payee,amountRaw,expectedSchema} pre-registers a deal and returns a Task (id=dealId, state input-required, no funds moved until buyer signs + POST /v2/x402/settle); {action:"validate",schema,data} returns a validation Message; plain text/missing fields returns a Message naming required fields',
+            requestBody: {
+              required: true,
+              content: {
+                'application/json': {
+                  schema: {
+                    type: 'object',
+                    required: ['message'],
+                    properties: {
+                      message: {
+                        type: 'object',
+                        required: ['messageId', 'role', 'parts'],
+                        properties: {
+                          messageId: { type: 'string' },
+                          role: { type: 'string', enum: ['user', 'agent'] },
+                          contextId: { type: 'string' },
+                          taskId: { type: 'string', description: 'Existing dealId to report state for.' },
+                          parts: {
+                            type: 'array',
+                            items: {
+                              type: 'object',
+                              description: '{kind:"text",text} or {kind:"data",data:{payer,payee,amountRaw,expectedSchema,mode?} | {action:"validate",schema,data}}'
+                            }
+                          }
+                        }
+                      },
+                      configuration: { type: 'object', additionalProperties: true }
+                    }
+                  }
+                }
+              }
+            },
+            responses: { '200': json('A2A Task (deal created / state) or Message (validate verdict / required fields)'), '400': json('A2A error envelope {error:{code,message,status}}; -32602 invalid params, -32700 parse error'), '429': json('Rate limited') }
+          }
+        },
+        '/tasks/{taskId}': {
+          get: {
+            operationId: 'a2aGetTask',
+            summary: 'A2A GetTask: task = escrow deal by dealId; state mapped from deal status (created=input-required, funded/submitted/disputed=working, released=completed, refunded=canceled)',
+            parameters: [{ name: 'taskId', in: 'path', required: true, schema: { type: 'string' }, description: 'Paylane dealId (0x + 64 hex).' }],
+            responses: { '200': json('A2A Task with paylane-deal artifact'), '404': json('TaskNotFound: {error:{code:-32001,…}}') }
+          }
+        },
+        '/a2a': {
+          post: {
+            operationId: 'a2aJsonRpc',
+            summary: 'A2A JSON-RPC 2.0: SendMessage, GetTask (aliases message/send, tasks/get). CancelTask/ListTasks/streaming/push -> -32004/-32003; unknown task -> -32001; unknown method -> -32601. Also served at POST /.',
+            requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', additionalProperties: true } } } },
+            responses: { '200': json('JSON-RPC result or error envelope'), '400': json('Parse error -32700 / batch too large') }
+          }
+        },
         '/mcp': {
           post: {
             operationId: 'mcp',

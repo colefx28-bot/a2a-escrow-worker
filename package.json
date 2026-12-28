@@ -18,7 +18,8 @@
     "test:dashboard": "tsx test/dashboard.ts",
     "test:gaps": "tsx test/competitor-gaps.ts",
     "test:provider-builder-receipt": "tsx test/provider-builder-receipt.ts",
-    "test:hardening": "tsx test/hardening.ts"
+    "test:hardening": "tsx test/hardening.ts",
+    "test:a2a": "tsx test/a2a.ts"
   },
   "dependencies": {
     "@cfworker/json-schema": "^4.2.0",

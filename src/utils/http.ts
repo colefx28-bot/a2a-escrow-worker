@@ -163,6 +163,10 @@ export const KNOWN_ROUTES: Array<[string, string]> = [
   ['GET', '/.well-known/agent-registration.json'], ['GET', '/.well-known/x402'],
   ['GET', '/.well-known/security.txt'], ['GET', '/sdk-manifest.json'],
   ['GET', '/openapi.json'], ['POST', '/mcp'], ['GET', '/mcp'], ['DELETE', '/mcp'],
+  ['POST', '/message:send'], ['POST', '/v1/message:send'],
+  ['GET', '/tasks'], ['GET', '/v1/tasks'],
+  ['GET', '/tasks/:id'], ['GET', '/v1/tasks/:id'],
+  ['POST', '/a2a'], ['POST', '/'],
   ['POST', '/verify-escrow'], ['GET', '/validate'], ['POST', '/validate'],
   ['POST', '/receipts/verify'], ['POST', '/deals'], ['GET', '/deals/:id'],
   ['GET', '/deals/:id/receipt'], ['POST', '/v2/x402/settle'],
@@ -196,6 +200,8 @@ export function jsonBodyGuard() {
     if (method !== 'POST' && method !== 'PUT' && method !== 'PATCH') return next();
     const pathname = new URL(c.req.url).pathname;
     if (pathname === '/mcp') return next(); // JSON-RPC parse errors there
+    // A2A bindings answer with their own error envelope (-32700 etc.).
+    if (pathname === '/a2a' || pathname === '/' || pathname === '/message:send' || pathname === '/v1/message:send') return next();
     const isKnownBodyRoute = KNOWN_ROUTES.some(
       ([m, pat]) => m === method && routePatternMatches(pat, pathname)
     );
@@ -292,6 +298,16 @@ export function httpHardening() {
           try {
             const parsed = JSON.parse(text);
             if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && !('jsonrpc' in parsed)) {
+              // Protocol-shaped error objects (A2A HTTP+JSON envelope
+              // {error:{code:-32001,…}}) keep their shape; only the
+              // request id is added alongside.
+              if (parsed.error && typeof parsed.error === 'object' && typeof parsed.error.code === 'number') {
+                parsed.requestId = requestId;
+                headers.set('Content-Type', 'application/json');
+                headers.delete('Content-Length');
+                c.res = new Response(JSON.stringify(parsed), { status: res.status, headers });
+                return;
+              }
               if (typeof parsed.error !== 'string' && typeof parsed.reason === 'string') {
                 parsed.error = parsed.reason;
               }

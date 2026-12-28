@@ -4,6 +4,7 @@ import { privateKeyToAccount } from 'viem/accounts';
 import { base, baseSepolia } from 'viem/chains';
 import x402App, { loadDeal, rateLimit } from './x402';
 import { createMcpApp } from './mcp';
+import { createA2aApp } from './a2a';
 import { createErc8004App } from './erc8004';
 import { createDiscoveryApp } from './discovery';
 import { createDashboardApp } from './dashboard';
@@ -118,6 +119,11 @@ function configuredChain(env: any): { chainId: number; vault: string; network: s
 // hooks, discovery truth-ledger. Tool dispatch re-enters this app so
 // MCP calls hit the real routes/env/rate limits.
 app.use('/mcp', rateLimit(120));
+app.use('/a2a', rateLimit(120));
+app.use('/message:send', rateLimit(120));
+app.use('/v1/message:send', rateLimit(120));
+app.use('/tasks/*', rateLimit(120));
+app.use('/v1/tasks/*', rateLimit(120));
 app.use('/health', rateLimit(120));
 app.use('/erc8004/*', rateLimit(60));
 app.use('/dashboard', rateLimit(60));
@@ -168,6 +174,15 @@ app.route(
       v1Configured: configuredVaultIsV1(env)
     };
   })
+);
+
+// A2A protocol bindings (2026-12-28, a2acards #179): HTTP+JSON
+// POST /message:send + GET /tasks/{id} and JSON-RPC SendMessage/GetTask
+// at POST /a2a (and POST /), mapped onto the real /deals + /validate
+// routes by internal dispatch — a task IS a deal (id = dealId).
+app.route(
+  '/',
+  createA2aApp(async (req, env) => app.fetch(req, env))
 );
 
 // Agent discovery: agents (and test-live.js / register-agent.js) look here
@@ -225,6 +240,9 @@ app.get('/.well-known/agent.json', (c) => {
       providerReputation: 'GET /providers/:address/reputation',
       registry: 'GET /registry',
       mcp: 'POST /mcp (remote MCP, streamable HTTP, keyless)',
+      a2aMessageSend: 'POST /message:send (A2A HTTP+JSON; data part {payer,payee,amountRaw,expectedSchema} opens a deal and returns a Task id=dealId state input-required; {action:"validate",schema,data} validates)',
+      a2aGetTask: 'GET /tasks/:id (A2A task = deal by dealId; unknown id -> 404 TaskNotFound -32001)',
+      a2aJsonRpc: 'POST /a2a (A2A JSON-RPC 2.0: SendMessage, GetTask; aliases message/send, tasks/get; also POST /)',
       dealReceipt: 'GET /deals/:id/receipt',
       validate: 'POST /validate (standalone schema validation, free tier; paid $0.01/call planned)',
       validatePricing: 'GET /validate',
@@ -452,8 +470,9 @@ app.get('/registry', (c) => {
 
 // A2A-protocol standard Agent Card (A2A spec v1.0 shape, with the v0.3 `url`
 // field kept alongside `supportedInterfaces` so older parsers still read it).
-// Paylane is an HTTP+JSON service, not an A2A JSON-RPC chat agent: the card
-// says so plainly, and each skill names the REST endpoint that performs it.
+// The card declares both real bindings (HTTP+JSON /message:send +
+// /tasks/{id}, JSON-RPC SendMessage/GetTask at /a2a — src/a2a.ts) and
+// each skill names the endpoint that performs it.
 // Served next to the richer Paylane-native /.well-known/agent.json — the card
 // is the interoperable summary, agent.json is the full signing spec.
 app.get('/.well-known/agent-card.json', (c) => {
@@ -462,10 +481,11 @@ app.get('/.well-known/agent-card.json', (c) => {
     protocolVersion: '1.0',
     name: 'Paylane',
     description:
-      'USDC escrow for AI-agent-to-agent payments on Base. A buyer agent commits to a JSON Schema for the deliverable; the provider is paid only after the deliverable validates against it. Small deals settle atomically; held deals sit on-chain in the escrow vault until released after verification or refunded in full after expiry (permissionless). The buyer never sends a transaction and needs no ETH — it signs a DealIntent (and, when required, a USDC permit) off-chain and the Paylane relayer submits. Fees (charged only at settlement/release): instant 1.5% flat; held 2% under 100 USDC, 1.5% at or above; minimum fee 0.001 USDC on instant settlements and 0.01 USDC on held settlements, never more than the deal; refunds are free and return full principal. Status: live on Base mainnet (chainId 8453), caps 100 USDC/deal and 500 USDC/day. This deployment settles Base mainnet only. NOT externally audited. Interface is HTTP+JSON REST (see /.well-known/agent.json for the full spec), not A2A JSON-RPC messaging.',
+      'USDC escrow for AI-agent-to-agent payments on Base. A buyer agent commits to a JSON Schema for the deliverable; the provider is paid only after the deliverable validates against it. Small deals settle atomically; held deals sit on-chain in the escrow vault until released after verification or refunded in full after expiry (permissionless). The buyer never sends a transaction and needs no ETH — it signs a DealIntent (and, when required, a USDC permit) off-chain and the Paylane relayer submits. Fees (charged only at settlement/release): instant 1.5% flat; held 2% under 100 USDC, 1.5% at or above; minimum fee 0.001 USDC on instant settlements and 0.01 USDC on held settlements, never more than the deal; refunds are free and return full principal. Status: live on Base mainnet (chainId 8453), caps 100 USDC/deal and 500 USDC/day. This deployment settles Base mainnet only. NOT externally audited. A2A interface: HTTP+JSON POST /message:send + GET /tasks/{id} and JSON-RPC SendMessage/GetTask at POST /a2a — a task is an escrow deal (id = dealId, state input-required until the buyer signs the DealIntent and settles; no funds move at creation, this server never signs). No streaming or push notifications. Full REST + signing spec: /.well-known/agent.json.',
     url: origin,
     supportedInterfaces: [
-      { url: origin, protocolBinding: 'HTTP+JSON', protocolVersion: '1.0' }
+      { url: origin, protocolBinding: 'HTTP+JSON', protocolVersion: '1.0' },
+      { url: `${origin}/a2a`, protocolBinding: 'JSONRPC', protocolVersion: '1.0' }
     ],
     provider: { organization: 'Low Level Logic Labs', url: origin },
     version: VERSION,
@@ -491,7 +511,7 @@ app.get('/.well-known/agent-card.json', (c) => {
         id: 'create-escrow-deal',
         name: 'Create an escrow deal',
         description:
-          'Open a USDC escrow deal between a buyer and a provider agent: POST /deals with payer (buyer), payee (provider), amountRaw (atomic USDC string) and the expectedSchema the deliverable must validate against. Returns the dealId and the exact DealIntent (and, when required, USDC permit) typed data for the buyer to sign off-chain. Pass mode:"held" to hold the funds on-chain at any amount; omitted, deals under 25 USDC default to instant and 25 USDC and up to held.',
+          'Open a USDC escrow deal between a buyer and a provider agent: A2A SendMessage (POST /message:send or JSON-RPC) with a data part, or POST /deals, with payer (buyer), payee (provider), amountRaw (atomic USDC string) and the expectedSchema the deliverable must validate against. Via A2A the result is a Task whose id is the dealId in state input-required (poll GET /tasks/{dealId}); no funds move until the buyer signs and settles. Returns the dealId and the exact DealIntent (and, when required, USDC permit) typed data for the buyer to sign off-chain. Pass mode:"held" to hold the funds on-chain at any amount; omitted, deals under 25 USDC default to instant and 25 USDC and up to held.',
         tags: ['escrow', 'payments', 'usdc', 'base', 'a2a'],
         examples: [
           'POST /deals {"payer":"0x…","payee":"0x…","amountRaw":"1000000","expectedSchema":{"type":"object","properties":{"done":{"type":"boolean"}},"required":["done"]}}'
@@ -526,6 +546,16 @@ app.get('/.well-known/agent-card.json', (c) => {
           'Refund a held deal whose expiry has passed: POST /deals/{dealId}/refund, or call refund(dealId) on the vault directly — it is permissionless, anyone can call it, no operator approval is needed, no fee is taken, and the buyer receives the full principal.',
         tags: ['escrow', 'refund', 'held', 'permissionless'],
         examples: ['POST /deals/0x<dealId>/refund'],
+        inputModes: ['application/json'],
+        outputModes: ['application/json']
+      },
+      {
+        id: 'validate-deliverable',
+        name: 'Validate a deliverable against a JSON Schema',
+        description:
+          'Check any JSON value against a JSON Schema without opening a deal: A2A SendMessage with data part {"action":"validate","schema":{…},"data":{…}} or POST /validate {schema, data}. Returns {valid, errors, schemaHash, dataHash}. Free tier (60 calls/min/IP); validation is included free inside every escrow deal.',
+        tags: ['validation', 'json-schema', 'verification'],
+        examples: ['POST /message:send {"message":{"messageId":"1","role":"user","parts":[{"kind":"data","data":{"action":"validate","schema":{"type":"object","required":["done"]},"data":{"done":true}}}]}}'],
         inputModes: ['application/json'],
         outputModes: ['application/json']
       }
