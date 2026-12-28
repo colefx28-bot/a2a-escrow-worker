@@ -66,7 +66,7 @@ export const CHAINS: ChainConfig[] = [
     status: 'live',
     vaults: {
       v1: '0xe088BF7A912D546fc250c74535E5Ee66d19b8F2d',
-      v2: '0xf40892457D2540388287fE1DDDB0f738F0E3A0d7'
+      v2: '0x6fd4F9F398A76753F9A4BB3d91Cd1248dda4a1AA'
     },
     assets: [
       {

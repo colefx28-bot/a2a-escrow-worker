@@ -27,7 +27,7 @@ Never claim audited. The walkthrough below uses Base Sepolia testnet
 |---|---|
 | Worker (live, `7.1.0-monetized`, Base mainnet) | `https://a2a-escrow-worker.colefarrar70.workers.dev` |
 | Vault (v1 Base mainnet, chainId 8453) | `0xe088BF7A912D546fc250c74535E5Ee66d19b8F2d` |
-| Vault (v2 Base mainnet, deployed, not configured) | `0xf40892457D2540388287fE1DDDB0f738F0E3A0d7` |
+| Vault (v2 Base mainnet, deployed, not configured) | `0x6fd4F9F398A76753F9A4BB3d91Cd1248dda4a1AA` |
 | USDC (Base mainnet) | `0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913` (6 decimals) |
 | Worker (local dev, mocked relayer) | run locally: `PORT=8790 npx tsx src/dev.ts` in `~/workspace/paylane/worker` |
 | Vault (v1 Base Sepolia, chainId 84532) | `0xdbe6429d7f436Bded3F1e620c7878afe18fD221f` |

@@ -24,7 +24,7 @@ accounting, and the monetization surface. Live on Base mainnet since
 - Sepolia testnet vaults: v1 `0xdbe6429d7f436Bded3F1e620c7878afe18fD221f`,
   v2 `0xcbd4D168De6eD2B4F65F3B43edc3d11e698F91cb`. The v2
   (`UniversalEscrowVault`) mainnet deployment is
-  `0xf40892457D2540388287fE1DDDB0f738F0E3A0d7`; the configured vault is
+  `0x6fd4F9F398A76753F9A4BB3d91Cd1248dda4a1AA`; the configured vault is
   v1, so v2-only features (milestone/split release, disputes, volume /
   premium / referrer fee features) 501 or stay gated off in discovery.
 - Chain follows the configured `VAULT_ADDRESS` everywhere (deal path,

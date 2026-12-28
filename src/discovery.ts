@@ -159,7 +159,7 @@ package (paylane-mcp) with the same tools ships in the repo under mcp/.
 
 - Configured vault: ${ctx.vault} (chainId ${ctx.chainId}, ${ctx.v1Configured ? 'v1' : 'v2'})
 - Base mainnet v1 vault: 0xe088BF7A912D546fc250c74535E5Ee66d19b8F2d
-- Base mainnet v2 vault (deployed, not configured): 0xf40892457D2540388287fE1DDDB0f738F0E3A0d7
+- Base mainnet v2 vault (deployed, not configured): 0x6fd4F9F398A76753F9A4BB3d91Cd1248dda4a1AA
 - Base Sepolia v1 vault (testing): 0xdbe6429d7f436Bded3F1e620c7878afe18fD221f
 - USDC (configured chain): ${ctx.usdc}
 - ERC-8004 identity registry: 0x8004A169FB4a3325136EB29fA0ceB6D2e539a432

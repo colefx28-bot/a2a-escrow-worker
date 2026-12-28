@@ -71,7 +71,7 @@ const VERSION = '7.1.0-monetized';
 const VAULT_SEPOLIA = '0xdbe6429d7f436Bded3F1e620c7878afe18fD221f';
 const VAULT_MAINNET = '0xe088BF7A912D546fc250c74535E5Ee66d19b8F2d';
 const VAULT_V2_SEPOLIA = '0xcbd4D168De6eD2B4F65F3B43edc3d11e698F91cb';
-const VAULT_V2_MAINNET = '0xf40892457D2540388287fE1DDDB0f738F0E3A0d7';
+const VAULT_V2_MAINNET = '0x6fd4F9F398A76753F9A4BB3d91Cd1248dda4a1AA';
 const USDC_SEPOLIA = '0x036CbD53842c5426634e7929541eC2318f3dCF7e';
 const USDC_MAINNET = '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913';
 const FEE_SINK = '0x44b28353654bf6E94687aD3af17583263c2d6834';
@@ -622,7 +622,7 @@ Charged only when a deal settles or is released. Refunds are free and return 100
 - Held escrow: 2% under 100 USDC; 1.5% at or above 100 USDC
 - Minimum fee: 0.001 USDC on instant settlements, 0.01 USDC on held settlements, never more than the settled amount
 - Dispute resolution (v2 vault): 1%, charged only on resolution (a dispute the owner lets time out refunds in full with no dispute fee)
-- Volume discounts, premium zero-fee deals and a 20% referrer share of the fee exist ONLY on the v2 (universal) vault. The v2 vault is deployed (Base mainnet 0xf40892457D2540388287fE1DDDB0f738F0E3A0d7) but is not the configured vault; the currently configured v1 vault charges the base schedule above to every buyer — none of those features apply.
+- Volume discounts, premium zero-fee deals and a 20% referrer share of the fee exist ONLY on the v2 (universal) vault. The v2 vault is deployed (Base mainnet 0x6fd4F9F398A76753F9A4BB3d91Cd1248dda4a1AA) but is not the configured vault; the currently configured v1 vault charges the base schedule above to every buyer — none of those features apply.
 
 ## Safety properties
 
