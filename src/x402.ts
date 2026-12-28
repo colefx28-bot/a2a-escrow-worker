@@ -21,7 +21,7 @@ import {
 import { atomicToUsdc, quoteFee, quoteZeroFee, usdcToAtomic } from './utils/fees';
 import { deliverableErrors, schemaProblem } from './utils/schema';
 import { canonicalHash } from './utils/canonical';
-import { buildReceipt, dealHasReceipt, receiptSignerAddress, signReceipt } from './utils/receipt';
+import { buildReceipt, dealHasReceipt, receiptSignerAddress, signReceipt, verifyReceipt } from './utils/receipt';
 import { getSafetyCaps, getSettledVolumeLast24h, getCommittedVolumeLast24h } from './utils/limits';
 import {
   bucketize,
@@ -95,6 +95,8 @@ app.use('/services', rateLimit(30));
 app.use('/v2/x402/settle', rateLimit(60));
 app.use('/x402/settle', rateLimit(60));
 app.use('/verify-escrow', rateLimit(60));
+app.use('/validate', rateLimit(60));
+app.use('/receipts/*', rateLimit(60));
 app.use('/deals/*', rateLimit(60));
 app.use('/providers/*', rateLimit(60));
 
@@ -673,6 +675,56 @@ app.post('/verify-escrow', async (c) => {
     feeRecipient: '0x44b28353654bf6E94687aD3af17583263c2d6834',
     chainId: chain
   });
+});
+
+
+// ---------------------------------------------------------------------------
+// Adjacent services (2026-12-27): standalone validation + evidence verify.
+// Same engine that gates escrow release, sold on its own. FREE TIER now
+// (rate-limited, no payment taken); paid tier priced $0.01/call via x402
+// once CDP facilitator + payTo decision land — response says so plainly,
+// never charges silently. No funds move on either route.
+// POST /validate {schema|expectedSchema, data|deliverable}
+// POST /receipts/verify {receipt, expectedSigner?}
+// GET /validate — pricing/shape discovery.
+// ---------------------------------------------------------------------------
+const VALIDATE_PRICING = {
+  freeTier: '60 calls/min/IP, no key, no payment',
+  paidTier: { priceUsdcPerCall: '0.01', status: 'planned — x402 gate not live yet, nothing is charged today' },
+  escrowBundle: 'Validation is included free inside every Paylane escrow deal (1.5% instant / 2% held under $100).'
+};
+app.get('/validate', (c) => c.json({
+  service: 'paylane.validate/v1',
+  endpoint: 'POST /validate',
+  body: { schema: 'JSON Schema (draft-07) object, max 16384 chars serialized', data: 'any JSON value to check' },
+  returns: '{valid, errors[], schemaHash, dataHash}',
+  pricing: VALIDATE_PRICING,
+  limits: 'Caps $100/deal, $500/day apply to escrow, not validation. Not externally audited.'
+}));
+app.post('/validate', async (c) => {
+  const body = await c.req.json().catch(() => null);
+  const schema = body?.schema ?? body?.expectedSchema;
+  const hasData = body && ('data' in body || 'deliverable' in body);
+  const data = body?.data ?? body?.deliverable;
+  if (!schema || !hasData) return c.json({ error: 'MISSING_FIELDS', detail: 'POST {schema, data}' }, 400);
+  if (JSON.stringify(schema).length > MAX_SCHEMA_CHARS) return c.json({ error: 'SCHEMA_TOO_LARGE', maxChars: MAX_SCHEMA_CHARS }, 400);
+  const problem = schemaProblem(schema);
+  if (problem) return c.json({ error: 'INVALID_SCHEMA', detail: problem }, 400);
+  const errors = deliverableErrors(schema, data);
+  return c.json({
+    service: 'paylane.validate/v1',
+    valid: errors === null,
+    errors: errors ?? [],
+    schemaHash: canonicalHash(schema),
+    dataHash: canonicalHash(data ?? null),
+    pricing: VALIDATE_PRICING
+  });
+});
+app.post('/receipts/verify', async (c) => {
+  const body = await c.req.json().catch(() => null);
+  if (!body?.receipt || typeof body.receipt !== 'object') return c.json({ error: 'MISSING_FIELDS', detail: 'POST {receipt}' }, 400);
+  const result = await verifyReceipt(body.receipt, body.expectedSigner);
+  return c.json({ service: 'paylane.evidence-verify/v1', ...result, pricing: VALIDATE_PRICING });
 });
 
 // ---------------------------------------------------------------------------
