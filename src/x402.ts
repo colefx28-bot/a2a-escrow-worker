@@ -1,5 +1,5 @@
 import { Hono } from 'hono';
-import { bodyLimit } from 'hono/body-limit';
+import { jsonBodyLimit, structuredOnError } from './utils/http';
 import { Address, verifyTypedData } from 'viem';
 import { DealIntent, RelayerRequest } from './types';
 import {
@@ -59,7 +59,7 @@ const app = new Hono<{ Bindings: Bindings }>();
 // schema-compiled and validated at full size on unauthenticated routes.
 // 1 MiB is far above any legitimate deal/settle payload (schemas cap at
 // 16 KiB) and bounds parse/validate CPU per request.
-app.use('*', bodyLimit({ maxSize: 1024 * 1024 }));
+app.use('*', jsonBodyLimit());
 
 // Per-IP fixed-window rate limit for state-changing routes. In-memory
 // per isolate (zero KV cost; Cloudflare may run several isolates, so
@@ -81,10 +81,18 @@ export function rateLimit(limitPerMinute: number) {
     if (!rec || now - rec.windowStart >= 60_000) {
       if (rateWindows.size > 10_000) rateWindows.clear();
       rateWindows.set(key, { count: 1, windowStart: now });
+      c.header('X-RateLimit-Limit', String(limitPerMinute));
+      c.header('X-RateLimit-Remaining', String(Math.max(0, limitPerMinute - 1)));
+      c.header('X-RateLimit-Reset', String(Math.ceil((now + 60_000) / 1000)));
       return next();
     }
     rec.count += 1;
+    const resetSec = Math.ceil((rec.windowStart + 60_000) / 1000);
+    c.header('X-RateLimit-Limit', String(limitPerMinute));
+    c.header('X-RateLimit-Remaining', String(Math.max(0, limitPerMinute - rec.count)));
+    c.header('X-RateLimit-Reset', String(resetSec));
     if (rec.count > limitPerMinute) {
+      c.header('Retry-After', String(Math.max(1, resetSec - Math.floor(now / 1000))));
       return c.json({ error: 'RATE_LIMITED', detail: 'Too many requests from this IP; retry in a minute.' }, 429);
     }
     return next();
@@ -99,14 +107,16 @@ app.use('/validate', rateLimit(60));
 app.use('/receipts/*', rateLimit(60));
 app.use('/deals/*', rateLimit(60));
 app.use('/providers/*', rateLimit(60));
+app.use('/fees', rateLimit(120));
+app.use('/fees/*', rateLimit(120));
+app.use('/revenue', rateLimit(60));
+app.use('/revenue/*', rateLimit(60));
 
 // Unhandled throws (malformed JSON bodies, KV errors, ...) must return
 // a clean JSON 500 — never a stack trace or internal message.
-app.onError((err, c) => {
-  console.error('unhandled worker error:', err?.message ?? String(err));
-  return c.json({ error: 'INTERNAL_ERROR' }, 500);
-});
-app.notFound((c) => c.json({ error: 'NOT_FOUND' }, 404));
+app.onError(structuredOnError);
+// No sub-app notFound: the root app owns the JSON 404/405 envelope
+// (with Allow) for the whole surface.
 
 // --- Deliverable schema validation -------------------------------------
 // Implemented in utils/schema.ts with a pure-interpreter validator
@@ -1669,7 +1679,7 @@ const feesQuoteHandler = async (c: any) => {
   }
   const modeParam = c.req.query('mode');
   if (modeParam !== undefined && !['instant', 'held'].includes(modeParam)) {
-    return c.json({ error: 'INVALID_MODE_MUST_BE_instant_or_held' }, 400);
+    return c.json({ error: 'INVALID_MODE_MUST_BE_INSTANT_OR_HELD', detail: 'mode must be "instant" or "held".' }, 400);
   }
   const heldParam = c.req.query('held') ?? (modeParam === 'held' ? 'true' : undefined);
   const buyer = c.req.query('buyer');
@@ -1678,10 +1688,10 @@ const feesQuoteHandler = async (c: any) => {
   const dealTotal = c.req.query('dealTotal');
 
   if (!amount || !/^\d+$/.test(amount) || BigInt(amount) === 0n) {
-    return c.json({ error: 'INVALID_AMOUNT_MUST_BE_POSITIVE_ATOMIC_STRING' }, 400);
+    return c.json({ error: 'INVALID_AMOUNT', detail: 'amount must be a positive atomic USDC string (or pass amountUsdc as a decimal).' }, 400);
   }
   if (dealTotal !== undefined && (!/^\d+$/.test(dealTotal) || BigInt(dealTotal) === 0n)) {
-    return c.json({ error: 'INVALID_DEAL_TOTAL_MUST_BE_POSITIVE_ATOMIC_STRING' }, 400);
+    return c.json({ error: 'INVALID_DEAL_TOTAL', detail: 'dealTotal must be a positive atomic USDC string.' }, 400);
   }
   if (buyer !== undefined && !HEX40.test(buyer)) {
     return c.json({ error: 'INVALID_BUYER_ADDRESS' }, 400);
@@ -1690,6 +1700,24 @@ const feesQuoteHandler = async (c: any) => {
     return c.json({ error: 'INVALID_REFERRER_ADDRESS' }, 400);
   }
 
+  // Cap honesty (live audit 2026-12-27): quoting a fee for an amount
+  // POST /deals would reject at the per-deal safety cap misleads
+  // integrators into building deals that can never be created.
+  // Reject with the same code/status family as deal creation.
+  const caps = getSafetyCaps(c.env ?? {});
+  if (BigInt(amount) > caps.maxDealAtomic) {
+    return c.json(
+      {
+        error: 'DEAL_AMOUNT_EXCEEDS_MAX_DEAL_LIMIT',
+        detail: 'The quoted amount exceeds this worker\'s per-deal safety cap (MAX_DEAL_USDC); a deal this size would be rejected at creation. Split the deal or ask the operator to raise the cap.',
+        amountRaw: amount,
+        amountUsdc: atomicToUsdc(amount),
+        maxDealRaw: caps.maxDealAtomic.toString(),
+        maxDealUsdc: atomicToUsdc(caps.maxDealAtomic)
+      },
+      422
+    );
+  }
   const held = heldParam === 'true';
   const buyerVolume = buyer ? await getBuyerVolume(c.env, buyer) : 0n;
   const premium = buyer ? await isPremiumBuyer(c.env, buyer) : false;
@@ -1706,7 +1734,10 @@ const feesQuoteHandler = async (c: any) => {
     premium,
     ...(buyer ? { buyerVolumeUsdc: atomicToUsdc(buyerVolume) } : {}),
     ...(taskType !== undefined ? { taskType } : {}),
-    ...(dealTotal !== undefined ? { dealTotalRaw: dealTotal, dealTotalUsdc: atomicToUsdc(dealTotal) } : {})
+    ...(dealTotal !== undefined ? { dealTotalRaw: dealTotal, dealTotalUsdc: atomicToUsdc(dealTotal) } : {}),
+    ...(dealTotal !== undefined && BigInt(dealTotal) > caps.maxDealAtomic
+      ? { warnings: ['DEAL_TOTAL_EXCEEDS_MAX_DEAL_LIMIT: a deal with this total would be rejected at creation under the current per-deal cap; the slice quote above is fee math only.'] }
+      : {})
   });
 };
 app.get('/fees/quote', feesQuoteHandler);
@@ -1760,7 +1791,7 @@ app.post('/admin/premium', async (c) => {
 app.get('/revenue', async (c) => {
   const range = c.req.query('range') ?? 'all';
   if (!['day', 'week', 'month', 'all'].includes(range)) {
-    return c.json({ error: 'INVALID_RANGE_MUST_BE_day_week_month_all' }, 400);
+    return c.json({ error: 'INVALID_RANGE_MUST_BE_DAY_WEEK_MONTH_ALL', detail: 'range must be day, week, month or all.' }, 400);
   }
   const taskType = c.req.query('taskType');
   const agent = c.req.query('agent')?.toLowerCase();
@@ -2394,7 +2425,7 @@ app.post('/deals/:id/dispute/resolve', async (c) => {
   const dealId = c.req.param('id') as `0x${string}`;
   const { resolution, deliverablePayload } = await c.req.json();
   if (resolution !== 'release' && resolution !== 'refund') {
-    return c.json({ error: 'INVALID_RESOLUTION_MUST_BE_release_or_refund' }, 400);
+    return c.json({ error: 'INVALID_RESOLUTION_MUST_BE_RELEASE_OR_REFUND', detail: 'resolution must be "release" or "refund".' }, 400);
   }
   const deal = await loadDeal(c.env, dealId);
   if (!deal) return c.json({ error: 'UNKNOWN_DEAL' }, 404);

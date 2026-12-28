@@ -9,15 +9,34 @@ import { createDiscoveryApp } from './discovery';
 import { createDashboardApp } from './dashboard';
 import { handleCronSweep } from './cron';
 import { reconcilePendingConfirmations } from './reconcile';
-import { failoverTransport, rpcUrlsForChain } from './utils/rpc';
 import { getSafetyCaps } from './utils/limits';
 import { atomicToUsdc } from './utils/fees';
+import {
+  KNOWN_ROUTES,
+  routePatternMatches,
+  httpHardening,
+  jsonBodyGuard,
+  jsonBodyLimit,
+  structuredError,
+  structuredOnError
+} from './utils/http';
+import { failoverTransport, rpcUrlsForChain, MAINNET_RPC_URLS, RPC_READ_ATTEMPT_TIMEOUT_MS, SEPOLIA_RPC_URLS } from './utils/rpc';
 
 export { IdempotencyDO } from './IdempotencyDO';
 export { RelayerQueue } from './RelayerQueue';
 export { DealExpiryDO } from './DealExpiryDO';
 
 const app = new Hono();
+
+// HTTP hardening (2026-12-27): request ids, security headers, cache
+// discipline/ETags, structured error envelope — outermost so it wraps
+// CORS and every sub-app. Then the root body limit (structured 413)
+// and the malformed-JSON guard (400 INVALID_JSON, never a 500), so
+// they cover /mcp, /dashboard and discovery too, not just x402 routes.
+app.use('*', httpHardening());
+app.use('*', jsonBodyLimit());
+app.use('*', jsonBodyGuard());
+app.onError(structuredOnError);
 
 // CORS (read-everything build, 2026-12-27): browser-based agents and
 // x402 clients need cross-origin reads plus access to the payment
@@ -33,7 +52,7 @@ app.use('*', async (c, next) => {
       'Access-Control-Allow-Origin': '*',
       'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
       'Access-Control-Allow-Headers':
-        'Content-Type, Authorization, X-PAYMENT, PAYMENT-SIGNATURE, MCP-Protocol-Version, Mcp-Session-Id',
+        'Content-Type, Authorization, X-PAYMENT, PAYMENT-SIGNATURE, MCP-Protocol-Version, Mcp-Session-Id, X-Request-Id, If-None-Match',
       'Access-Control-Max-Age': '86400'
     });
   }
@@ -41,7 +60,7 @@ app.use('*', async (c, next) => {
   c.header('Access-Control-Allow-Origin', '*');
   c.header(
     'Access-Control-Expose-Headers',
-    'PAYMENT-REQUIRED, PAYMENT-RESPONSE, X-PAYMENT-RESPONSE, Mcp-Session-Id'
+    'PAYMENT-REQUIRED, PAYMENT-RESPONSE, X-PAYMENT-RESPONSE, Mcp-Session-Id, X-Request-Id, ETag, X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Reset, Retry-After'
   );
 });
 
@@ -99,6 +118,8 @@ function configuredChain(env: any): { chainId: number; vault: string; network: s
 // hooks, discovery truth-ledger. Tool dispatch re-enters this app so
 // MCP calls hit the real routes/env/rate limits.
 app.use('/mcp', rateLimit(120));
+app.use('/health', rateLimit(120));
+app.use('/erc8004/*', rateLimit(60));
 app.use('/dashboard', rateLimit(60));
 app.use('/dashboard/*', rateLimit(60));
 app.route(
@@ -674,6 +695,24 @@ Disallow: /admin/
   return c.text(body, 200, { 'Content-Type': 'text/plain; charset=utf-8' });
 });
 
+
+// RFC 9116 security.txt (live audit 2026-12-27: was 404). Contact is
+// the Paylane operator mailbox; no policy page exists yet, so none is
+// claimed. Served at both the standard well-known path and /security.txt.
+const securityTxt = (c: any) => {
+  const origin = new URL(c.req.url).origin;
+  const body = [
+    'Contact: mailto:Cole@pay-lane.com',
+    'Expires: 2027-12-27T00:00:00.000Z',
+    'Preferred-Languages: en',
+    `Canonical: ${origin}/.well-known/security.txt`,
+    ''
+  ].join('\n');
+  return c.text(body, 200, { 'Content-Type': 'text/plain; charset=utf-8' });
+};
+app.get('/.well-known/security.txt', securityTxt);
+app.get('/security.txt', securityTxt);
+
 const VAULT_ABI = parseAbi([
   'function owner() view returns (address)',
   'function feeSink() view returns (address)',
@@ -692,6 +731,25 @@ const VAULT_ABI = parseAbi([
 // 5 s, so one flaky RPC moment does not stick as a false alarm for
 // half a minute (2026-12-27 mainnet RPC flakiness).
 let healthCache: { at: number; vault: string; body: Record<string, unknown> } | null = null;
+// Request coalescing (live audit 2026-12-27: /health median 3.3 s —
+// every cache miss in a fresh isolate paid full RPC latency, and
+// concurrent misses each paid it separately). Concurrent misses for
+// the same vault now share ONE computation; the result still lands
+// in the short cache above, and ready stays exactly as computed —
+// coalescing shares work, it never upgrades a degraded verdict.
+let healthInflight: { vault: string; promise: Promise<Record<string, unknown>> } | null = null;
+
+// A configured BASE_RPC_URL may embed an API key (path/query/userinfo);
+// /health is unauthenticated, so only built-in public endpoints are
+// echoed in full — a configured endpoint is reduced to its origin.
+function redactRpcUrl(u: string): string {
+  if (MAINNET_RPC_URLS.includes(u) || SEPOLIA_RPC_URLS.includes(u)) return u;
+  try {
+    return new URL(u).origin + '/…';
+  } catch {
+    return '[configured]';
+  }
+}
 
 app.get('/health', async (c) => {
   const vault = (((c.env as any)?.VAULT_ADDRESS as string) || VAULT_SEPOLIA) as `0x${string}`;
@@ -702,6 +760,16 @@ app.get('/health', async (c) => {
   ) {
     return c.json(healthCache.body);
   }
+  if (!healthInflight || healthInflight.vault !== vault) {
+    const promise = computeHealth(c.env as any, vault).finally(() => {
+      if (healthInflight?.promise === promise) healthInflight = null;
+    });
+    healthInflight = { vault, promise };
+  }
+  return c.json(await healthInflight.promise);
+});
+
+async function computeHealth(env: any, vault: `0x${string}`): Promise<Record<string, unknown>> {
   // Chain follows the configured deployment: BASE_RPC_URL decides the
   // endpoint (sepolia in the URL => Sepolia, else mainnet); without it,
   // a mainnet vault address means mainnet and anything else Sepolia.
@@ -709,7 +777,7 @@ app.get('/health', async (c) => {
   // the configured endpoint first, built-in endpoints for the same
   // chain family after it, short per-attempt timeout. All endpoints
   // down still means RPC_UNAVAILABLE — fail closed.
-  const envRpc = (c.env as any)?.BASE_RPC_URL as string | undefined;
+  const envRpc = env?.BASE_RPC_URL as string | undefined;
   const isMainnet = envRpc
     ? !envRpc.includes('sepolia')
     : vault.toLowerCase() === VAULT_MAINNET.toLowerCase() ||
@@ -726,7 +794,7 @@ app.get('/health', async (c) => {
   // unconditionally true, so a missing/rotated RELAYER_PRIVATE_KEY, a
   // missing RELAYER_ALLOW_MAINNET opt-in, a dropped binding, or MOCK_MODE
   // (fake tx hashes, no chain settlement) all still reported ready:true.
-  const envAny = (c.env as any) ?? {};
+  const envAny = env ?? {};
   let relayerAddress: string | null = null;
   try {
     if (!envAny.RELAYER_PRIVATE_KEY) throw new Error('unset');
@@ -749,6 +817,20 @@ app.get('/health', async (c) => {
   checks.adminSecretSet = !!envAny.ADMIN_SECRET;
   if (!envAny.ADMIN_SECRET) warnings.push('ADMIN_SECRET_NOT_SET_ADMIN_ENDPOINTS_DISABLED');
   checks.deploymentVersionId = envAny.CF_VERSION_METADATA?.id ?? null;
+  // Depth detail (hardening pass): every value below is read straight
+  // from config/the checks above — nothing here can turn a problem
+  // into a pass; `ready` is still problems.length === 0.
+  checks.computedAt = new Date().toISOString();
+  checks.rpcEndpointCount = rpcEndpoints.length;
+  checks.rpcAttemptTimeoutMs = RPC_READ_ATTEMPT_TIMEOUT_MS;
+  checks.mockMode = envAny.MOCK_MODE === 'true';
+  checks.relayerAllowMainnet = envAny.RELAYER_ALLOW_MAINNET === '1';
+  checks.adminEndpointsEnabled = !!envAny.ADMIN_SECRET;
+  const caps = getSafetyCaps(envAny);
+  checks.caps = {
+    maxDealUsdc: atomicToUsdc(caps.maxDealAtomic),
+    dailyVolumeCapUsdc: atomicToUsdc(caps.dailyVolumeCapAtomic)
+  };
   try {
     const client = createPublicClient({
       chain: isMainnet ? base : baseSepolia,
@@ -801,6 +883,34 @@ app.get('/health', async (c) => {
     console.error('health RPC check failed:', e?.message ?? String(e));
     problems.push('RPC_UNAVAILABLE');
   }
+  checks.cacheTtlMs = problems.length === 0 ? 30_000 : 5_000;
+  checks.summary = {
+    config: problems.some((x) =>
+      /RELAYER_KEY|ALLOW_MAINNET|MOCK_MODE|FEE_SINK_ADDRESS_VAR|BINDING_MISSING/.test(x)
+    )
+      ? 'problem'
+      : 'ok',
+    rpc: problems.includes('RPC_UNAVAILABLE')
+      ? 'unavailable'
+      : problems.some((x) => x.startsWith('RPC_CHAIN_MISMATCH'))
+        ? 'chain-mismatch'
+        : 'ok',
+    vault:
+      checks.vaultHasCode === undefined
+        ? 'unknown'
+        : checks.vaultHasCode && !checks.vaultPaused &&
+            !problems.some((x) => x.startsWith('VAULT_OWNER') || x.startsWith('VAULT_FEESINK'))
+          ? 'ok'
+          : 'problem',
+    relayer:
+      !checks.relayerKeyBound
+        ? 'problem'
+        : checks.relayerIsVaultOwner === undefined
+          ? 'unknown'
+          : checks.relayerIsVaultOwner && !problems.includes('RELAYER_ETH_CRITICALLY_LOW')
+            ? 'ok'
+            : 'problem'
+  };
   const body = {
     // NOTE: HTTP status stays 200 even when ready:false (existing
     // clients/tests); monitors MUST assert ready===true, not just 200.
@@ -812,15 +922,34 @@ app.get('/health', async (c) => {
     chainId: expectedChainId,
     vault,
     configuredFeeSink: FEE_SINK,
-    rpc,
-    rpcEndpoints,
+    rpc: redactRpcUrl(rpc),
+    rpcEndpoints: rpcEndpoints.map(redactRpcUrl),
     ready: problems.length === 0,
     problems,
     warnings,
     checks
   };
   healthCache = { at: Date.now(), vault, body };
-  return c.json(body);
+  return body;
+}
+
+
+// JSON 404/405 envelope (live audit 2026-12-27: unknown routes were
+// Hono's plain-text 404 and DELETE /health was 404, not 405). A path
+// that exists under other methods answers 405 with Allow; anything
+// else is a structured 404. Keep this table in sync with the routes
+// registered above and in the sub-apps.
+app.notFound((c) => {
+  const pathname = new URL(c.req.url).pathname;
+  const allowed = [...new Set(KNOWN_ROUTES.filter(([, pat]) => routePatternMatches(pat, pathname)).map(([m]) => m))];
+  if (allowed.length > 0 && !allowed.includes(c.req.method)) {
+    const allow = [...allowed, 'OPTIONS'].join(', ');
+    const res = structuredError(c, 405, 'METHOD_NOT_ALLOWED',
+      `${c.req.method} is not supported on ${pathname}; use ${allowed.join(' or ')}.`, { allow: allowed });
+    res.headers.set('Allow', allow);
+    return res;
+  }
+  return structuredError(c, 404, 'NOT_FOUND', `No route matches ${c.req.method} ${pathname}. See /.well-known/agent.json for the endpoint list.`);
 });
 
 export default {

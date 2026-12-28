@@ -221,6 +221,23 @@ function resolveLocalRef(root: unknown, ref: string): boolean {
  * schema is acceptable and safe to validate against at settle time.
  */
 export function schemaProblem(schema: unknown): string | null {
+  let cacheKey: string | null = null;
+  try {
+    const serialized = JSON.stringify(schema);
+    if (typeof serialized === 'string' && serialized.length <= MAX_CACHED_SCHEMA_CHARS) cacheKey = serialized;
+  } catch {
+    cacheKey = null;
+  }
+  if (cacheKey !== null) {
+    const hit = lruGet(problemCache, cacheKey);
+    if (hit !== undefined) return hit;
+  }
+  const problem = schemaProblemUncached(schema);
+  if (cacheKey !== null) lruSet(problemCache, cacheKey, problem);
+  return problem;
+}
+
+function schemaProblemUncached(schema: unknown): string | null {
   if (typeof schema !== 'object' || schema === null || Array.isArray(schema)) {
     return 'expectedSchema must be a JSON Schema object (boolean schemas are not accepted: `true` would accept any deliverable).';
   }
@@ -261,12 +278,82 @@ export function schemaProblem(schema: unknown): string | null {
   // Meta-schema validation: catches structurally invalid schemas
   // (unknown type names, required not an array, etc.) that the
   // interpreter would otherwise silently mis-validate against.
-  const meta = new Validator(DRAFT07_META_SCHEMA as any, '7', false).validate(schema);
+  const meta = metaValidator().validate(schema);
   if (!meta.valid) {
     const first = meta.errors[0];
     return `expectedSchema is not a valid JSON Schema (draft-07): ${first ? `${first.instanceLocation} ${first.error}` : 'meta-schema mismatch'}`;
   }
   return null;
+}
+
+// Validator caching (hardening pass): constructing a Validator
+// dereferences the whole schema; settle/release re-validated the same
+// stored schema on every call, and schemaProblem rebuilt the
+// meta-schema validator per deal creation. Validators are pure
+// interpreters — validate() keeps no per-call state on the instance —
+// so reuse is safe. Bounded LRU keyed by the serialized schema
+// (schemas are capped at 16 KiB at creation; larger keys are not
+// cached). Keying on the serialization, not object identity, means a
+// mutated schema object can never hit a stale entry.
+const MAX_CACHED_VALIDATORS = 64;
+const MAX_CACHED_SCHEMA_CHARS = 16_384;
+const validatorCache = new Map<string, Validator>();
+const problemCache = new Map<string, string | null>();
+let metaValidatorInstance: Validator | null = null;
+let validatorCacheHits = 0;
+let validatorCacheMisses = 0;
+
+function metaValidator(): Validator {
+  if (!metaValidatorInstance) {
+    metaValidatorInstance = new Validator(DRAFT07_META_SCHEMA as any, '7', false);
+  }
+  return metaValidatorInstance;
+}
+
+function lruGet<V>(cache: Map<string, V>, key: string): V | undefined {
+  const hit = cache.get(key);
+  if (hit !== undefined) {
+    cache.delete(key);
+    cache.set(key, hit);
+  }
+  return hit;
+}
+function lruSet<V>(cache: Map<string, V>, key: string, value: V): void {
+  if (cache.size >= MAX_CACHED_VALIDATORS) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  cache.set(key, value);
+}
+
+function cachedValidator(schema: unknown): Validator {
+  let key: string | null = null;
+  try {
+    const serialized = JSON.stringify(schema);
+    if (typeof serialized === 'string' && serialized.length <= MAX_CACHED_SCHEMA_CHARS) key = serialized;
+  } catch {
+    key = null;
+  }
+  if (key === null) return new Validator(schema as any, '7', false);
+  const hit = lruGet(validatorCache, key);
+  if (hit) {
+    validatorCacheHits++;
+    return hit;
+  }
+  validatorCacheMisses++;
+  const validator = new Validator(schema as any, '7', false);
+  lruSet(validatorCache, key, validator);
+  return validator;
+}
+
+/** Cache observability for tests/ops; counts only, no schema content. */
+export function schemaValidatorCacheStats(): { validators: number; problems: number; hits: number; misses: number } {
+  return {
+    validators: validatorCache.size,
+    problems: problemCache.size,
+    hits: validatorCacheHits,
+    misses: validatorCacheMisses
+  };
 }
 
 export interface DeliverableError {
@@ -277,7 +364,7 @@ export interface DeliverableError {
 
 /** Returns null when the deliverable is valid, else the error list. */
 export function deliverableErrors(schema: unknown, payload: unknown): DeliverableError[] | null {
-  const result = new Validator(schema as any, '7', false).validate(payload);
+  const result = cachedValidator(schema).validate(payload);
   if (result.valid) return null;
   if (!result.errors.length) return [{ instancePath: '', keyword: 'schema', message: 'schema mismatch' }];
   return result.errors.map((e) => ({

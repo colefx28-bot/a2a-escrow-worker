@@ -16,6 +16,7 @@
 // MCP_ALLOWED_ORIGINS (comma-separated origins) is rejected 403.
 // Non-browser MCP clients send no Origin and are unaffected.
 import { Hono } from 'hono';
+import { validRequestId } from './utils/http';
 
 export const MCP_PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 export const MCP_SERVER_INFO = {
@@ -362,8 +363,12 @@ export function mcpToolList(): unknown[] {
 
 type Dispatch = (req: Request, env: any) => Promise<Response>;
 
-function rpcError(id: unknown, code: number, message: string) {
-  return { jsonrpc: '2.0', id: id ?? null, error: { code, message } };
+function rpcError(id: unknown, code: number, message: string, requestId?: string) {
+  return {
+    jsonrpc: '2.0',
+    id: id ?? null,
+    error: { code, message, ...(requestId ? { data: { requestId } } : {}) }
+  };
 }
 function rpcResult(id: unknown, result: unknown) {
   return { jsonrpc: '2.0', id: id ?? null, result };
@@ -374,10 +379,11 @@ async function handleMessage(
   dispatch: Dispatch,
   env: any,
   origin: string,
-  clientIp: string | null
+  clientIp: string | null,
+  requestId?: string
 ): Promise<unknown | null> {
   if (!msg || typeof msg !== 'object' || msg.jsonrpc !== '2.0' || typeof msg.method !== 'string') {
-    return rpcError(msg?.id ?? null, -32600, 'Invalid Request');
+    return rpcError(msg?.id ?? null, -32600, 'Invalid Request', requestId);
   }
   const isNotification = msg.id === undefined || msg.id === null;
   const id = msg.id ?? null;
@@ -404,7 +410,7 @@ async function handleMessage(
     case 'tools/call': {
       const name = msg.params?.name;
       const tool = MCP_TOOLS.find((t) => t.name === name);
-      if (!tool) return rpcError(id, -32602, `Unknown tool: ${String(name)}`);
+      if (!tool) return rpcError(id, -32602, `Unknown tool: ${String(name)}`, requestId);
       const args = (msg.params?.arguments ?? {}) as Record<string, any>;
       let routed: { method: string; path: string; body?: unknown };
       try {
@@ -416,6 +422,9 @@ async function handleMessage(
         });
       }
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      // Forward the outer request id so the inner REST error body and
+      // this response's X-Request-Id header name the same request.
+      if (requestId) headers['X-Request-Id'] = requestId;
       // Forward the real client IP so the REST rate limits apply to
       // MCP callers exactly as to direct callers.
       if (clientIp) headers['CF-Connecting-IP'] = clientIp;
@@ -440,7 +449,7 @@ async function handleMessage(
     }
     default:
       if (isNotification) return null;
-      return rpcError(id, -32601, `Method not found: ${msg.method}`);
+      return rpcError(id, -32601, `Method not found: ${msg.method}`, requestId);
   }
 }
 
@@ -450,6 +459,10 @@ export function createMcpApp(dispatch: Dispatch): Hono {
   const mcp = new Hono();
 
   mcp.post('/mcp', async (c) => {
+    const requestId =
+      ((c as any).get?.('requestId') as string | undefined) ??
+      validRequestId(c.req.header('X-Request-Id')) ??
+      undefined;
     const url = new URL(c.req.url);
     const originHeader = c.req.header('Origin');
     if (originHeader) {
@@ -465,41 +478,53 @@ export function createMcpApp(dispatch: Dispatch): Hono {
         allowed = false;
       }
       if (!allowed) {
-        return c.json(rpcError(null, -32600, 'Origin not allowed'), 403);
+        return c.json(rpcError(null, -32600, 'Origin not allowed', requestId), 403);
       }
     }
     const protoHeader = c.req.header('MCP-Protocol-Version');
     if (protoHeader && !MCP_PROTOCOL_VERSIONS.includes(protoHeader)) {
-      return c.json(rpcError(null, -32600, `Unsupported MCP-Protocol-Version: ${protoHeader}`), 400);
+      return c.json(rpcError(null, -32600, `Unsupported MCP-Protocol-Version: ${protoHeader}`, requestId), 400);
     }
     let payload: any;
     try {
       payload = await c.req.json();
     } catch {
-      return c.json(rpcError(null, -32700, 'Parse error'), 400);
+      return c.json(rpcError(null, -32700, 'Parse error', requestId), 400);
     }
     const clientIp = c.req.header('CF-Connecting-IP') ?? null;
     if (Array.isArray(payload)) {
       // JSON-RPC batching was removed in MCP 2025-06-18; accept it
-      // anyway for older clients, answering elementwise.
+      // anyway for older clients, answering elementwise. Capped:
+      // one HTTP request must not fan out into unbounded tool calls
+      // (each can hit KV/RPC) under a single rate-limit tick.
+      if (payload.length > 50) {
+        return c.json(rpcError(null, -32600, 'Batch too large: at most 50 messages per request', requestId), 400);
+      }
       const out: unknown[] = [];
       for (const msg of payload) {
-        const r = await handleMessage(msg, dispatch, c.env, url.origin, clientIp);
+        const r = await handleMessage(msg, dispatch, c.env, url.origin, clientIp, requestId);
         if (r !== null) out.push(r);
       }
       if (out.length === 0) return c.body(null, 202);
       return c.json(out);
     }
-    const result = await handleMessage(payload, dispatch, c.env, url.origin, clientIp);
+    const result = await handleMessage(payload, dispatch, c.env, url.origin, clientIp, requestId);
     if (result === null) return c.body(null, 202);
     return c.json(result);
   });
 
   // Stateless server: no server-initiated SSE stream, no sessions.
   const methodNotAllowed = (c: any) =>
-    c.json(rpcError(null, -32601, 'Stateless MCP endpoint: use POST /mcp with JSON-RPC'), 405, {
-      Allow: 'POST'
-    });
+    c.json(
+      rpcError(
+        null,
+        -32601,
+        'Stateless MCP endpoint: use POST /mcp with JSON-RPC',
+        ((c as any).get?.('requestId') as string | undefined) ?? undefined
+      ),
+      405,
+      { Allow: 'POST' }
+    );
   mcp.get('/mcp', methodNotAllowed);
   mcp.delete('/mcp', methodNotAllowed);
 
