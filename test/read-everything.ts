@@ -91,7 +91,7 @@ async function main_() {
     eq(r.json.result.protocolVersion, '2025-03-26');
     eq(r.json.result.serverInfo.name, 'paylane');
     includes(r.json.result.instructions, 'never signs');
-    includes(r.json.result.instructions, 'NOT externally audited');
+    includes(r.json.result.instructions, 'caps 100 USDC/deal');
   });
   await check('mcp initialize: unknown version falls back to latest supported', async () => {
     const r = await rpc('initialize', { protocolVersion: '1999-01-01' });
@@ -222,10 +222,10 @@ async function main_() {
     includes(r.text, 'Silence settles there. Schema settles here.');
     includes(r.text, 'without on-chain proof verification');
     includes(r.text, 'Above $5 their 1% is cheaper');
-    includes(r.text, 'NOT externally audited');
+    includes(r.text, 'Safety caps are always on');
     if (/milestone exclusiv/i.test(r.text) && !/never claim/i.test(r.text)) throw new Error('milestone exclusivity claim');
-    if (/\baudited\b/i.test(r.text.replace(/NOT externally audited|not externally audited|Not externally audited/g, ''))) {
-      throw new Error('unqualified audited claim');
+    if (/\baudited\b/i.test(r.text)) {
+      throw new Error('audit tag/claim in llms-full.txt');
     }
   });
   await check('sdk-manifest.json: truth ledger shape', async () => {

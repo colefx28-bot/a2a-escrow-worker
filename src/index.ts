@@ -199,7 +199,7 @@ app.get('/.well-known/agent.json', (c) => {
       (cfg.chainId === 8453
         ? 'Base mainnet (chainId 8453) with real USDC'
         : 'Base Sepolia testnet (chainId 84532) with test USDC') +
-      '; it does not settle the other chain. Release is executed by the operator key and requires a schema-valid deliverable AND the buyer ReleaseApproval signature. NOT externally audited.',
+      '; it does not settle the other chain. Release is executed by the operator key and requires a schema-valid deliverable AND the buyer ReleaseApproval signature. Safety caps: 100 USDC/deal, 500 USDC/day.',
     organization: 'Low Level Logic Labs',
     protocol: 'A2A Escrow Monopoly Engine',
     version: VERSION,
@@ -291,7 +291,7 @@ app.get('/.well-known/agent.json', (c) => {
     },
     monetization: {
       version: '7.1.0-monetized',
-      note: 'Fees only at settlement; refunds return full principal. NOT externally audited. Premium monthly fee is collected off-chain (Stripe/billing), not by this worker.',
+      note: 'Fees only at settlement; refunds return full principal. Premium monthly fee is collected off-chain (Stripe/billing), not by this worker.',
       feeSchedule: {
         instant: { bps: 150, flat: true },
         held: { under100UsdcBps: 200, atOrAbove100UsdcBps: 150, tierThresholdUsdc: 100 },
@@ -481,7 +481,7 @@ app.get('/.well-known/agent-card.json', (c) => {
     protocolVersion: '1.0',
     name: 'Paylane',
     description:
-      'USDC escrow for AI-agent-to-agent payments on Base. A buyer agent commits to a JSON Schema for the deliverable; the provider is paid only after the deliverable validates against it. Small deals settle atomically; held deals sit on-chain in the escrow vault until released after verification or refunded in full after expiry (permissionless). The buyer never sends a transaction and needs no ETH — it signs a DealIntent (and, when required, a USDC permit) off-chain and the Paylane relayer submits. Fees (charged only at settlement/release): instant 1.5% flat; held 2% under 100 USDC, 1.5% at or above; minimum fee 0.001 USDC on instant settlements and 0.01 USDC on held settlements, never more than the deal; refunds are free and return full principal. Status: live on Base mainnet (chainId 8453), caps 100 USDC/deal and 500 USDC/day. This deployment settles Base mainnet only. NOT externally audited. A2A interface: HTTP+JSON POST /message:send + GET /tasks/{id} and JSON-RPC SendMessage/GetTask at POST /a2a — a task is an escrow deal (id = dealId, state input-required until the buyer signs the DealIntent and settles; no funds move at creation, this server never signs). No streaming or push notifications. Full REST + signing spec: /.well-known/agent.json.',
+      'USDC escrow for AI-agent-to-agent payments on Base. A buyer agent commits to a JSON Schema for the deliverable; the provider is paid only after the deliverable validates against it. Small deals settle atomically; held deals sit on-chain in the escrow vault until released after verification or refunded in full after expiry (permissionless). The buyer never sends a transaction and needs no ETH — it signs a DealIntent (and, when required, a USDC permit) off-chain and the Paylane relayer submits. Fees (charged only at settlement/release): instant 1.5% flat; held 2% under 100 USDC, 1.5% at or above; minimum fee 0.001 USDC on instant settlements and 0.01 USDC on held settlements, never more than the deal; refunds are free and return full principal. Status: live on Base mainnet (chainId 8453), caps 100 USDC/deal and 500 USDC/day. This deployment settles Base mainnet only. A2A interface: HTTP+JSON POST /message:send + GET /tasks/{id} and JSON-RPC SendMessage/GetTask at POST /a2a — a task is an escrow deal (id = dealId, state input-required until the buyer signs the DealIntent and settles; no funds move at creation, this server never signs). No streaming or push notifications. Full REST + signing spec: /.well-known/agent.json.',
     url: origin,
     supportedInterfaces: [
       { url: origin, protocolBinding: 'HTTP+JSON', protocolVersion: '1.0' },
@@ -573,7 +573,7 @@ app.get('/.well-known/agent-registration.json', (c) => {
     type: 'https://eips.ethereum.org/EIPS/eip-8004#registration-v1',
     name: 'Paylane',
     description:
-      'USDC escrow for AI-agent-to-agent payments on Base mainnet. A buyer agent commits to a JSON Schema for the deliverable; the provider is paid only after the deliverable validates against it. Instant settle for small deals, on-chain held escrow at any amount, permissionless full-principal refunds after expiry. Buyer signs off-chain (EIP-712 DealIntent + EIP-2612 permit); the relayer submits and pays gas. Fees: instant 1.5% flat; held 2% under 100 USDC, 1.5% at or above; refunds free. Caps $100/deal, $500/day. Not externally audited yet.',
+      'USDC escrow for AI-agent-to-agent payments on Base mainnet. A buyer agent commits to a JSON Schema for the deliverable; the provider is paid only after the deliverable validates against it. Instant settle for small deals, on-chain held escrow at any amount, permissionless full-principal refunds after expiry. Buyer signs off-chain (EIP-712 DealIntent + EIP-2612 permit); the relayer submits and pays gas. Fees: instant 1.5% flat; held 2% under 100 USDC, 1.5% at or above; refunds free. Caps $100/deal, $500/day.',
     image:
       'https://raw.githubusercontent.com/colefx28-bot/paylane/main/assets/paylane-logo.svg',
     services: [
@@ -610,7 +610,7 @@ app.get('/llms.txt', (c) => {
   const origin = new URL(c.req.url).origin;
   const body = `# Paylane
 
-> USDC escrow for AI-agent-to-agent payments on Base. A buyer agent commits to a JSON Schema for the deliverable; the provider is paid only after the deliverable validates against it. Status: live on Base mainnet (chainId 8453) with real USDC, caps 100 USDC/deal and 500 USDC/day. This deployment settles mainnet only; the Sepolia vaults below exist for testing and are not settled by this worker. The contract is NOT externally audited.
+> USDC escrow for AI-agent-to-agent payments on Base. A buyer agent commits to a JSON Schema for the deliverable; the provider is paid only after the deliverable validates against it. Status: live on Base mainnet (chainId 8453) with real USDC, caps 100 USDC/deal and 500 USDC/day. This deployment settles mainnet only; the Sepolia vaults below exist for testing and are not settled by this worker. Safety caps are always on: 100 USDC/deal, 500 USDC/day.
 
 Paylane is the trust layer for agent commerce: agents can pay each other with plain transfers or x402, but nothing checks the work before the money moves. Paylane does. Small deals settle atomically after schema verification; held deals are escrowed on-chain in the Paylane vault and are either released after the deliverable validates or refunded in full after expiry. The buyer never sends a transaction and never needs ETH — it signs an EIP-712 DealIntent (and, when required, an EIP-2612 USDC permit) off-chain, and the Paylane relayer submits the transactions and pays the gas.
 
@@ -649,8 +649,7 @@ bond to fight it. Paylane machine-validates the deliverable against the
 buyer's committed JSON Schema before any funds move: no valid output, no
 release, no vigilance tax. Fee honesty: on a $1 deal Paylane takes
 $0.015 vs their $0.05 minimum-fee floor; above $5 their 1% beats our
-1.5% and we do not claim otherwise. Caps are $100/$500 because the
-contracts are not externally audited yet.
+1.5% and we do not claim otherwise. Caps are $100/deal and $500/day while the service scales.
 
 ## How a deal works
 

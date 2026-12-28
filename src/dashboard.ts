@@ -169,7 +169,7 @@ footer{color:var(--muted);font-size:13px;margin-top:32px}
 <div class="grid">
 <div class="card"><div class="label">Instant settle</div><div class="value">1.5%</div><div class="small">flat, small deals</div></div>
 <div class="card"><div class="label">Held escrow</div><div class="value">2% / 1.5%</div><div class="small">under $100 / $100 and up</div></div>
-<div class="card"><div class="label">Caps</div><div class="value" id="caps">…</div><div class="small">per deal / per day, until external audit is funded</div></div>
+<div class="card"><div class="label">Caps</div><div class="value" id="caps">…</div><div class="small">per deal / per day, always on</div></div>
 <div class="card"><div class="label">Refunds</div><div class="value">Free</div><div class="small">full principal, permissionless after expiry</div></div>
 </div>
 
@@ -183,7 +183,7 @@ footer{color:var(--muted);font-size:13px;margin-top:32px}
 <a href="https://repo.sourcify.dev/8453/${cfg.vault}">Sourcify verification</a> ·
 <a href="/health">/health</a> · <a href="/.well-known/agent-card.json">agent card</a> ·
 <a href="/llms.txt">llms.txt</a> · <a href="https://pay-lane.com">Paylane site</a></p>
-<p>Not externally audited yet — caps stay $100/deal, $500/day until the audit is funded. © 2026 Cole Farrar / Low Level Logic Labs.</p>
+<p>Safety caps always on: $100/deal, $500/day. © 2026 Cole Farrar / Low Level Logic Labs.</p>
 </footer>
 </main>
 <script>

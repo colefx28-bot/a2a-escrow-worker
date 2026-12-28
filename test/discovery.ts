@@ -207,7 +207,8 @@ async function main_() {
     const aj = await call('GET', '/.well-known/agent.json');
     eq(card.json.version, aj.json.version);
     includes(card.json.description, 'live on Base mainnet');
-    includes(card.json.description, 'NOT externally audited');
+    includes(card.json.description, 'caps 100 USDC/deal');
+    if (/audited/i.test(card.json.description)) throw new Error('agent card must not carry an audit tag/claim');
     includes(card.json.description, 'chainId 8453');
   });
 
@@ -218,7 +219,7 @@ async function main_() {
     eq(r.json.type, 'https://eips.ethereum.org/EIPS/eip-8004#registration-v1');
     eq(r.json.name, 'Paylane');
     includes(r.json.description, 'Base mainnet');
-    includes(r.json.description, 'Not externally audited yet');
+    includes(r.json.description, 'Caps $100/deal');
     eq(r.json.image, 'https://raw.githubusercontent.com/colefx28-bot/paylane/main/assets/paylane-logo.svg');
     eq(r.json.x402Support, true);
     eq(JSON.stringify(r.json.supportedTrust), JSON.stringify(['reputation']));
@@ -255,7 +256,8 @@ async function main_() {
     includes(r.text, 'Permissionless refund');
     includes(r.text, 'max 100 USDC per deal');
     includes(r.text, 'live on Base mainnet');
-    includes(r.text, 'NOT externally audited');
+    includes(r.text, 'Safety caps are always on');
+    if (/audited/i.test(r.text)) throw new Error('llms.txt must not carry an audit tag/claim');
     includes(r.text, '/.well-known/agent.json');
     includes(r.text, '/.well-known/agent-card.json');
     includes(r.text, 'https://github.com/colefx28-bot/a2a-escrow-worker');

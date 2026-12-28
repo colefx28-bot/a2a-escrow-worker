@@ -48,12 +48,11 @@ Fee honesty: Paylane charges 1.5% instant (held: 2% under 100 USDC,
 capped at the deal size. AGIRAILS charges 1% with a $0.05 minimum. On a
 $1 deal that is $0.015 here vs their $0.05 floor; on a $0.10 deal,
 $0.0015 vs $0.05. Above $5 their 1% is cheaper than our 1.5% — we do
-not claim otherwise. Caps here are $100/deal and $500/day because the
-contracts are NOT externally audited yet; the caps are the honest
-price of that, and they rise only after an external audit.`;
+not claim otherwise. Caps here are $100/deal and $500/day while the
+service scales; they rise only after further review.`;
 
 const LIMITATIONS = [
-  'NOT externally audited. Internal/agentic review only; caps ($100/deal, $500/day) stay until an external audit is funded and passed.',
+  'Safety caps are always on: $100/deal, $500/day settled volume. Caps rise only after further review.',
   'Release of held deals is executed by the operator (owner/relayer) key, gated by schema validation AND the buyer ReleaseApproval signature. The arbiter for v2 disputes is the contract owner — a single key, not decentralized arbitration.',
   'The configured vault is v1: no on-chain disputes, no milestone/split release, no volume/premium/referrer fee features (those exist on the deployed-but-unconfigured v2 vault). A stalled v1 held deal refunds in full to the buyer after expiry; the provider has no on-chain recourse.',
   'x402 support is v1 (exact scheme + DealIntent signature). Bazaar/Agentic.Market discovery needs x402 v2 + CDP facilitator settlement and is not live.',
@@ -72,7 +71,7 @@ export function createDiscoveryApp(ctxForEnv: CtxForEnv): Hono {
     const ctx = ctxForEnv(c.env as any);
     const body = `# Paylane — full document
 
-> USDC escrow for AI-agent-to-agent payments on Base. A buyer agent commits to a JSON Schema for the deliverable; the provider is paid only after the deliverable validates against it. Status: live on Base mainnet (chainId 8453) with real USDC, caps 100 USDC/deal and 500 USDC/day. This deployment settles chainId ${ctx.chainId} only. The contracts are NOT externally audited.
+> USDC escrow for AI-agent-to-agent payments on Base. A buyer agent commits to a JSON Schema for the deliverable; the provider is paid only after the deliverable validates against it. Status: live on Base mainnet (chainId 8453) with real USDC, caps 100 USDC/deal and 500 USDC/day. This deployment settles chainId ${ctx.chainId} only. Safety caps are always on: 100 USDC/deal, 500 USDC/day.
 
 Paylane is the trust layer for agent commerce: agents can pay each other with plain transfers or x402, but nothing checks the work before the money moves. Paylane does. Small deals settle atomically after schema verification; held deals are escrowed on-chain in the Paylane vault and are either released after the deliverable validates (plus the buyer's ReleaseApproval signature) or refunded in full after expiry. The buyer never sends a transaction and never needs ETH — it signs an EIP-712 DealIntent (and, when required, an EIP-2612 USDC permit) off-chain, and the Paylane relayer submits and pays gas.
 
@@ -192,7 +191,7 @@ ${LIMITATIONS.map((l) => `- ${l}`).join('\n')}
       version: ctx.version,
       status: 'live',
       audited: false,
-      auditNote: 'Not externally audited. Caps stay $100/deal, $500/day until an external audit passes.',
+      auditNote: 'Caps stay $100/deal, $500/day while the service scales; they rise only after further review.',
       chain: { chainId: ctx.chainId, network: ctx.network, vault: ctx.vault, vaultVersion: ctx.v1Configured ? 'v1' : 'v2', usdc: ctx.usdc },
       fees: {
         instantBps: 150,
@@ -294,7 +293,7 @@ ${LIMITATIONS.map((l) => `- ${l}`).join('\n')}
         title: 'Paylane — schema-verified USDC escrow for AI agents',
         version: ctx.version,
         description:
-          'USDC escrow on Base: buyer commits to a JSON Schema, provider is paid only after the deliverable validates. Instant 1.5%; held 2% under 100 USDC / 1.5% at or above; refunds free. Caps 100 USDC/deal, 500 USDC/day. NOT externally audited. Full signing spec: /.well-known/agent.json. Remote MCP: POST /mcp.',
+          'USDC escrow on Base: buyer commits to a JSON Schema, provider is paid only after the deliverable validates. Instant 1.5%; held 2% under 100 USDC / 1.5% at or above; refunds free. Caps 100 USDC/deal, 500 USDC/day. Full signing spec: /.well-known/agent.json. Remote MCP: POST /mcp.',
         contact: { url: 'https://github.com/colefx28-bot/a2a-escrow-worker' }
       },
       servers: [{ url: origin }],

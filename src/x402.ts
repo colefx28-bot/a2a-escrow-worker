@@ -709,7 +709,7 @@ app.get('/validate', (c) => c.json({
   body: { schema: 'JSON Schema (draft-07) object, max 16384 chars serialized', data: 'any JSON value to check' },
   returns: '{valid, errors[], schemaHash, dataHash}',
   pricing: VALIDATE_PRICING,
-  limits: 'Caps $100/deal, $500/day apply to escrow, not validation. Not externally audited.'
+  limits: 'Caps $100/deal, $500/day apply to escrow, not validation.'
 }));
 app.post('/validate', async (c) => {
   const body = await c.req.json().catch(() => null);

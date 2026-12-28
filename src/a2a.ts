@@ -85,7 +85,7 @@ function agentMessage(text: string, data?: Record<string, unknown>, contextId?: 
 }
 
 const HOW_TO =
-  'Paylane is schema-verified USDC escrow on Base mainnet (caps 100 USDC/deal, 500 USDC/day, NOT externally audited). ' +
+  'Paylane is schema-verified USDC escrow on Base mainnet (caps 100 USDC/deal, 500 USDC/day). ' +
   'To open an escrow deal, send a data part {"payer":"0x…(buyer)","payee":"0x…(provider)","amountRaw":"1000000","expectedSchema":{…JSON Schema…}} ' +
   '(optional: mode "instant"|"held", expirySeconds, taskType). That pre-registers the deal and returns a task whose id is the dealId, ' +
   'state input-required: no funds move until the buyer signs the EIP-712 DealIntent with their own key and settles via POST /v2/x402/settle ' +

@@ -68,7 +68,8 @@ await check('GET /dashboard serves HTML page', async () => {
   if (!r.text.includes('Paylane Dashboard')) throw new Error('missing title');
   if (!r.text.includes('/dashboard/data')) throw new Error('missing data poll');
   if (!r.text.includes('1242894')) throw new Error('missing agentId');
-  if (!r.text.includes('Not externally audited')) throw new Error('missing honesty line');
+  if (!r.text.includes('Safety caps always on')) throw new Error('missing caps line');
+  if (/audited/i.test(r.text)) throw new Error('dashboard must not carry an audit tag/claim');
 });
 
 await check('GET /dashboard/data aggregates totals', async () => {
