@@ -20,6 +20,7 @@ import {
 } from './utils/dealIntent';
 import { atomicToUsdc, quoteFee, quoteZeroFee, usdcToAtomic } from './utils/fees';
 import { deliverableErrors, schemaProblem } from './utils/schema';
+import { semanticErrors, semanticProblem, SEMANTIC_EXAMPLE } from './utils/semantic';
 import { canonicalHash } from './utils/canonical';
 import { buildReceipt, dealHasReceipt, receiptSignerAddress, signReceipt, verifyReceipt } from './utils/receipt';
 import { getSafetyCaps, getSettledVolumeLast24h, getCommittedVolumeLast24h } from './utils/limits';
@@ -706,8 +707,9 @@ const VALIDATE_PRICING = {
 app.get('/validate', (c) => c.json({
   service: 'paylane.validate/v1',
   endpoint: 'POST /validate',
-  body: { schema: 'JSON Schema (draft-07) object, max 16384 chars serialized', data: 'any JSON value to check' },
-  returns: '{valid, errors[], schemaHash, dataHash}',
+  body: { schema: 'JSON Schema (draft-07) object, max 16384 chars serialized; may embed x-paylane-semantic gates', data: 'any JSON value to check', semantic: 'optional semantic gates (same shape as x-paylane-semantic)' },
+  semantic: { note: 'Schema compliance is not semantic correctness. Deterministic buyer-committed gates: citations, freshness, numericRanges, crossField, minLength, requiredTerms. Embedded in a deal schema they gate fund release.', example: SEMANTIC_EXAMPLE },
+  returns: '{valid, errors[], semanticErrors[], schemaHash, dataHash}',
   pricing: VALIDATE_PRICING,
   limits: 'Caps $100/deal, $500/day apply to escrow, not validation.'
 }));
@@ -720,11 +722,16 @@ app.post('/validate', async (c) => {
   if (JSON.stringify(schema).length > MAX_SCHEMA_CHARS) return c.json({ error: 'SCHEMA_TOO_LARGE', maxChars: MAX_SCHEMA_CHARS }, 400);
   const problem = schemaProblem(schema);
   if (problem) return c.json({ error: 'INVALID_SCHEMA', detail: problem }, 400);
+  const semProblem = semanticProblem(body?.semantic);
+  if (semProblem) return c.json({ error: 'INVALID_SEMANTIC_RULES', detail: semProblem }, 400);
   const errors = deliverableErrors(schema, data);
+  const extraSem = semanticErrors(body?.semantic, data);
+  const all = [...(errors ?? []), ...extraSem];
   return c.json({
     service: 'paylane.validate/v1',
-    valid: errors === null,
-    errors: errors ?? [],
+    valid: all.length === 0,
+    errors: all,
+    semanticErrors: all.filter((e) => e.keyword.startsWith('semantic:')),
     schemaHash: canonicalHash(schema),
     dataHash: canonicalHash(data ?? null),
     pricing: VALIDATE_PRICING

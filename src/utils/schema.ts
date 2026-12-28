@@ -32,6 +32,7 @@
 // Added: pattern must compile as a JS RegExp (interpreter throws at
 // validate time otherwise), external/unresolvable $ref rejection.
 import { Validator } from '@cfworker/json-schema';
+import { semanticErrors, semanticProblem } from './semantic';
 
 // Draft-07 meta-schema (json-schema.org), embedded so schema validity
 // can be checked with the same interpreter — no network fetch.
@@ -278,6 +279,8 @@ function schemaProblemUncached(schema: unknown): string | null {
   // Meta-schema validation: catches structurally invalid schemas
   // (unknown type names, required not an array, etc.) that the
   // interpreter would otherwise silently mis-validate against.
+  const semProblem = semanticProblem((schema as any)['x-paylane-semantic']);
+  if (semProblem) return semProblem;
   const meta = metaValidator().validate(schema);
   if (!meta.valid) {
     const first = meta.errors[0];
@@ -365,11 +368,17 @@ export interface DeliverableError {
 /** Returns null when the deliverable is valid, else the error list. */
 export function deliverableErrors(schema: unknown, payload: unknown): DeliverableError[] | null {
   const result = cachedValidator(schema).validate(payload);
-  if (result.valid) return null;
-  if (!result.errors.length) return [{ instancePath: '', keyword: 'schema', message: 'schema mismatch' }];
-  return result.errors.map((e) => ({
-    instancePath: e.instanceLocation === '#' ? '' : e.instanceLocation.replace(/^#/, ''),
-    keyword: e.keyword,
-    message: e.error
-  }));
+  const schemaErrs: DeliverableError[] = result.valid ? [] :
+    (!result.errors.length ? [{ instancePath: '', keyword: 'schema', message: 'schema mismatch' }] :
+    result.errors.map((e) => ({
+      instancePath: e.instanceLocation === '#' ? '' : e.instanceLocation.replace(/^#/, ''),
+      keyword: e.keyword,
+      message: e.error
+    })));
+  // Semantic gates committed in the schema (x-paylane-semantic) run on
+  // every settle/release path through here — schema-valid but stale,
+  // uncited, or inconsistent deliverables do not release funds.
+  const semErrs = semanticErrors((schema as any)?.['x-paylane-semantic'], payload);
+  const all = [...schemaErrs, ...semErrs];
+  return all.length ? all : null;
 }
