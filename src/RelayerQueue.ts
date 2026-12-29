@@ -379,9 +379,15 @@ export class RelayerQueue implements DurableObject {
         encodeFunctionData({ abi: req.fn==='permit'?USDC_ABI:VAULT_ABI, functionName: req.fn, args: args as any }),
         this.env
       );
-      let gasEstimate: bigint;
+      // Simulate via eth_call + fixed gas (2026-12-28 live desk test:
+      // eth_estimateGas HTTP/timeout-fails from Workers egress on every
+      // public RPC, while eth_call works; estimate failure was misread
+      // as revert). Fixed limits are generous for these known calls;
+      // unused gas is refunded, relayer balance check is on-chain.
+      const GAS_LIMITS: Record<string, bigint> = { permit: 150_000n, fund: 300_000n, fundAndSettle: 300_000n, release: 200_000n, refund: 200_000n };
+      let gasEstimate = GAS_LIMITS[req.fn] ?? 500_000n;
       try {
-        gasEstimate = await this.publicClient.estimateGas({
+        await this.publicClient.call({
           account: this.account.address,
           to: (req.fn==='permit'?USDC_BY_CHAIN[this.chainId]:this.env.VAULT_ADDRESS) as Address,
           data
@@ -391,17 +397,23 @@ export class RelayerQueue implements DurableObject {
         if (/insufficient funds/i.test(msg)) {
           return new Response(JSON.stringify({ ok: false, error: 'RELAYER_INSUFFICIENT_ETH' }), { status: 500 });
         }
-        const m = msg.match(/reverted with the following reason:\s*\n?\s*([A-Za-z_][A-Za-z0-9_]*)/)
-          ?? msg.match(/\b([A-Z][A-Z_]{3,})\b/);
+        const isRevert = /execution reverted|reverted with/i.test(msg);
+        if (!isRevert) {
+          return new Response(
+            JSON.stringify({ ok: false, error: `RPC_UNAVAILABLE:${msg.slice(0, 160)}` }),
+            { status: 502 }
+          );
+        }
+        const m = msg.match(/reverted with the following reason:\s*\n?\s*([^\n]+)/);
         return new Response(
           JSON.stringify({
             ok: false,
-            error: m ? `TX_REVERTED_ON_CHAIN:${m[1]}` : 'TX_REVERTED_ON_CHAIN'
+            error: m ? `TX_REVERTED_ON_CHAIN:${m[1].slice(0,120)}` : `TX_REVERTED_ON_CHAIN:${msg.slice(0,160)}`
           }),
           { status: 200 }
         );
       }
-      const gas = (gasEstimate * 120n) / 100n;
+      const gas = gasEstimate;
       if (gas > 1_500_000n) {
         // Sanity bound on relayer gas spend per submission (a split
         // with thousands of recipients, a pathological vault loop):

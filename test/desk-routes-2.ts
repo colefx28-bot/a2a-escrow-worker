@@ -7,7 +7,7 @@ import app from '../src/index';
 import { reconcilePendingConfirmations } from '../src/reconcile';
 import { IdempotencyDO } from '../src/IdempotencyDO';
 import { canonicalHash } from '../src/utils/canonical';
-import { deskAuthorizeMessage, deskDeliverMessage, deskWorkMessage } from '../src/utils/desk';
+import { PERMIT_TYPES, permitDomain, deskAuthorizeMessage, deskDeliverMessage, deskWorkMessage } from '../src/utils/desk';
 
 const kv = new Map<string, string>();
 let kvPutFails: (key: string) => boolean = () => false;
@@ -154,6 +154,31 @@ await check('E5 a dropped release never hands over unpaid work', async () => {
   const s = stored(d.dealId).status; const w = await collect(d.dealId);
   must(s === 'funded' && w.status === 409, `USDC still in the vault, deal marked "${s}", buyer collect -> HTTP ${w.status}`);
   reply = () => OK; must((await deliver(d.dealId, WORK)).status === 200, 'provider cannot re-deliver');
+});
+// Fund with a real signed permit; `allowance` answers the USDC allowance read.
+async function fundWithPermit(d: any, allowance: () => bigint) {
+  const usdc = '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913'; const deadline = d.sign.dealIntent.message.expiry;
+  const signature = await buyer.signTypedData({ domain: permitDomain(8453, usdc), types: PERMIT_TYPES, primaryType: 'Permit', message: { owner: buyer.address, spender: env.VAULT_ADDRESS, value: 2000000n, nonce: 0n, deadline: BigInt(deadline) } });
+  const realFetch = globalThis.fetch;
+  (globalThis as any).fetch = async (_: any, i: any) => {
+    const sel = JSON.parse(i.body).params[0].data.slice(0, 10);
+    const v = sel === '0xdd62ed3e' ? allowance() : 2000000n; // else: balanceOf
+    return new Response(JSON.stringify({ result: `0x${v.toString(16).padStart(64, '0')}` }));
+  };
+  try { return await call('POST', `/deals/${d.dealId}/desk/fund`, { ...(await signed(d)), ...(await consent(d)), permit: { deadline, nonce: '0', signature } }); }
+  finally { globalThis.fetch = realFetch; }
+}
+const LAG = { ok: false, error: 'TX_REVERTED_ON_CHAIN' }; // simulation failed: no txHash
+await check('P1 fund survives an RPC node that has not seen the permit yet', async () => {
+  const d = await create(); let n = 0; reply = (b) => (b.fn === 'fund' && ++n === 1 ? LAG : OK);
+  const r = await fundWithPermit(d, () => 0n); must(r.status === 200 && sent('permit') === 1, `HTTP ${r.status} ${r.json.error}`);
+});
+await check('P2 a fund that was broadcast and reverted is never sent again', async () => {
+  const d = await create(); reply = (b) => (b.fn === 'fund' ? { ...LAG, txHash: OK.txHash } : OK);
+  await fundWithPermit(d, () => 0n); must(sent('fund') === 1, `${sent('fund')} funds`);
+});
+await check('P3 an existing allowance needs no second permit', async () => {
+  const d = await create(); const r = await fundWithPermit(d, () => 2000000n); must(r.status === 200 && sent('permit') === 0, `HTTP ${r.status}, ${sent('permit')} permits`);
 });
 // --- Instant desk ---------------------------------------------------------
 await check('I1 instant: happy path', async () => {

@@ -39,9 +39,11 @@ import { base, baseSepolia } from 'viem/chains';
 
 export const SEPOLIA_RPC_URLS = ['https://sepolia.base.org'];
 export const MAINNET_RPC_URLS = [
-  'https://base-rpc.publicnode.com',
+  // drpc first (2026-12-28 live desk test): publicnode estimateGas
+  // timed out / HTTP-errored from Workers egress, misread as revert.
   'https://base.drpc.org',
   'https://1rpc.io/base',
+  'https://base-rpc.publicnode.com',
   // Last: unreachable from Cloudflare Workers egress (2026-12-27), but
   // harmless as a final fallback if that ever changes.
   'https://mainnet.base.org'
@@ -51,7 +53,7 @@ export const MAINNET_RPC_URL = MAINNET_RPC_URLS[0];
 
 /** Per-attempt timeout for read calls. A dead endpoint must cost
  *  seconds, not the old 8 s timeout x viem's 3 default retries. */
-export const RPC_READ_ATTEMPT_TIMEOUT_MS = 2500;
+export const RPC_READ_ATTEMPT_TIMEOUT_MS = 4000;
 /** Per-attempt timeout for write (relayer/eip3009 submission) calls.
  *  Longer than reads: if eth_sendRawTransaction was accepted but the
  *  response hangs, failover resubmits the same signed tx to the next
@@ -59,7 +61,7 @@ export const RPC_READ_ATTEMPT_TIMEOUT_MS = 2500;
  *  that ambiguity rarer. (Same-tx resubmission already happened under
  *  the old single-endpoint transport via viem's default retries, and
  *  the relayer resyncs its nonce on any submission error.) */
-export const RPC_WRITE_ATTEMPT_TIMEOUT_MS = 5000;
+export const RPC_WRITE_ATTEMPT_TIMEOUT_MS = 10000;
 
 // Live vaults. Same constants as RelayerQueue.ts — the chain is
 // picked from the vault address in both places so the writer and the
@@ -135,7 +137,7 @@ export function failoverTransport(
   attemptTimeoutMs: number = RPC_READ_ATTEMPT_TIMEOUT_MS
 ): Transport {
   return fallback(
-    urls.map((url) => http(url, { timeout: attemptTimeoutMs, retryCount: 0 })),
+    urls.map((url) => http(url, { timeout: attemptTimeoutMs, retryCount: 2, retryDelay: 500 })),
     { retryCount: 0, rank: false }
   );
 }

@@ -319,12 +319,14 @@ async function reserveDailyVolume(
  *  (security review 2026-12-27); the full error is logged. */
 function publicRelayerError(error: string | undefined): string {
   if (!error) return 'RELAYER_ERROR';
+  if (error.startsWith('RPC_UNAVAILABLE')||error.startsWith('TX_REJECTED')) return error.slice(0,220);
   const m = error.match(/TX_REVERTED_ON_CHAIN(?::[A-Z_]+)?/);
   if (m) return m[0];
   for (const code of [
     'CONFIRMATION_TIMEOUT_PENDING_UNKNOWN',
     'RELAYER_MISCONFIGURED',
-    'VAULT_HAS_NO_CODE_ON_CONFIGURED_CHAIN'
+    'VAULT_HAS_NO_CODE_ON_CONFIGURED_CHAIN',
+    'RPC_UNAVAILABLE'
   ]) {
     if (error.includes(code)) return code;
   }
@@ -612,8 +614,32 @@ async function usdcNonce(env: Bindings, owner: string): Promise<string|null> {
 async function usdcBalance(env: Bindings, owner: string): Promise<string|null> {
   return usdcEthCall(env,'0x70a08231'+owner.toLowerCase().replace('0x','').padStart(64,'0'));
 }
+/** Vault's USDC allowance from the buyer, or null when RPC is unavailable. */
+async function usdcAllowance(env: Bindings, owner: string): Promise<bigint|null> {
+  const word=(a:string)=>a.toLowerCase().replace('0x','').padStart(64,'0');
+  const v=await usdcEthCall(env,'0xdd62ed3e'+word(owner)+word(String(env.VAULT_ADDRESS)));
+  return v===null?null:BigInt(v);
+}
+/** Funding right after a permit. Public RPC endpoints are pools: the node
+ *  that simulates fund() can be a block behind the one that confirmed the
+ *  permit, sees no allowance and reports a revert (first live desk deal,
+ *  2026-12-28). A revert WITHOUT a txHash is a failed simulation: nothing
+ *  was broadcast, so trying again cannot fund twice. Any result with a
+ *  txHash is returned as is. */
+async function submitAfterPermit(env: Bindings, payload: RelayerRequest, permitSent: boolean) {
+  let out=await submitToRelayer(env,payload);
+  for(let i=0;permitSent&&i<4&&!out.result.ok&&!out.result.txHash&&String(out.result.error).includes('TX_REVERTED');i++){
+    await new Promise((r)=>setTimeout(r,2000));
+    out=await submitToRelayer(env,payload);
+  }
+  return out;
+}
 async function submitPermit(c:any, deal:any, permit:any): Promise<{ok:boolean,error?:string,txHash?:string}> {
   if(!permit) return {ok:true};
+  // Already approved (e.g. a retry after funding failed): no permit
+  // needed, no gas spent, and an already-used permit is not an error.
+  const allowed=await usdcAllowance(c.env,deal.payer);
+  if(allowed!==null&&allowed>=BigInt(deal.amountRaw)) return {ok:true};
   const parts=permitParts(permit); if(!parts||!permit.deadline) return {ok:false,error:'INVALID_PERMIT'};
   const nonce=permit.nonce ?? await usdcNonce(c.env, deal.payer);
   if(nonce===null||nonce===undefined) return {ok:false,error:'PERMIT_NONCE_UNAVAILABLE'};
@@ -628,9 +654,15 @@ async function submitPermit(c:any, deal:any, permit:any): Promise<{ok:boolean,er
   if(balance===null) return {ok:false,error:'PERMIT_BALANCE_UNAVAILABLE'};
   if(BigInt(balance)<BigInt(deal.amountRaw)) return {ok:false,error:'INSUFFICIENT_USDC_BALANCE'};
   const {result}=await submitToRelayer(c.env,{fn:'permit',params:{owner:deal.payer,spender:String(c.env.VAULT_ADDRESS).toLowerCase() as any,value:deal.amountRaw,deadline:String(permit.deadline),...parts}});
-  // Permit front-run / already-set allowance: estimate revert may mean allowance already exact; fund() will prove it.
-  if(!result.ok && String(result.error).includes('TX_REVERTED')) return {ok:true,txHash:result.txHash};
-  return {ok:result.ok,error:result.ok?undefined:publicRelayerError(result.error),txHash:result.txHash};
+  // Permit front-run: revert is success ONLY if allowance is proven
+  // on-chain (2026-12-28 live test: RPC estimate failure was misread
+  // as revert, allowance was 0, fund reverted). Otherwise fail here.
+  if(!result.ok && String(result.error).includes('TX_REVERTED')){
+    const allowance=await usdcEthCall(c.env,'0xdd62ed3e'+deal.payer.toLowerCase().replace('0x','').padStart(64,'0')+String(c.env.VAULT_ADDRESS).toLowerCase().replace('0x','').padStart(64,'0'));
+    if(allowance!==null && BigInt(allowance)>=BigInt(deal.amountRaw)) return {ok:true,txHash:result.txHash};
+    return {ok:false,error:'PERMIT_REVERTED_NO_ALLOWANCE:'+String(result.error).slice(0,160),txHash:result.txHash};
+  }
+  return {ok:result.ok,error:result.ok?undefined:(String(result.error).startsWith('RPC_UNAVAILABLE')?String(result.error).slice(0,220):publicRelayerError(result.error)),txHash:result.txHash};
 }
 /** The delivery window the deal was created with. Signed intents must
  *  match it exactly (D5, 2026-12-28): a window signed as 0 on a 24h
@@ -2734,7 +2766,7 @@ app.post('/deals/:id/desk/fund', async(c)=>{
     await settleLockCall(c.env,deal.dealId,'release'); await volumeCall(c.env,'volume-release',{id:deal.dealId});
     return c.json({error:'DEAL_STORAGE_FAILED',detail:'Deal could not be recorded; nothing was funded. Retry.'},503);
   }
-  const {result}=await submitToRelayer(c.env,{fn:'fund',params:{intent:chk.typed,signature:body.signature}});
+  const {result}=await submitAfterPermit(c.env,{fn:'fund',params:{intent:chk.typed,signature:body.signature}},!!permit.txHash);
   if(!result.ok){
     if(result.error==='CONFIRMATION_TIMEOUT_PENDING_UNKNOWN'){
       // D3a: submit happened, confirmation unknown. Finalize lock +
@@ -2846,7 +2878,7 @@ app.post('/deals/:id/desk/deliver', async(c)=>{
     if(!volume.ok){ await unlockDelivery(); await settleLockCall(c.env,deal.dealId,'release'); return c.json({error:'DAILY_VOLUME_CAP_EXCEEDED'},400); }
     const permit=await submitPermit(c,deal,auth.permit);
     if(!permit.ok){ await unlockDelivery(); await settleLockCall(c.env,deal.dealId,'release'); await volumeCall(c.env,'volume-release',{id:deal.dealId}); return c.json({error:permit.error},422); }
-    const {result}=await submitToRelayer(c.env,{fn:'fundAndSettle',params:{intent:auth.intent,signature:auth.signature}});
+    const {result}=await submitAfterPermit(c.env,{fn:'fundAndSettle',params:{intent:auth.intent,signature:auth.signature}},!!permit.txHash);
     if(!result.ok){
       if(result.error==='CONFIRMATION_TIMEOUT_PENDING_UNKNOWN'){
         await settleLockCall(c.env,deal.dealId,'finalize',{txHash:result.txHash,onChainDealId:deal.onChainDealId});
