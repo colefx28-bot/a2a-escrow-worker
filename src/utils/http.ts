@@ -162,6 +162,7 @@ export const KNOWN_ROUTES: Array<[string, string]> = [
   ['GET', '/.well-known/agent.json'], ['GET', '/.well-known/agent-card.json'],
   ['GET', '/.well-known/agent-registration.json'], ['GET', '/.well-known/x402'],
   ['GET', '/.well-known/security.txt'], ['GET', '/sdk-manifest.json'],
+  ['POST', '/verify/work'], ['POST', '/verify/sources'], ['POST', '/verify/result'], ['GET', '/verify/key'],
   ['GET', '/openapi.json'], ['POST', '/mcp'], ['GET', '/mcp'], ['DELETE', '/mcp'],
   ['POST', '/message:send'], ['POST', '/v1/message:send'],
   ['POST', '/message:stream'], ['POST', '/v1/message:stream'],

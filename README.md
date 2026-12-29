@@ -55,7 +55,7 @@ accounting, and the monetization surface. Live on Base mainnet since
 | `GET /revenue/:dealId` | One deal's fee breakdown |
 | `POST /services` / `GET /services` / `GET /services/:id` | Provider service listings + shareable pay URLs |
 | `POST /mcp` | Remote MCP (stateless streamable HTTP, keyless), 13 tools incl. deal create/settle/release/refund |
-| `POST /mcp-verify` | Paylane Verify: read-only MCP profile — `validate_work`, `verify_receipt`, `validation_info` only; no deal/wallet/fee/payment tools (see `VERIFY.md`) |
+| `POST /mcp-verify` | Paylane Verify: read-only MCP profile — `validate_work`, `check_sources`, `verify_result`, `validation_info` only; no deal/wallet/fee/payment tools (see `VERIFY.md`) |
 | `POST /validate` / `GET /validate` | Standalone schema + semantic validation (free tier) / shape + pricing |
 | `POST /receipts/verify` | Verify a validation receipt (hash, signature when bound) |
 
@@ -247,7 +247,7 @@ npm run test:assets    # asset registry
 npm run test:read-everything # remote MCP / receipts / ERC-8004 / discovery
 npm run test:dashboard # human dashboard aggregates
 npm run test:provider-builder-receipt # provider profiles / ERC-8021 / receipt signing
-npm run test:mcp-verify # Paylane Verify read-only MCP profile (9 checks)
+npm run test:mcp-verify # Paylane Verify read-only MCP profile, source checks, signed results
 ```
 
 All suites run in-process with mocked KV + Durable Object bindings.

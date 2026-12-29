@@ -21,6 +21,7 @@ import {
   structuredError,
   structuredOnError
 } from './utils/http';
+import { createVerifyApp } from './verify';
 import { configuredRpcUrl, endpointState, failoverTransport, isRpcUrl, rpcUrlsForChain, MAINNET_RPC_URLS, RPC_READ_ATTEMPT_TIMEOUT_MS, SEPOLIA_RPC_URLS } from './utils/rpc';
 
 export { IdempotencyDO } from './IdempotencyDO';
@@ -120,6 +121,8 @@ function configuredChain(env: any): { chainId: number; vault: string; network: s
 // MCP calls hit the real routes/env/rate limits.
 app.use('/mcp', rateLimit(120));
 app.use('/mcp-verify', rateLimit(120));
+// Each call may open 5 outside pages: keep it from becoming a traffic relay.
+app.use('/verify/*', rateLimit(20));
 app.use('/a2a', rateLimit(120));
 app.use('/message:send', rateLimit(120));
 app.use('/v1/message:send', rateLimit(120));
@@ -148,7 +151,8 @@ app.route(
   '/',
   createMcpApp(async (req, env) => app.fetch(req, env))
 );
-// Paylane Verify: read-only MCP profile (validate + receipt verify
+app.route('/', createVerifyApp());
+// Paylane Verify: read-only MCP profile (work, source and result checks
 // only, no deal/wallet/fee tools) for directories that do not allow
 // money-movement software. Additive; /mcp above is unchanged.
 app.route(
@@ -249,7 +253,7 @@ app.get('/.well-known/agent.json', (c) => {
       providerReputation: 'GET /providers/:address/reputation',
       registry: 'GET /registry',
       mcp: 'POST /mcp (remote MCP, streamable HTTP, keyless)',
-      mcpVerify: 'POST /mcp-verify (Paylane Verify: read-only MCP — validate_work, verify_receipt, validation_info; no deals, wallets or payments)',
+      mcpVerify: 'POST /mcp-verify (Paylane Verify: read-only MCP — validate_work, check_sources, verify_result, validation_info; no deals, wallets or payments)',
       a2aMessageSend: 'POST /message:send (A2A HTTP+JSON; data part {payer,payee,amountRaw,expectedSchema} opens a deal and returns a Task id=dealId state TASK_STATE_INPUT_REQUIRED; {action:"validate",schema,data} validates)',
       a2aGetTask: 'GET /tasks/:id (A2A task = deal by dealId; unknown id -> 404 TaskNotFound -32001)',
       a2aJsonRpc: 'POST /a2a (A2A JSON-RPC 2.0: SendMessage, GetTask; aliases message/send, tasks/get; also POST /)',

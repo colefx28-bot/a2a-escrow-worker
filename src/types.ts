@@ -147,4 +147,7 @@ export interface Env {
   // unsigned (current behavior). Set-but-malformed => receipt route
   // fails closed (500), never silently downgrades to unsigned.
   RECEIPT_SIGNING_KEY?: string;
+  // Paylane Verify results: Ed25519 seed, `openssl rand -hex 32`. Secret,
+  // used for nothing else. Unset => results are unsigned.
+  VERIFY_SIGNING_KEY?: string;
 }

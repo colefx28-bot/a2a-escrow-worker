@@ -502,7 +502,7 @@ ${LIMITATIONS.map((l) => `- ${l}`).join('\n')}
         '/mcp-verify': {
           post: {
             operationId: 'mcpVerify',
-            summary: 'Paylane Verify read-only MCP endpoint (stateless streamable HTTP, keyless): validate_work (JSON Schema + semantic rules), verify_receipt, validation_info. No deal, wallet, fee or payment tools.',
+            summary: 'Paylane Verify read-only MCP endpoint (stateless streamable HTTP, keyless): validate_work, check_sources (opens cited pages), verify_result, validation_info. No deal, wallet, fee or payment tools.',
             requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', additionalProperties: true } } } },
             responses: { '200': json('JSON-RPC response'), '202': { description: 'Notification accepted' }, '403': json('Origin not allowed') }
           }

@@ -1,8 +1,7 @@
 # Paylane Verify — read-only MCP connector
 
-Check an agent's work against a schema and rules, and verify
-validation receipts. No accounts, no signing, nothing stored or
-changed.
+Check an agent's work against a schema and rules, confirm its sources
+are real, and share a signed result. No accounts, nothing stored.
 
 - **Endpoint:** `POST https://a2a-escrow-worker.colefarrar70.workers.dev/mcp-verify`
   (stateless streamable HTTP, JSON-RPC 2.0, keyless; protocol versions
@@ -11,35 +10,36 @@ changed.
 - **Support / docs:** https://pay-lane.com/docs · Cole@pay-lane.com
 - **Privacy / terms:** https://pay-lane.com/privacy · https://pay-lane.com/terms
 
-## Tools (all read-only, idempotent, non-destructive)
+## Tools (all read-only)
 
 | Tool | What it does |
 |---|---|
-| `validate_work` | Check any JSON value against a JSON Schema plus optional deterministic semantic rules — citations (count, URL shape, distinct domains), freshness, numeric ranges, cross-field consistency (`sumEquals`/`equals`/`lte`/`gte`), minimum length, required terms. Returns `{valid, errors, semanticErrors, schemaHash, dataHash}` (canonical content hashes). |
-| `verify_receipt` | Verify a validation receipt has not been altered: recomputes its content hash, checks its signature when present (unsigned receipts verify by hash only, and the response says so), optional expected-signer pin. |
-| `validation_info` | Exact request shape, semantic rule families with a worked example, return shape and limits. Read before composing semantic rules. |
+| `validate_work` | Checks JSON work against a JSON Schema and fixed rules (citation count, freshness, ranges, totals, length, required terms). With `sources_path` it also opens each cited page. Refuses rules that would accept anything. |
+| `check_sources` | Opens up to 5 pages: does each exist, and does it contain the quoted words? |
+| `verify_result` | Confirms a result came from this service and was not altered. |
+| `validation_info` | Rule format, worked example, source statuses, limits. |
 
-Every tool carries a title and MCP annotations
-(`readOnlyHint: true`, `destructiveHint: false`,
-`idempotentHint: true`, `openWorldHint: false`).
+## Signed results
+
+Checks return `signed: {result, resultHash, signature}`. `result` holds the
+outcome, hashes of the rules and work, each source status and `checkedAt`;
+never the work itself. Signatures are Ed25519; the public key is at
+`GET /verify/key`. Without a `VERIFY_SIGNING_KEY` secret, `signature` is null
+and `verify_result` says the result is not authentic.
 
 ## Honest limits
 
-- Schema compliance is not semantic correctness. A well-formed,
-  well-cited answer can still be wrong; the semantic rules narrow
-  that gap, they do not close it.
-- Citations are checked for presence, URL shape and distinct
-  domains — never fetched. An invented but well-formed citation URL
-  passes the citation gate.
-- Free tier, rate-limited (120 MCP calls/min/IP; the underlying
-  validation route allows 60/min/IP). No key, no payment.
-- Schema max 16,384 chars serialized, no external `$ref`.
+- A pass means the work follows the rules, not that it is true or good.
+- A source status is what we saw at `checkedAt`; pages change.
+- `inconclusive` (blocked, timed out, PDF, needs JavaScript) is not evidence
+  of a fake. It sets `needsReview` and does not fail the work.
+- A page containing the quote does not prove the page is right.
+- 20 checks per minute per IP. Schema max 16,384 characters, no external `$ref`.
 
 ## Relationship to Paylane
 
 Paylane Verify is the validation engine of Paylane, operated by the
-same company. This connector exposes validation and receipt
-verification only: it has no deal, wallet, fee or payment tools, and
+same company. This connector only checks work, sources and results: it has no deal, wallet, fee or payment tools, and
 calling it cannot move money or change any state. The full Paylane
 MCP server is a separate endpoint (`/mcp`) for agent-focused
 registries; it is not part of this connector.

@@ -1,13 +1,11 @@
 // Paylane Verify suite (2026-12-28) — POST /mcp-verify read-only MCP.
 // Run: npx tsx test/mcp-verify.ts
 // Covers: initialize identity/instructions, tools/list is exactly the
-// 3 read-only tools with titles+annotations and no payment wording,
-// validate_work / verify_receipt / validation_info round-trips with
-// pricing stripped, payment tools are unknown on this endpoint, and
+// 4 read-only tools with titles+annotations and no payment wording,
+// source checks (mocked web), signed results, refusal of empty rules, payment tools are unknown on this endpoint, and
 // the full /mcp endpoint still lists its 13 tools (additive only).
 declare const process: { exit(code: number): never };
 import app from '../src/index';
-import { buildReceipt } from '../src/utils/receipt';
 
 const kvMap = new Map<string, string>();
 const mockKV: any = {
@@ -61,11 +59,11 @@ await check('verify initialize: paylane-verify identity, read-only instructions'
   assert(!/USDC|escrow|settle|wallet/i.test(r.json.result.instructions), 'instructions must not pitch payments');
 });
 
-await check('verify tools/list: exactly 3 read-only tools, titles+annotations, no payment wording', async () => {
+await check('verify tools/list: exactly 4 read-only tools, titles+annotations, no payment wording', async () => {
   const r = await rpc('tools/list');
   const tools = r.json.result.tools;
   eq(JSON.stringify(tools.map((t: any) => t.name).sort()),
-     JSON.stringify(['validate_work', 'validation_info', 'verify_receipt']));
+     JSON.stringify(['check_sources', 'validate_work', 'validation_info', 'verify_result']));
   for (const t of tools) {
     assert(t.title && t.description && t.description.length >= 60, `${t.name}: weak title/description`);
     const a = t.annotations;
@@ -73,7 +71,7 @@ await check('verify tools/list: exactly 3 read-only tools, titles+annotations, n
     eq(a.readOnlyHint, true, `${t.name} readOnlyHint`);
     eq(a.destructiveHint, false, `${t.name} destructiveHint`);
     eq(a.idempotentHint, true, `${t.name} idempotentHint`);
-    eq(a.openWorldHint, false, `${t.name} openWorldHint`);
+    eq(a.openWorldHint, ['validate_work', 'check_sources'].includes(t.name), `${t.name} openWorldHint`);
     assert(!/USDC|escrow|settle_deal|create_deal|fee quote/i.test(t.description), `${t.name}: payment wording in description`);
     for (const [p, spec] of Object.entries<any>(t.inputSchema.properties ?? {})) {
       assert(spec.description, `${t.name}.${p}: missing parameter description`);
@@ -85,7 +83,7 @@ await check('verify validate_work: valid + invalid + semantic gate, pricing stri
   const ok = await tool('validate_work', { schema, data: { title: 'x' } });
   eq(ok.json.result.isError, false);
   eq(ok.json.result.structuredContent.valid, true);
-  assert(/^0x[0-9a-f]{64}$/.test(ok.json.result.structuredContent.schemaHash), 'schemaHash');
+  assert(/^0x[0-9a-f]{64}$/.test(ok.json.result.structuredContent.signed.result.rulesHash), 'rulesHash');
   assert(!('pricing' in ok.json.result.structuredContent), 'pricing must be stripped');
   assert(!/pricing|escrow/i.test(ok.json.result.content[0].text), 'pricing/escrow in text content');
   const bad = await tool('validate_work', { schema, data: { title: 5 } });
@@ -97,27 +95,121 @@ await check('verify validate_work: valid + invalid + semantic gate, pricing stri
     semantic: { citations: { path: '$.sources', min: 2, requireUrl: true, minDistinctDomains: 2 } }
   });
   eq(sem.json.result.structuredContent.valid, false);
-  assert(sem.json.result.structuredContent.semanticErrors.length >= 1, 'semanticErrors present');
+  assert(sem.json.result.structuredContent.errors.some((e: any) => e.keyword.startsWith('semantic:')), 'semantic errors present');
 });
 
-await check('verify verify_receipt: hash ok, tamper detected, pricing stripped', async () => {
-  const receipt: any = buildReceipt(
-    { dealId: '0x' + '11'.repeat(32), mode: 'instant', payer: '0x' + 'aa'.repeat(20), payee: '0x' + 'bb'.repeat(20), amountRaw: '1000000', expectedSchema: schema, deliverableHash: '0x' + '22'.repeat(32), settlementTxHash: '0x' + '33'.repeat(32) },
-    { chainId: 8453, vault: env.VAULT_ADDRESS, origin: 'http://test' });
-  const ok = await tool('verify_receipt', { receipt });
-  eq(ok.json.result.isError, false);
-  eq(ok.json.result.structuredContent.hashOk, true);
-  assert(!('pricing' in ok.json.result.structuredContent), 'pricing must be stripped');
-  const bad = await tool('verify_receipt', { receipt: { ...receipt, amountUsdc: '999.000000' } });
-  eq(bad.json.result.structuredContent.hashOk, false);
+// ---- the outside web, mocked ----
+const seen: string[] = [];
+const page = (body: string, type = 'text/html', status = 200) => () => new Response(body, { status, headers: { 'content-type': type } });
+const filler = '<p>' + 'Plain paragraph text about nothing in particular. '.repeat(10) + '</p>';
+const to = (l: string) => () => new Response(null, { status: 302, headers: { location: l } });
+const web: Record<string, () => Response> = {
+  'https://real.example.com/a': page(`<h1>Report</h1><script>var x="hidden script words here"</script><p>Prices rose <b>10.5&nbsp;percent</b> in&#32;&ldquo;March&rdquo;, where a < b.</p>${filler}`),
+  'https://real.example.com/gone': page('no', 'text/html', 404),
+  'https://real.example.com/blocked': page('no', 'text/html', 403),
+  'https://real.example.com/pdf': page('%PDF', 'application/pdf'),
+  'https://real.example.com/app': page('<div id="root"></div>'),
+  'https://real.example.com/huge': page(filler + 'x'.repeat(500_000)),
+  'https://real.example.com/hop': to('/a'),
+  'https://real.example.com/loop': to('/loop'),
+  'https://real.example.com/ssrf': to('http://169.254.169.254/latest/meta-data'),
+  'https://down.example.com/': page('outage', 'text/html', 530),
+  'https://invented.example.com/': page('dns', 'text/html', 530)
+};
+const realFetch = globalThis.fetch;
+globalThis.fetch = (async (u: any) => {
+  const url = String(u); seen.push(url);
+  if (url.startsWith('https://cloudflare-dns.com/')) return Response.json({ Status: /invented/.test(url) ? 3 : 0 });
+  if (!web[url]) throw new TypeError('fetch failed');
+  return web[url]!();
+}) as any;
+const src = async (...sources: unknown[]) => (await tool('check_sources', { sources })).json.result;
+const status = async (s: unknown) => (await src(s)).structuredContent.sources[0].status;
+const R = 'https://real.example.com';
+
+await check('sources: real quote confirmed through tags, entities and a redirect', async () => {
+  eq(await status({ url: `${R}/a`, quote: 'Prices rose 10.5 percent in "March"' }), 'confirmed');
+  eq(await status({ url: `${R}/hop`, quote: 'prices rose 10.5 percent' }), 'confirmed');
+  eq(await status({ url: `${R}/a`, quote: 'where a < b. Plain paragraph' }), 'confirmed');
+  eq(await status(`${R}/a`), 'reachable');
 });
+await check('sources: invented page, site and quote all fail; numbers are exact', async () => {
+  eq(await status(`${R}/gone`), 'unreachable');
+  eq(await status('https://invented.example.com/'), 'unreachable');
+  eq(await status({ url: `${R}/a`, quote: 'Prices fell 40 percent' }), 'quote_not_found');
+  eq(await status({ url: `${R}/a`, quote: 'Prices rose 105 percent' }), 'quote_not_found');
+  eq((await src(`${R}/gone`)).structuredContent.valid, false);
+});
+await check('sources: cannot-tell is needsReview, never a failure', async () => {
+  const q = 'some words that are long enough';
+  for (const u of ['/blocked', '/pdf', '/app', '/huge', '/loop']) eq(await status({ url: R + u, quote: q }), 'inconclusive', u);
+  eq(await status('https://down.example.com/'), 'inconclusive', 'outage');
+  eq(await status('https://throws.example.com/'), 'inconclusive', 'thrown error');
+  eq(await status({ url: `${R}/a`, quote: 'hidden script words here' }), 'inconclusive', 'script only');
+  const r = (await src(`${R}/blocked`)).structuredContent;
+  eq(r.valid, true); eq(r.needsReview, true);
+});
+await check('sources: private, odd and own addresses are never fetched, even by redirect', async () => {
+  seen.length = 0;
+  for (const u of ['http://127.0.0.1/', 'http://2130706433/', 'http://[::1]/', 'http://localhost/', 'http://db.internal/', 'https://a.example.com:8443/', 'https://u:p@a.example.com/', 'ftp://a.example.com/', 'http://test/'])
+    assert(['unreachable', 'inconclusive'].includes(await status(u)), u);
+  eq(seen.length, 0, 'fetches');
+  eq(await status(`${R}/ssrf`), 'inconclusive');
+  assert(!seen.some((u) => u.includes('169.254')), 'followed redirect to metadata address');
+});
+await check('sources: page text never returned; limits enforced', async () => {
+  const r = await src({ url: `${R}/a`, quote: 'Prices rose 10.5 percent' });
+  assert(!/nothing in particular|hidden script/.test(JSON.stringify(r)), 'page content leaked');
+  eq((await src(...Array(6).fill(`${R}/a`))).isError, true, 'six sources');
+  eq((await src({ url: `${R}/a`, quote: 'a' })).isError, true, 'tiny quote');
+});
+await check('validate_work: sources_path fails work that cites an invented page', async () => {
+  const s = { type: 'object', required: ['sources'], properties: { sources: { type: 'array', minItems: 1 } } };
+  const run = async (u: string) => (await tool('validate_work', { schema: s, data: { sources: [u] }, sources_path: '$.sources' })).json.result.structuredContent;
+  eq((await run(`${R}/gone`)).valid, false);
+  eq((await run(`${R}/a`)).valid, true);
+  eq((await tool('validate_work', { schema: s, data: { sources: ['x'] }, sources_path: '$.typo' })).json.result.isError, true);
+});
+await check('validate_work: rules that accept anything are refused, thin rules warned', async () => {
+  for (const s of [{}, { description: 'x' }, { properties: { a: {} } }, { required: [] }, { anyOf: [{}, { type: 'string' }] }, { items: {} }]) {
+    const r = await tool('validate_work', { schema: s, data: 1 });
+    eq(r.json.result.isError, true, JSON.stringify(s));
+    assert(/RULES_ACCEPT_ANYTHING/.test(r.text), 'code');
+  }
+  const thin = await tool('validate_work', { schema: { type: 'object' }, data: {} });
+  eq(thin.json.result.structuredContent.warnings.length, 1);
+});
+await check('results: unsigned is never authentic; signed verifies; edits and foreign keys fail', async () => {
+  const make = async () => (await tool('validate_work', { schema, data: { title: 'x' } })).json.result.structuredContent.signed;
+  const ver = async (signed: any) => (await tool('verify_result', { signed })).json.result.structuredContent;
+  const plain = await make();
+  eq(plain.signature, null); eq((await ver(plain)).authentic, false);
+  env.VERIFY_SIGNING_KEY = 'ab'.repeat(32);
+  const good = await make();
+  const ok = await ver(good); eq(ok.authentic, true); eq(ok.valid, true);
+  eq((await ver({ ...good, result: { ...good.result, valid: false } })).authentic, false, 'edited');
+  eq((await ver({ ...good, signature: { ...good.signature, value: '!!' } })).authentic, false, 'garbage');
+  env.VERIFY_SIGNING_KEY = 'cd'.repeat(32);
+  eq((await ver(good)).authentic, false, 'foreign key');
+  eq((await call('GET', '/verify/key')).json.publicKey.length, 43);
+  env.VERIFY_SIGNING_KEY = 'oops';
+  const bad = await call('GET', '/verify/key'); eq(bad.status, 500); assert(!bad.text.includes('oops'), 'key leaked');
+  delete env.VERIFY_SIGNING_KEY;
+});
+await check('limits: a 50-call batch cannot open more than 20 calls of pages', async () => {
+  seen.length = 0;
+  const msg = (i: number) => ({ jsonrpc: '2.0', id: i, method: 'tools/call', params: { name: 'check_sources', arguments: { sources: [`${R}/a`] } } });
+  await call('POST', '/mcp-verify', Array.from({ length: 50 }, (_, i) => msg(i)), { 'CF-Connecting-IP': '203.0.113.9' });
+  assert(seen.length <= 20, `opened ${seen.length}`); assert(seen.length > 0, 'opened none');
+});
+globalThis.fetch = realFetch;
 
 await check('verify validation_info: shape + semantic example, no pricing/limits', async () => {
   const r = await tool('validation_info', {});
   eq(r.json.result.isError, false);
   const sc = r.json.result.structuredContent;
-  assert(sc.body && sc.semantic && sc.semantic.example, 'shape + example');
-  assert(!('pricing' in sc) && !('limits' in sc), 'pricing/limits stripped');
+  assert(sc.body && sc.semanticExample && sc.sourceStatuses, 'shape + example');
+  assert(!('pricing' in sc), 'no pricing');
   assert(!/escrow|fund release/i.test(JSON.stringify(sc)), 'no escrow wording');
 });
 

@@ -15,6 +15,8 @@
 // Origin that is neither this worker's own origin nor allowlisted via
 // MCP_ALLOWED_ORIGINS (comma-separated origins) is rejected 403.
 // Non-browser MCP clients send no Origin and are unaffected.
+import { SEMANTIC_EXAMPLE } from './utils/semantic';
+import { VERIFY_INFO } from './verify';
 import { Hono } from 'hono';
 import { validRequestId } from './utils/http';
 
@@ -30,7 +32,7 @@ export const VERIFY_SERVER_INFO = {
   version: '0.1.0'
 };
 export const VERIFY_INSTRUCTIONS =
-  'Paylane Verify checks JSON work against a JSON Schema plus optional deterministic semantic rules (citations, freshness, numeric ranges, cross-field consistency, minimum length, required terms), and verifies validation receipts by recomputing their hashes (and signature when one is present). Read-only: no accounts, no signing, nothing is stored or changed. Schema compliance is not semantic correctness — a well-formed, well-cited answer can still be wrong; the semantic rules narrow that gap, they do not close it. Citations are checked for presence, URL shape and distinct domains, never fetched. Call validation_info for the exact request shape and rule examples, validate_work for a verdict with errors and content hashes, verify_receipt to check a receipt has not been altered.';
+  'Paylane Verify checks work by fixed rules, so the same work and rules get the same answer. Flow: validation_info for the rule format, validate_work to check work (set sources_path to open its cited pages), check_sources for citations alone, verify_result to confirm a result is genuine. Read-only: no accounts, nothing is stored or changed. Report needsReview and inconclusive sources to the person instead of treating them as failures. A pass means the work follows the rules, not that it is true or good';
 export const MCP_INSTRUCTIONS =
   'Paylane is USDC escrow for AI-agent-to-agent payments on Base mainnet (chainId 8453, real USDC, caps 100 USDC/deal and 500 USDC/day). A buyer commits to a JSON Schema for the deliverable; the provider is paid only after the deliverable validates against it. Fees only at settlement: instant 1.5% flat, held 2% under 100 USDC / 1.5% at or above; refunds free, full principal. Flow: discover -> create_deal (returns the exact EIP-712 DealIntent typed data) -> buyer signs externally with their own key (this server never signs) -> settle_deal with the signature and deliverable. Held deals: settle_deal funds the vault, release_deal pays out after schema validation plus the buyer ReleaseApproval signature, refund_deal returns full principal after expiry. Verify every field of the create_deal response against what you asked for before signing.';
 
@@ -355,101 +357,80 @@ export const MCP_TOOLS: McpTool[] = [
 // ---------------------------------------------------------------------------
 // Paylane Verify profile — POST /mcp-verify (2026-12-28).
 // Read-only subset for directories that do not allow money-movement
-// software: schema + semantic validation and receipt verification
-// only. No deal, wallet, fee or payment tools exist on this endpoint
-// (unknown-tool error, not a hidden route), and shared REST responses
-// are sanitized of pricing/escrow fields. Fee quote is deliberately
-// excluded — it prices a payment product. Additive: /mcp is unchanged.
+// software: work checks, source checks and result verification only. No deal, wallet, fee or payment tools exist on this endpoint
+// (unknown-tool error, not a hidden route). /mcp is unchanged.
 // ---------------------------------------------------------------------------
-const RO = (title: string) => ({
+const RO = (title: string, openWorldHint = false) => ({
   title,
   readOnlyHint: true,
   destructiveHint: false,
   idempotentHint: true,
-  openWorldHint: false
+  openWorldHint
 });
-const stripPricing = (json: any) => {
-  if (json && typeof json === 'object') delete json.pricing;
-  return json;
-};
 
 export const VERIFY_TOOLS: McpTool[] = [
   {
     name: 'validate_work',
-    title: 'Validate work against schema and rules',
+    title: 'Check work against schema and rules',
     description:
-      'Check any JSON value against a JSON Schema, plus optional deterministic semantic rules: citation count/URL shape/distinct domains, freshness (max age of a timestamp field), numeric ranges, cross-field consistency (sumEquals/equals/lte/gte), minimum length, and required terms. Returns {valid, errors, semanticErrors, schemaHash, dataHash} — hashes are canonical content hashes, so a verdict can be tied to the exact schema and data checked. Read-only, nothing stored. Honest limits: schema compliance is not semantic correctness, and citations are never fetched, so an invented but well-formed citation URL passes the citation gate.',
+      'Check JSON work against a JSON Schema plus optional fixed rules: citation count, freshness, numeric ranges, cross-field totals, minimum length and required terms. Set sources_path to also open each cited page and confirm it exists and contains the quoted words. Returns valid, needsReview, the exact errors, and a signed result that others can check with verify_result. Rules that would accept anything are refused. Nothing is stored. A pass means the work follows the rules, not that it is true or good.',
     inputSchema: {
       type: 'object',
       properties: {
-        schema: {
-          type: 'object',
-          description: 'JSON Schema the data must satisfy (max 16384 chars serialized, no external $ref). May embed semantic gates under x-paylane-semantic.'
-        },
-        data: { description: 'The JSON value to check — object, array, string, number, boolean or null.' },
-        semantic: {
-          type: 'object',
-          description: 'Optional semantic rules, same shape as x-paylane-semantic: {citations:{path,min,requireUrl,minDistinctDomains}, freshness:{path,maxAgeSeconds}, numericRanges:[{path,min,max}], crossField:[{type,paths,target,tolerance}], minLength:[{path,minWords}], requiredTerms:[{path,terms}]}. Paths are JSON paths like $.sources or $.parts[*].'
-        }
+        schema: { type: 'object', description: 'JSON Schema (draft-07) the work must satisfy, max 16384 characters. Must constrain something, e.g. {"type":"object","required":["answer"]}.' },
+        data: { description: 'The JSON work to check: object, array, string, number, boolean or null.' },
+        semantic: { type: 'object', description: 'Optional rules: {citations, freshness, numericRanges, crossField, minLength, requiredTerms}. Call validation_info for a worked example.' },
+        sources_path: { type: 'string', description: 'Optional path in the work to its sources, e.g. $.sources: an array of up to 5 URLs or {url, quote} objects. Each page is opened.' }
       },
       required: ['schema', 'data'],
       additionalProperties: false
     },
-    annotations: RO('Validate work against schema and rules'),
-    route: (a) => {
-      const body: Record<string, unknown> = { schema: a.schema, data: a.data };
-      if (a.semantic !== undefined) body.semantic = a.semantic;
-      return { method: 'POST', path: '/validate', body };
-    },
-    sanitize: stripPricing
+    annotations: RO('Check work against schema and rules', true),
+    route: (a) => ({ method: 'POST', path: '/verify/work', body: { schema: a.schema, data: a.data, ...(a.semantic !== undefined ? { semantic: a.semantic } : {}), ...(a.sources_path !== undefined ? { sourcesPath: a.sources_path } : {}) } })
   },
   {
-    name: 'verify_receipt',
-    title: 'Verify a validation receipt',
+    name: 'check_sources',
+    title: 'Check that cited sources are real',
     description:
-      'Verify a Paylane validation receipt has not been altered: recomputes the receipt content hash and reports whether it matches, and checks the signature when the receipt carries one (unsigned receipts verify by hash only, and the response says so). Optionally pin the expected signer so a receipt signed by anyone else fails. Read-only; the receipt is checked, never stored or changed.',
+      'Open up to 5 cited web pages and report whether each exists and, when a quote is given, whether the page contains it. Statuses: confirmed, reachable, quote_not_found, unreachable, inconclusive. Inconclusive means the page could not be read (blocked, timed out, PDF, needs JavaScript) and is not evidence of a fake. Page content is never returned. Public http and https pages only.',
     inputSchema: {
       type: 'object',
       properties: {
-        receipt: { type: 'object', description: 'The receipt object exactly as issued (paylane.validation-receipt/v1).' },
-        expected_signer: {
-          type: 'string',
-          pattern: '^0x[0-9a-fA-F]{40}$',
-          description: 'Optional expected signer identifier (0x-prefixed 40 hex chars); verification fails if the receipt was signed by a different signer.'
+        sources: {
+          type: 'array', minItems: 1, maxItems: 5,
+          description: 'URLs, or {url, quote} objects. Give the exact words the work attributes to the page.',
+          items: { anyOf: [{ type: 'string' }, { type: 'object', properties: { url: { type: 'string' }, quote: { type: 'string' } }, required: ['url'], additionalProperties: false }] }
         }
       },
-      required: ['receipt'],
+      required: ['sources'],
       additionalProperties: false
     },
-    annotations: RO('Verify a validation receipt'),
-    route: (a) => {
-      const body: Record<string, unknown> = { receipt: a.receipt };
-      if (a.expected_signer !== undefined) body.expectedSigner = a.expected_signer;
-      return { method: 'POST', path: '/receipts/verify', body };
+    annotations: RO('Check that cited sources are real', true),
+    route: (a) => ({ method: 'POST', path: '/verify/sources', body: { sources: a.sources } })
+  },
+  {
+    name: 'verify_result',
+    title: 'Check a signed result is genuine',
+    description:
+      'Check that a result came from this service and was not altered. Pass the signed object exactly as validate_work or check_sources returned it. authentic is true only when the signature is valid for this service; an unsigned result is reported as such, because its hash alone proves nothing about who wrote it.',
+    inputSchema: {
+      type: 'object',
+      properties: { signed: { type: 'object', description: 'The signed object {result, resultHash, signature}, unchanged.' } },
+      required: ['signed'],
+      additionalProperties: false
     },
-    sanitize: stripPricing
+    annotations: RO('Check a signed result is genuine'),
+    route: (a) => ({ method: 'POST', path: '/verify/result', body: { signed: a.signed } })
   },
   {
     name: 'validation_info',
-    title: 'Validation request shape and rule examples',
+    title: 'Rule format and examples',
     description:
-      'How validate_work works: exact request body shape, the semantic rule families with a worked example, return shape, and limits (schema size, free-tier rate limit). Read this before composing semantic rules. Read-only.',
+      'How to write rules for validate_work: request shape, the rule families with a worked example, what each source status means, and the limits. Read this before composing rules. Read-only.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
-    annotations: RO('Validation request shape and rule examples'),
+    annotations: RO('Rule format and examples'),
     route: () => ({ method: 'GET', path: '/validate' }),
-    sanitize: (json: any) => {
-      stripPricing(json);
-      if (json && typeof json === 'object') {
-        delete json.limits;
-        if (json.semantic && typeof json.semantic === 'object') {
-          json.semantic = {
-            ...json.semantic,
-            note: 'Schema compliance is not semantic correctness. Deterministic gates: citations, freshness, numericRanges, crossField, minLength, requiredTerms. Citations are checked for presence, URL shape and distinct domains, never fetched.'
-          };
-        }
-      }
-      return json;
-    }
+    sanitize: () => ({ ...VERIFY_INFO, semanticExample: SEMANTIC_EXAMPLE })
   }
 ];
 
