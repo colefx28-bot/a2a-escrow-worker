@@ -18,6 +18,7 @@ declare const Buffer: { from(s: string, enc?: string): { toString(enc: string): 
 declare const process: { exit(code: number): never };
 import { privateKeyToAccount, generatePrivateKey } from 'viem/accounts';
 import app from '../src/index';
+import { IdempotencyDO } from '../src/IdempotencyDO';
 
 const VAULT = '0xdbe6429d7f436Bded3F1e620c7878afe18fD221f' as `0x${string}`;
 const MOCK_TX = '0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc';
@@ -47,97 +48,26 @@ const mockExpiryStub = { fetch: async () => new Response(JSON.stringify({ status
 function mockNS(stub: any): any {
   return { idFromName: (n: string) => n, get: (_id: any) => stub };
 }
-// Functional in-memory IdempotencyDO (security review H2): the settle
-// path claims a per-deal lock through this DO, so an empty stub would
-// break every settle. Mirrors src/IdempotencyDO.ts semantics —
-// reserve/finalize/release, one storage per instance name; alarms are
-// ignored (tests never wait out the 60 s reservation window).
+// The REAL IdempotencyDO over in-memory storage, so cap tests exercise
+// the counter that enforces the cap in production.
+function memState(): any {
+  const m = new Map<string, any>();
+  return { storage: {
+    get: async (k: string) => structuredClone(m.get(k)), put: async (k: string, v: any) => { m.set(k, structuredClone(v)); },
+    delete: async (k: string) => m.delete(k), setAlarm: async () => {}, deleteAlarm: async () => {},
+    list: async (o: any = {}) => new Map([...m].filter(([k]) => k.startsWith(o.prefix ?? '')))
+  } };
+}
 function makeIdempotencyStub(): any {
-  const storage = new Map<string, any>();
-  return {
-    fetch: async (url: string, init: any) => {
-      const action = new URL(url).pathname.replace('/', '');
-      const { key, receipt } = JSON.parse(init.body);
-      if (action === 'reserve') {
-        const existing = storage.get(key);
-        if (existing) {
-          return new Response(JSON.stringify({ status: 'LOCKED', existing }), { status: 409 });
-        }
-        storage.set(key, { status: 'PENDING', reservedAt: Date.now() });
-        return new Response(JSON.stringify({ status: 'RESERVED' }), { status: 200 });
-      }
-      if (action === 'finalize') {
-        storage.set(key, { status: 'COMPLETED', receipt });
-        return new Response(JSON.stringify({ status: 'SUCCESS' }), { status: 200 });
-      }
-      if (action === 'release') {
-        storage.delete(key);
-        return new Response(JSON.stringify({ status: 'RELEASED' }), { status: 200 });
-      }
-      // Security review 2026-12-27: daily-volume reservations, admin
-      // gate and lock reset — mirror src/IdempotencyDO.ts semantics.
-      if (action === 'reset') {
-        storage.delete(key);
-        return new Response(JSON.stringify({ status: 'RESET' }), { status: 200 });
-      }
-      if (action.startsWith('volume-') || action.startsWith('admin-')) {
-        const b = JSON.parse(init.body);
-        if (action === 'admin-check') {
-          const k = `adminfail:${b.ip ?? 'unknown'}`;
-          const now = Date.now();
-          const rec = storage.get(k);
-          if (rec && now - rec.windowStart < 60000 && rec.count >= 20) {
-            return new Response(JSON.stringify({ status: 'RATE_LIMITED' }), { status: 429 });
-          }
-          const next = rec && now - rec.windowStart < 60000
-            ? { count: rec.count + 1, windowStart: rec.windowStart }
-            : { count: 1, windowStart: now };
-          storage.set(k, next);
-          return new Response(JSON.stringify({ status: 'ALLOWED', attempts: next.count }), { status: 200 });
-        }
-        if (action === 'admin-reset') {
-          storage.delete(`adminfail:${b.ip ?? 'unknown'}`);
-          return new Response(JSON.stringify({ status: 'RESET' }), { status: 200 });
-        }
-        const entries: Record<string, any> = storage.get('volume:entries') ?? {};
-        const nowSec = Math.floor(Date.now() / 1000);
-        for (const [id, e] of Object.entries(entries)) {
-          const ttl = e.status === 'settled' ? 86400 : 1800;
-          if (nowSec - e.at > ttl) delete entries[id];
-        }
-        const total = (): bigint => Object.values(entries).reduce((a: bigint, e: any) => a + BigInt(e.amountRaw), 0n);
-        if (action === 'volume-reserve') {
-          const amount = BigInt(b.amountRaw); const cap = BigInt(b.capRaw);
-          const floor = BigInt(b.floorRaw ?? '0');
-          const committed = total() > floor ? total() : floor;
-          const existing = entries[b.id];
-          if (existing?.status === 'settled') {
-            storage.set('volume:entries', entries);
-            return new Response(JSON.stringify({ status: 'ALREADY_COUNTED', committedRaw: committed.toString() }), { status: 409 });
-          }
-          const others = existing ? committed - BigInt(existing.amountRaw) : committed;
-          if (others + amount > cap) {
-            storage.set('volume:entries', entries);
-            return new Response(JSON.stringify({ status: 'CAP_EXCEEDED', committedRaw: committed.toString(), capRaw: cap.toString() }), { status: 429 });
-          }
-          entries[b.id] = { amountRaw: amount.toString(), at: nowSec, status: 'reserved' };
-          storage.set('volume:entries', entries);
-          return new Response(JSON.stringify({ status: 'RESERVED', committedRaw: (others + amount).toString() }), { status: 200 });
-        }
-        if (action === 'volume-finalize') {
-          if (entries[b.id]) entries[b.id] = { ...entries[b.id], status: 'settled', at: nowSec };
-          storage.set('volume:entries', entries);
-          return new Response(JSON.stringify({ status: 'SUCCESS', committedRaw: total().toString() }), { status: 200 });
-        }
-        if (action === 'volume-release') {
-          if (entries[b.id]?.status === 'reserved') delete entries[b.id];
-          storage.set('volume:entries', entries);
-          return new Response(JSON.stringify({ status: 'RELEASED', committedRaw: total().toString() }), { status: 200 });
-        }
-      }
-      return new Response('Invalid action', { status: 400 });
-    }
-  };
+  const d = new IdempotencyDO(memState());
+  return { fetch: (url: string, init: any) => d.fetch(new Request(url, init)) };
+}
+/** Settled volume as production records it: reserve, then finalize. */
+async function seedVolume(env: any, id: string, amountRaw: string) {
+  const stub = env.IDEMPOTENCY_DO.get('daily-volume:v1');
+  for (const action of ['volume-reserve', 'volume-finalize']) {
+    await stub.fetch(`https://idempotency.internal/${action}`, { method: 'POST', body: JSON.stringify({ id, amountRaw, capRaw: '100000000000' }) });
+  }
 }
 function makeIdempotencyNS(): any {
   const instances = new Map<string, any>();
@@ -437,39 +367,32 @@ async function main_() {
     eq((await call(garbage.env, 'POST', '/deals', { body: { ...base, amountRaw: '50000000' } })).status, 200);
   });
 
-  await check('daily cap (default 500): trailing-24h settled + new deal enforced; refunds and old records excluded', async () => {
-    const { env, kvMap } = makeEnv();
-    const now = Math.floor(Date.now() / 1000);
-    const seed = (id: string, amountRaw: string, mode: string, settledAt: number, resolution?: string) => {
-      const rec = {
-        dealId: id, amountRaw, feeRaw: '0', feeSinkShare: '0', referrerShare: '0', referrer: null,
-        mode, taskType: 'seed', payer: buyer.address.toLowerCase(), payee: seller.address.toLowerCase(),
-        settledAt, chainId: 84532, bpsCharged: 100, ...(resolution ? { resolution } : {})
-      };
-      kvMap.set(`revenue:${id}`, JSON.stringify(rec));
-    };
-    seed('seed-a', '450000000', 'instant', now); // counts: 450
-    seed('seed-b', '400000000', 'refund', now); // excluded: refund
-    seed('seed-c', '400000000', 'instant', now - 90000); // excluded: older than 24h
-    seed('seed-d', '400000000', 'dispute', now, 'refund'); // excluded: dispute refunded
+  await check('daily cap (default 500): counted volume + new deal enforced; entries older than 24h excluded', async () => {
+    const { env } = makeEnv();
+    const realNow = Date.now;
+    Date.now = () => realNow() - 90_000_000; // 25h ago
+    try { await seedVolume(env, 'old', '400000000'); } finally { Date.now = realNow; }
+    await seedVolume(env, 'recent', '450000000');
     const over = await call(env, 'POST', '/deals', { body: { ...base, amountRaw: '60000000' } });
     eq(over.status, 400);
     eq(over.json.error, 'DAILY_VOLUME_CAP_EXCEEDED');
-    eq(over.json.settledLast24hRaw, '450000000');
+    eq(over.json.committedLast24hRaw, '450000000');
     eq(over.json.dailyVolumeCapUsdc, '500.000000');
     const atCap = await call(env, 'POST', '/deals', { body: { ...base, amountRaw: '50000000' } });
     eq(atCap.status, 200); // 450 + 50 = 500, not over
   });
 
   await check('daily cap env override: DAILY_VOLUME_CAP_USDC=1000 admits what the default rejects', async () => {
-    const { env, kvMap } = makeEnv({ DAILY_VOLUME_CAP_USDC: '1000' });
-    const now = Math.floor(Date.now() / 1000);
-    kvMap.set('revenue:seed-x', JSON.stringify({
-      dealId: 'seed-x', amountRaw: '450000000', feeRaw: '0', feeSinkShare: '0', referrerShare: '0',
-      referrer: null, mode: 'instant', taskType: 'seed', payer: buyer.address.toLowerCase(),
-      payee: seller.address.toLowerCase(), settledAt: now, chainId: 84532, bpsCharged: 100
-    }));
+    const { env } = makeEnv({ DAILY_VOLUME_CAP_USDC: '1000' });
+    await seedVolume(env, 'x', '450000000');
     eq((await call(env, 'POST', '/deals', { body: { ...base, amountRaw: '60000000' } })).status, 200);
+  });
+
+  await check('minimum deal: default 0.50 USDC, MIN_DEAL_USDC override, invalid value falls back', async () => {
+    const at = async (vars: any, amountRaw: string) => (await call(makeEnv(vars).env, 'POST', '/deals', { body: { ...base, amountRaw } })).status;
+    eq(await at({}, '499999'), 400); eq(await at({}, '500000'), 200);
+    eq(await at({ MIN_DEAL_USDC: '2' }, '1999999'), 400); eq(await at({ MIN_DEAL_USDC: '2' }, '2000000'), 200);
+    eq(await at({ MIN_DEAL_USDC: 'free' }, '499999'), 400);
   });
 
   await check('discovery surfaces describe explicit mode + caps truthfully', async () => {
@@ -691,17 +614,12 @@ async function main_() {
   });
 
   await check('CAPS: settle-time recheck blocks a settle that would breach the cap', async () => {
-    const { env, kvMap } = makeEnv();
+    const { env } = makeEnv();
     const created = await call(env, 'POST', '/deals', { body: { ...base, amountRaw: '100000000' } });
     eq(created.status, 200);
     eq(created.json.mode, 'held'); // 100 USDC is at/above the held threshold
     const nowS = Math.floor(Date.now() / 1000);
-    for (let i = 0; i < 5; i++) {
-      const seedId = `0x${'ee'.repeat(31)}0${i}`;
-      kvMap.set(`deal:${seedId}`, JSON.stringify({
-        dealId: seedId, amountRaw: '100000000', status: 'funded', createdAt: nowS
-      }));
-    }
+    for (let i = 0; i < 5; i++) await seedVolume(env, `other-${i}`, '100000000');
     const intent = {
       buyer: buyer.address.toLowerCase(), provider: seller.address.toLowerCase(),
       amount: '100000000', nonce: randomNonce(), expiry: String(nowS + 1800),

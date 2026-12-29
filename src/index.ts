@@ -169,6 +169,7 @@ app.route(
       vault: cfg.vault,
       network: xc.network,
       usdc: xc.asset,
+      minDealUsdc: atomicToUsdc(caps.minDealAtomic),
       maxDealUsdc: atomicToUsdc(caps.maxDealAtomic),
       dailyVolumeCapUsdc: atomicToUsdc(caps.dailyVolumeCapAtomic),
       v1Configured: configuredVaultIsV1(env)
@@ -398,9 +399,10 @@ app.get('/.well-known/agent.json', (c) => {
         'EIP-2612 USDC permit, only when POST /deals reports sign.permit.required; the response carries the exact permit typed data.'
     },
     limits: {
+      minDealUsdc: atomicToUsdc(caps.minDealAtomic),
       maxDealUsdc: atomicToUsdc(caps.maxDealAtomic),
       dailyVolumeCapUsdc: atomicToUsdc(caps.dailyVolumeCapAtomic),
-      note: 'Safety caps enforced at deal creation (POST /deals): a deal above maxDealUsdc is rejected with DEAL_AMOUNT_EXCEEDS_MAX_DEAL_LIMIT; a deal that would push trailing-24h settled volume (refunds excluded) over dailyVolumeCapUsdc is rejected with DAILY_VOLUME_CAP_EXCEEDED. Configured by worker vars MAX_DEAL_USDC / DAILY_VOLUME_CAP_USDC; defaults 100 / 500 USDC, always on.'
+      note: 'Safety caps enforced at deal creation (POST /deals): a deal above maxDealUsdc is rejected with DEAL_AMOUNT_EXCEEDS_MAX_DEAL_LIMIT; a deal below minDealUsdc is rejected with DEAL_BELOW_MINIMUM; a deal that would push trailing-24h committed volume over dailyVolumeCapUsdc is rejected with DAILY_VOLUME_CAP_EXCEEDED (a refund does not restore headroom until it ages out). Configured by worker vars MIN_DEAL_USDC / MAX_DEAL_USDC / DAILY_VOLUME_CAP_USDC; defaults 0.50 / 100 / 500 USDC, always on.'
     }
   });
 });
@@ -857,6 +859,7 @@ async function computeHealth(env: any, vault: `0x${string}`): Promise<Record<str
   checks.adminEndpointsEnabled = !!envAny.ADMIN_SECRET;
   const caps = getSafetyCaps(envAny);
   checks.caps = {
+    minDealUsdc: atomicToUsdc(caps.minDealAtomic),
     maxDealUsdc: atomicToUsdc(caps.maxDealAtomic),
     dailyVolumeCapUsdc: atomicToUsdc(caps.dailyVolumeCapAtomic)
   };
@@ -1002,7 +1005,7 @@ export default {
         ? [['reconcilePendingConfirmations', reconcilePendingConfirmations(env)]]
         : [
             ['cronSweep', handleCronSweep(env)],
-            ['reconcilePendingConfirmations', reconcilePendingConfirmations(env)]
+            ['reconcilePendingConfirmations', reconcilePendingConfirmations(env, { fullScan: true })]
           ];
     const jobs = jobDefs.map(([, j]) => j);
     ctx.waitUntil(

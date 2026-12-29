@@ -125,6 +125,8 @@ export interface Env {
   // the caps are always on (see src/utils/limits.ts).
   MAX_DEAL_USDC?: string;
   DAILY_VOLUME_CAP_USDC?: string;
+  // Smallest deal accepted, USDC decimal string (default 0.50).
+  MIN_DEAL_USDC?: string;
   MOCK_MODE?: string;
   API_SECRET_KEY?: string;
   // Owner shared secret for admin endpoints (POST /admin/premium, dispute

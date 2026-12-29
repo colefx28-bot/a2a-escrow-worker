@@ -1,15 +1,20 @@
 // One real held desk deal, end to end, checked against the chain.
 // Spends 1 USDC from the buyer: 0.98 to the provider, 0.02 fee.
 //
-//   BUYER_KEY=0x… PROVIDER_KEY=0x… npx tsx scripts/desk-live-test.ts          dry run
-//   … CONFIRM_SPEND=1 npx tsx scripts/desk-live-test.ts                        real money
+//   npm run desk:live
 //
-// Use two throwaway wallets, never the vault owner or fee wallet. Keys stay
-// on this machine: only signatures are sent. The buyer needs no ETH.
+// It makes two throwaway wallets, saves them in .desk-test-wallets.json
+// (gitignored, readable by you only) and prints an address. Send exactly
+// 1 USDC on Base there: that deposit is the go-ahead, the rest is automatic.
+// Keys stay on this machine; only signatures are sent. No ETH is needed.
+// Keep the file until you have moved the 0.98 USDC out of the provider wallet.
+//
+// Own wallets instead: BUYER_KEY=0x… PROVIDER_KEY=0x… CONFIRM_SPEND=1
 declare const process: { env: Record<string, string | undefined>; exit(code: number): never };
+import { chmodSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { createPublicClient, http, parseAbi } from 'viem';
 import { base } from 'viem/chains';
-import { privateKeyToAccount } from 'viem/accounts';
+import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 import { canonicalHash } from '../src/utils/canonical';
 import { DEAL_INTENT_TYPES, deriveDealId, escrowDomain } from '../src/utils/dealIntent';
 import { PERMIT_TYPES, deskAuthorizeMessage, deskDeliverMessage, deskWorkMessage, permitDomain } from '../src/utils/desk';
@@ -32,8 +37,15 @@ function must(ok: unknown, what: string) {
   console.log(`  FAIL  ${what}\n\nSTOPPED. Leave the desk off.${dealId ? ` Deal ${dealId}` : ''}`);
   process.exit(1);
 }
+const FILE = '.desk-test-wallets.json';
+const auto = !process.env.BUYER_KEY && !process.env.PROVIDER_KEY;
+if (auto && !existsSync(FILE)) {
+  writeFileSync(FILE, JSON.stringify({ BUYER_KEY: generatePrivateKey(), PROVIDER_KEY: generatePrivateKey() }, null, 2), { mode: 0o600 });
+  chmodSync(FILE, 0o600);
+}
+const keys: Record<string, string | undefined> = auto ? JSON.parse(readFileSync(FILE, 'utf8')) : process.env;
 const key = (name: string) => {
-  const k = process.env[name];
+  const k = keys[name];
   if (!k || !/^0x[0-9a-fA-F]{64}$/.test(k)) { console.log(`Set ${name} to a 0x-prefixed private key.`); process.exit(1); }
   return privateKeyToAccount(k as `0x${string}`);
 };
@@ -55,9 +67,13 @@ must(buyer.address !== provider.address, 'two different wallets');
 must(!RESERVED.includes(buyer.address.toLowerCase()) && !RESERVED.includes(provider.address.toLowerCase()), 'neither is the owner or fee wallet');
 const health = (await api('GET', '/health')).json;
 must(health.ready === true && String(health.vault).toLowerCase() === VAULT.toLowerCase() && health.chainId === 8453, 'worker is ready on the v1 mainnet vault');
+if (auto && (await usdc('balanceOf', buyer.address)) < AMOUNT) {
+  console.log(`\nSend exactly 1 USDC on Base (not Ethereum) to:\n\n    ${buyer.address}\n\nWaiting up to 60 minutes. Ctrl+C is safe: run it again to continue.\n`);
+  await until('1 USDC arrived', async () => (await usdc('balanceOf', buyer.address)) >= AMOUNT, 3600);
+}
 const before = { buyer: await usdc('balanceOf', buyer.address), provider: await usdc('balanceOf', provider.address), eth: await chain.getBalance({ address: buyer.address }) };
 must(before.buyer >= AMOUNT, `buyer holds at least 1 USDC (has ${Number(before.buyer) / 1e6})`);
-if (process.env.CONFIRM_SPEND !== '1') { console.log('\nDry run only: nothing created or signed. Add CONFIRM_SPEND=1 to spend 1 USDC.'); process.exit(0); }
+if (!auto && process.env.CONFIRM_SPEND !== '1') { console.log('\nDry run only: nothing created or signed. Add CONFIRM_SPEND=1 to spend 1 USDC.'); process.exit(0); }
 
 console.log('\nCreate and fund');
 const created = await api('POST', '/deals', { payer: buyer.address, payee: provider.address, amountRaw: String(AMOUNT), mode: 'held', expirySeconds: 900, deliveryWindowSeconds: 3600, expectedSchema: SCHEMA });
@@ -103,5 +119,5 @@ must(canonicalHash(got.deliverablePayload) === canonicalHash(WORK) && got.verdic
 await until('provider received 0.98 USDC', async () => (await usdc('balanceOf', provider.address)) - before.provider === 980_000n, 60);
 must(before.buyer - (await usdc('balanceOf', buyer.address)) === AMOUNT, 'buyer paid exactly 1 USDC');
 must((await chain.getBalance({ address: buyer.address })) === before.eth, 'buyer spent no ETH');
-console.log(`\nPASSED. Deal ${dealId}\nOn-chain id ${onChainId}`);
+console.log(`\nPASSED. Deal ${dealId}\nOn-chain id ${onChainId}${auto ? `\nThe 0.98 USDC is in ${provider.address} (key in ${FILE})` : ''}`);
 process.exit(0);

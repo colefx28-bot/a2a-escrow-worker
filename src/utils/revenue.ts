@@ -197,8 +197,6 @@ export async function recordRevenue(env: KVEnv, input: RecordRevenueInput): Prom
     input.countVolume ?? (input.mode !== 'refund' && !(input.mode === 'dispute' && input.resolution === 'refund'));
   if (countVolume) {
     await addBuyerVolume(env, input.payer, input.amountRaw);
-    const dk=`buyerday:${input.payer.toLowerCase()}:${Math.floor(record.settledAt/86400)}`;
-    const cur=await env.DEALS_KV.get(dk); await env.DEALS_KV.put(dk,((cur&&/^\d+$/.test(cur)?BigInt(cur):0n)+BigInt(input.amountRaw)).toString(),{expirationTtl:172800});
   }
   return record;
 }
@@ -213,15 +211,12 @@ export async function recordZeroFeeRefund(
 }
 
 /** List all revenue records (paginated KV list, prefix `revenue:`). */
-export async function listRevenueRecords(env: KVEnv): Promise<RevenueRecord[]> {
-  // No isolate cache: the 60s cache returned stale dashboard/cap totals
-  // after external KV writes (dashboard suite, 2026-12-28). Correctness
-  // over KV-list cost until counters land in a Durable Object.
+export async function listRevenueRecords(env: KVEnv, dealId = ''): Promise<RevenueRecord[]> {
   const out: RevenueRecord[] = [];
   let cursor: string | undefined;
   do {
     const page: Awaited<ReturnType<KVNamespace['list']>> = await env.DEALS_KV.list({
-      prefix: 'revenue:',
+      prefix: `revenue:${dealId}`,
       cursor,
       limit: 1000
     });
@@ -254,7 +249,8 @@ export async function listRevenueRecords(env: KVEnv): Promise<RevenueRecord[]> {
 
 /** All revenue records for one deal (base key + any :milestone:/:split suffix). */
 export async function getRevenueForDeal(env: KVEnv, dealId: string): Promise<RevenueRecord[]> {
-  const records = await listRevenueRecords(env);
+  // Prefix list: reads this deal's records only, not every deal's.
+  const records = await listRevenueRecords(env, dealId);
   return records
     .filter((r) => r.dealId === dealId)
     .sort((a, b) => a.settledAt - b.settledAt);

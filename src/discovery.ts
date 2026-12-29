@@ -21,6 +21,7 @@ export interface DiscoveryContext {
   vault: string;
   network: string;
   usdc: string;
+  minDealUsdc: string;
   maxDealUsdc: string;
   dailyVolumeCapUsdc: string;
   v1Configured: boolean;
@@ -91,7 +92,7 @@ Charged only when a deal settles or is released. Refunds are free and return 100
 
 - Held escrow at ANY amount (mode:"held"); under 25 USDC defaults to instant, 25+ to held; explicit instant is rejected at or above 25 USDC
 - Permissionless refund after the refund window: anyone can call refund(dealId) on the vault; buyer receives full principal, no fee, no operator approval
-- Caps always on: max ${ctx.maxDealUsdc} USDC per deal, ${ctx.dailyVolumeCapUsdc} USDC settled per trailing 24h
+- Caps always on: min ${ctx.minDealUsdc} USDC, max ${ctx.maxDealUsdc} USDC per deal, ${ctx.dailyVolumeCapUsdc} USDC settled per trailing 24h
 - Deliverable schema validation before any funds move; mismatch settles nothing (422 DELIVERABLE_SCHEMA_MISMATCH)
 - Release requires BOTH a schema-valid deliverable AND the buyer's EIP-712 ReleaseApproval signature — a provider cannot release its own deal
 - Buyer signatures verified with OpenZeppelin SignatureChecker (EOA + ERC-1271 contract wallets)
@@ -202,7 +203,7 @@ ${LIMITATIONS.map((l) => `- ${l}`).join('\n')}
         refundBps: 0,
         settlementOnly: true
       },
-      caps: { maxDealUsdc: ctx.maxDealUsdc, dailyVolumeCapUsdc: ctx.dailyVolumeCapUsdc },
+      caps: { minDealUsdc: ctx.minDealUsdc, maxDealUsdc: ctx.maxDealUsdc, dailyVolumeCapUsdc: ctx.dailyVolumeCapUsdc },
       surfaces: {
         rest: { baseUrl: origin, discovery: `${origin}/.well-known/agent.json`, openapi: `${origin}/openapi.json` },
         dashboard: { url: `${origin}/dashboard`, data: `${origin}/dashboard/data`, auth: 'none', readOnly: true },

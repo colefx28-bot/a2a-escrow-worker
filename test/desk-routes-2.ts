@@ -81,6 +81,15 @@ const must = (c: unknown, m: string) => { if (!c) throw new Error(m); };
 const authorize = async (d: any) => call('POST', `/deals/${d.dealId}/desk/authorize`, { ...(await signed(d)), ...(await consent(d)) });
 const healed = (id: string) => kv.set(`deal:${id}`, JSON.stringify({ ...stored(id), status: 'released' })); // reconcile's result
 
+await check('G1 desk off: only DESK_TEST_BUYER deals get through', async () => {
+  const d = await create(); env.DESK_ENABLED = '0';
+  try {
+    must((await fund(d)).status === 503, 'open with no test buyer');
+    for (const bad of ['', '0x', provider.address]) { env.DESK_TEST_BUYER = bad; must((await fund(d)).status === 503, `open for test buyer "${bad}"`); }
+    env.DESK_TEST_BUYER = buyer.address;
+    must((await fund(d)).status === 200 && (await deliver(d.dealId, WORK)).status === 200 && (await collect(d.dealId)).status === 200, 'closed for the test buyer');
+  } finally { env.DESK_ENABLED = '1'; delete env.DESK_TEST_BUYER; }
+});
 // --- Buyer consent -------------------------------------------------------
 await check('E1a a leaked DealIntent alone is not desk consent', async () => {
   // Buyer signs for the buyer-approved flow; the provider posts it to the desk.

@@ -14,7 +14,7 @@
 
 import { Hono } from 'hono';
 import { atomicToUsdc } from './utils/fees';
-import { getCommittedVolumeLast24h, getSafetyCaps, getSettledVolumeLast24h } from './utils/limits';
+import { getCommittedVolume, getSafetyCaps } from './utils/limits';
 import { bucketize, listRevenueRecords } from './utils/revenue';
 
 export interface DashboardConfig {
@@ -51,8 +51,12 @@ export function createDashboardApp(config: (env: any) => DashboardConfig) {
       referrer += BigInt(r.referrerShare);
       dealIds.add(r.dealId);
     }
-    const settled24h = await getSettledVolumeLast24h(env, now);
-    const committed24h = await getCommittedVolumeLast24h(env, now, undefined, false);
+    // Settled comes from the records already read above; committed from
+    // the counter that enforces the cap (null = unavailable, not zero).
+    const settled24h = records
+      .filter((r) => r.settledAt >= now - 86400 && r.mode !== 'refund' && !(r.mode === 'dispute' && r.resolution === 'refund'))
+      .reduce((a, r) => a + BigInt(r.amountRaw), 0n);
+    const committed24h = (await getCommittedVolume(env)) ?? settled24h;
     const recent = [...records]
       .sort((a, b) => b.settledAt - a.settledAt || a.dealId.localeCompare(b.dealId))
       .slice(0, 20)

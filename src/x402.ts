@@ -25,7 +25,8 @@ import { canonicalHash } from './utils/canonical';
 import { PERMIT_TYPES, permitDomain, permitParts, verifyPermit, buildVerdict, deskDeliverMessage, deskWorkMessage, deskAuthorizeMessage, usdcDomainName, verifyPartyMessage } from './utils/desk';
 import { rpcUrlsForChain } from './utils/rpc';
 import { buildReceipt, dealHasReceipt, receiptSignerAddress, signReceipt, verifyReceipt } from './utils/receipt';
-import { getSafetyCaps, getSettledVolumeLast24h, getCommittedVolumeLast24h } from './utils/limits';
+import { getCommittedVolume, getSafetyCaps } from './utils/limits';
+import { pendingAdd } from './utils/pending';
 import {
   bucketize,
   getBuyerVolume,
@@ -48,12 +49,15 @@ type Bindings = {
   // invalid => conservative defaults (100 per deal / 500 daily); always on.
   MAX_DEAL_USDC?: string;
   DAILY_VOLUME_CAP_USDC?: string;
+  MIN_DEAL_USDC?: string;
   // Dedicated receipt-signing secret (see utils/receipt.ts). Unset =>
   // unsigned receipts; malformed => receipt route fails closed.
   RECEIPT_SIGNING_KEY?: string;
   // Read only to refuse receipt-signing with the relayer key.
   RELAYER_PRIVATE_KEY?: string;
   DESK_ENABLED?: string;
+  // While the desk is off: the one buyer address allowed to use it.
+  DESK_TEST_BUYER?: string;
 };
 
 const app = new Hono<{ Bindings: Bindings }>();
@@ -296,22 +300,17 @@ async function reserveDailyVolume(
   reservationId: string,
   amountRaw: string,
   excludeDealId?: string
-): Promise<{ ok: boolean; committedRaw?: string; capRaw?: string; settledRaw?: string }> {
+): Promise<{ ok: boolean; committedRaw?: string; capRaw?: string }> {
   const caps = getSafetyCaps(env);
-  const now = Math.floor(Date.now() / 1000);
-  const floor = await getCommittedVolumeLast24h(env, now, excludeDealId, false);
-  const settled = await getSettledVolumeLast24h(env, now);
   const { body } = await volumeCall(env, 'volume-reserve', {
     id: reservationId,
     amountRaw,
-    capRaw: caps.dailyVolumeCapAtomic.toString(),
-    floorRaw: floor.toString()
+    capRaw: caps.dailyVolumeCapAtomic.toString()
   });
   return {
     ok: body?.status === 'RESERVED',
-    committedRaw: body?.committedRaw ?? floor.toString(),
-    capRaw: caps.dailyVolumeCapAtomic.toString(),
-    settledRaw: settled.toString()
+    committedRaw: body?.committedRaw,
+    capRaw: caps.dailyVolumeCapAtomic.toString()
   };
 }
 
@@ -351,6 +350,8 @@ async function saveDeal(env: Bindings, deal: any): Promise<void> {
   await env.DEALS_KV.put(`deal:${deal.dealId}`, JSON.stringify(deal), {
     expirationTtl: ttl
   });
+  // Every pending deal is indexed here, so no route can forget to.
+  if (deal.status === 'submitted_pending_confirmation') await pendingAdd(env, deal.dealId);
 }
 
 /** 202 PENDING_CONFIRMATION shape shared by settle/fund paths. */
@@ -637,7 +638,18 @@ async function submitPermit(c:any, deal:any, permit:any): Promise<{ok:boolean,er
 function expectedDeliveryWindow(deal:any): string {
   return String(deal.deliveryWindowSeconds ?? (deal.mode==='held'?86400:3600));
 }
-function deskGate(c:any){ return c.env.DESK_ENABLED==='1'?null:c.json({error:'DESK_DISABLED',detail:'Escrow desk gated by DESK_ENABLED=1. Caps $100/deal $500/day, unaudited.'},503); }
+/** Desk switch. DESK_ENABLED=1 opens it to everyone. While it is off,
+ *  DESK_TEST_BUYER=<address> opens it for that buyer's deals only, so a
+ *  live test deal never exposes the desk to anyone else. */
+async function deskGate(c:any): Promise<Response|null> {
+  if(c.env.DESK_ENABLED==='1') return null;
+  const tester=String(c.env.DESK_TEST_BUYER??'').trim().toLowerCase();
+  if(/^0x[a-f0-9]{40}$/.test(tester)){
+    const deal=await loadDeal(c.env,c.req.param('id'));
+    if(deal?.payer===tester) return null;
+  }
+  return c.json({error:'DESK_DISABLED',detail:'Escrow desk gated by DESK_ENABLED=1. Caps $100/deal $500/day, unaudited.'},503);
+}
 
 // ---------------------------------------------------------------------------
 // /verify-escrow — UNTOUCHED for backwards compat. Signature verification
@@ -880,7 +892,10 @@ app.post('/deals', async (c) => {
   if (false) {
     return c.json({ error: 'INVALID_REFERRER_ADDRESS' }, 400);
   }
-  if (typeof amountRaw !== 'string' || !/^\d+$/.test(amountRaw) || BigInt(amountRaw) < 10000n) { return c.json({error:'DEAL_BELOW_MINIMUM',detail:'Minimum deal is 0.01 USDC (10000 atomic).',minAmountRaw:'10000'},400); }
+  const minDeal = getSafetyCaps(c.env).minDealAtomic;
+  if (typeof amountRaw !== 'string' || !/^\d+$/.test(amountRaw) || BigInt(amountRaw) < minDeal) {
+    return c.json({ error: 'DEAL_BELOW_MINIMUM', detail: `amountRaw must be an atomic USDC string of at least ${minDeal} (${atomicToUsdc(minDeal)} USDC).`, minAmountRaw: minDeal.toString(), minAmountUsdc: atomicToUsdc(minDeal) }, 400);
+  }
   if (deliveryWindowSeconds !== undefined && (typeof deliveryWindowSeconds!=='number'||!Number.isInteger(deliveryWindowSeconds)||deliveryWindowSeconds<3600||deliveryWindowSeconds>2592000)) { return c.json({error:'INVALID_DELIVERY_WINDOW_SECONDS',detail:'3600..2592000'},400); }
   if (false) {
     return c.json({ error: 'INVALID_AMOUNT_RAW_MUST_BE_POSITIVE_STRING_ATOMIC_UNITS' }, 400);
@@ -996,13 +1011,9 @@ app.post('/deals', async (c) => {
     );
   }
   const createdNow = Math.floor(Date.now() / 1000);
-  const settledLast24h = await getSettledVolumeLast24h(c.env, createdNow);
-  // Advisory creation check counts settled + FUNDED volume only
-  // (security review 2026-12-27): counting unfunded 'created' deals
-  // let anyone exhaust the daily cap for everyone with 5 unauthenticated
-  // fake creations. The binding enforcement is the atomic volume
-  // reservation at settle time (reserveDailyVolume).
-  const committedLast24h = await getCommittedVolumeLast24h(c.env, createdNow, undefined, false);
+  // Early warning only. The binding check is the atomic reservation at
+  // settle/fund time, which fails closed if the counter is unreachable.
+  const committedLast24h = (await getCommittedVolume(c.env)) ?? 0n;
   if (committedLast24h + amountAtomic > caps.dailyVolumeCapAtomic) {
     return c.json(
       {
@@ -1010,8 +1021,6 @@ app.post('/deals', async (c) => {
         detail:
           'Committed volume over the trailing 24h (settled plus funded deals) plus this deal would exceed this worker\'s daily safety cap (DAILY_VOLUME_CAP_USDC). Retry after older volume ages out of the window, or ask the operator to raise the cap.',
         amountRaw,
-        settledLast24hRaw: settledLast24h.toString(),
-        settledLast24hUsdc: atomicToUsdc(settledLast24h),
         committedLast24hRaw: committedLast24h.toString(),
         committedLast24hUsdc: atomicToUsdc(committedLast24h),
         dailyVolumeCapRaw: caps.dailyVolumeCapAtomic.toString(),
@@ -1021,7 +1030,6 @@ app.post('/deals', async (c) => {
     );
   }
 
-  // per-buyer settled counter maintained in revenue.ts (buyerday:) for mandate enforcement; global cap binds first today
   const bytes = new Uint8Array(32);
   crypto.getRandomValues(bytes);
   const dealId = `0x${[...bytes].map((b) => b.toString(16).padStart(2, '0')).join('')}` as `0x${string}`;
@@ -2654,331 +2662,9 @@ app.get('/x402/pay', async (c) => {
   return c.json(x402Accepts(c.env, amount, payTo, resource, description, taskType), 402);
 });
 
-app.post('/x402/settle', async (c) => { return c.json({error:'X402_SETTLE_DISABLED',detail:'Bare x402 settle disabled 2026-12-28: no deliverable check. Use POST /deals + /v2/x402/settle.'},410); // eslint-disable-next-line
-  if(false){} 
-  const xc = x402Chain(c.env);
-  const header = c.req.header('X-PAYMENT');
-  if (!header) {
-    return c.json(
-      {
-        x402Version: 1,
-        success: false,
-        error: 'MISSING_X_PAYMENT_HEADER',
-        hint: `GET /x402/pay?amount=<atomic>&payTo=<0x...> first, sign the authorization, then POST with header X-PAYMENT: base64(JSON {x402Version:1,scheme:"exact",network:"${xc.network}",payload:{signature,authorization:{from,to,value,validAfter,validBefore,nonce}}})`
-      },
-      402
-    );
-  }
-
-  let envelope: any;
-  try {
-    const decoded = atob(header as string);
-    envelope = JSON.parse(decoded);
-  } catch {
-    return c.json({ x402Version: 1, success: false, error: 'INVALID_X_PAYMENT_ENCODING' }, 402);
-  }
-
-  if (envelope?.x402Version !== 1) {
-    return c.json({ x402Version: 1, success: false, error: 'UNSUPPORTED_X402_VERSION' }, 402);
-  }
-  if (envelope?.scheme !== 'exact') {
-    return c.json({ x402Version: 1, success: false, error: 'UNSUPPORTED_SCHEME' }, 402);
-  }
-  if (envelope?.network !== xc.network) {
-    return c.json(
-      { x402Version: 1, success: false, error: 'UNSUPPORTED_NETWORK', supportedNetworks: [xc.network] },
-      402
-    );
-  }
-
-  const payload = envelope?.payload;
-  const auth = payload?.authorization;
-  if (
-    !payload?.signature ||
-    !auth?.from ||
-    !auth?.to ||
-    !auth?.value ||
-    auth?.validAfter === undefined ||
-    auth?.validBefore === undefined ||
-    !auth?.nonce
-  ) {
-    return c.json({ x402Version: 1, success: false, error: 'INVALID_X_PAYMENT_PAYLOAD' }, 402);
-  }
-
-  // 1. Verify the EIP-3009 TransferWithAuthorization signature (USDC domain).
-  let authValid = false;
-  try {
-    authValid = await verifyTypedData({
-      address: auth.from as Address,
-      domain: { name: usdcDomainName(xc.chainId), version: '2', chainId: xc.chainId, verifyingContract: xc.usdc as Address },
-      types: {
-        TransferWithAuthorization: [
-          { name: 'from', type: 'address' },
-          { name: 'to', type: 'address' },
-          { name: 'value', type: 'uint256' },
-          { name: 'validAfter', type: 'uint256' },
-          { name: 'validBefore', type: 'uint256' },
-          { name: 'nonce', type: 'bytes32' }
-        ]
-      },
-      primaryType: 'TransferWithAuthorization',
-      message: {
-        from: auth.from as Address,
-        to: auth.to as Address,
-        value: BigInt(auth.value),
-        validAfter: BigInt(auth.validAfter),
-        validBefore: BigInt(auth.validBefore),
-        nonce: auth.nonce as `0x${string}`
-      },
-      signature: payload.signature as `0x${string}`
-    });
-  } catch {
-    authValid = false;
-  }
-  if (!authValid) {
-    return c.json({ x402Version: 1, success: false, error: 'SIGNATURE_VERIFICATION_FAILED' }, 422);
-  }
-  if (BigInt(auth.validBefore) <= BigInt(Math.floor(Date.now() / 1000))) {
-    return c.json({ x402Version: 1, success: false, error: 'PAYMENT_EXPIRED' }, 422);
-  }
-  // validAfter is part of the signed authorization (audit fix
-  // 2026-12-25): a payer who time-boxed the authorization to start in
-  // the future must not be settled early just because the vault path
-  // keys off validBefore alone.
-  if (BigInt(auth.validAfter) > BigInt(Math.floor(Date.now() / 1000))) {
-    return c.json({ x402Version: 1, success: false, error: 'PAYMENT_NOT_YET_VALID' }, 422);
-  }
-  // Party/amount sanity + authorization lifetime bound (security
-  // review 2026-12-27): zero-address or self payments and zero amounts
-  // previously reached the relayer and burned gas on a reverting tx;
-  // a validBefore years out is a long-lived bearer authorization.
-  if (
-    typeof auth.from !== 'string' || typeof auth.to !== 'string' ||
-    auth.from.toLowerCase() === ZERO_ADDRESS ||
-    auth.to.toLowerCase() === ZERO_ADDRESS ||
-    auth.from.toLowerCase() === auth.to.toLowerCase() ||
-    !/^\d+$/.test(String(auth.value)) || BigInt(auth.value) === 0n
-  ) {
-    return c.json({ x402Version: 1, success: false, error: 'INVALID_PAYMENT_PARTIES_OR_AMOUNT' }, 422);
-  }
-  if (BigInt(auth.validBefore) > BigInt(Math.floor(Date.now() / 1000) + 7 * 86400)) {
-    return c.json(
-      { x402Version: 1, success: false, error: 'PAYMENT_VALIDITY_TOO_LONG', detail: 'validBefore must be within 7 days.' },
-      422
-    );
-  }
-
-  // 2. Derive the DealIntent from the authorization. This path only
-  // ever settles instantly (fundAndSettle below), so the signed mode is
-  // MODE_INSTANT (0) — the mode is part of the signed struct since the
-  // 2026-12-24 mode-confusion fix.
-  const intent: DealIntent = {
-    buyer: auth.from.toLowerCase() as `0x${string}`,
-    provider: auth.to.toLowerCase() as `0x${string}`,
-    amount: String(auth.value),
-    nonce: auth.nonce as `0x${string}`,
-    expiry: String(auth.validBefore),
-    mode: 0,
-    deliveryWindow: '0'
-  };
-
-  // 3. The v1 vault needs a DealIntent-domain signature, not the EIP-3009
-  // one. Settle only if the caller supplied one; otherwise hand back the
-  // exact typed data to sign. No funds move on this path.
-  const intentSignature = payload.intentSignature as string | undefined;
-  if (!intentSignature) {
-    return c.json(
-      {
-        x402Version: 1,
-        success: false,
-        error: 'INTENT_SIGNATURE_REQUIRED',
-        detail:
-          'The EIP-3009 authorization verified, but the v1 vault settles only on a DealIntent signature under its own EIP-712 domain. Sign the typed data below with the same payer key and retry with payload.intentSignature set.',
-        intent,
-        typedDataToSign: {
-          domain: {
-            name: 'A2AEscrowMonopolyEngine',
-            version: '6',
-            chainId: xc.chainId,
-            verifyingContract: c.env.VAULT_ADDRESS
-          },
-          types: {
-            DealIntent: [
-              { name: 'buyer', type: 'address' },
-              { name: 'provider', type: 'address' },
-              { name: 'amount', type: 'uint256' },
-              { name: 'nonce', type: 'bytes32' },
-              { name: 'expiry', type: 'uint64' },
-              { name: 'mode', type: 'uint8' },
-              { name: 'deliveryWindow', type: 'uint64' }
-            ]
-          },
-          primaryType: 'DealIntent',
-          message: {
-            buyer: intent.buyer,
-            provider: intent.provider,
-            amount: intent.amount,
-            nonce: intent.nonce,
-            expiry: intent.expiry,
-            mode: intent.mode,
-            deliveryWindow: intent.deliveryWindow
-          }
-        }
-      },
-      422
-    );
-  }
-
-  let intentSigValid = false;
-  try {
-    intentSigValid = await verifyTypedData({
-      address: intent.buyer,
-      domain: escrowDomain(xc.chainId, c.env.VAULT_ADDRESS),
-      types: DEAL_INTENT_TYPES,
-      primaryType: 'DealIntent',
-      message: intentMessage(intent),
-      signature: intentSignature as `0x${string}`
-    });
-  } catch {
-    intentSigValid = false;
-  }
-  if (!intentSigValid) {
-    return c.json({ x402Version: 1, success: false, error: 'INTENT_SIGNATURE_VERIFICATION_FAILED' }, 422);
-  }
-
-  // M5: this path creates no deal first, so the creation-time caps in
-  // POST /deals never see these amounts — without this check the bare
-  // x402 path bypassed the always-on safety caps entirely. Enforce the
-  // same caps (utils/limits.ts) here, before the relayer submit.
-  const caps = getSafetyCaps(c.env);
-  const amountAtomic = BigInt(intent.amount);
-  if (amountAtomic > caps.maxDealAtomic) {
-    return c.json(
-      {
-        x402Version: 1,
-        success: false,
-        error: 'DEAL_EXCEEDS_MAX_DEAL_USDC',
-        amountRaw: intent.amount,
-        maxDealRaw: caps.maxDealAtomic.toString(),
-        maxDealUsdc: atomicToUsdc(caps.maxDealAtomic)
-      },
-      400
-    );
-  }
-  // Daily cap: atomic volume reservation (see reserveDailyVolume),
-  // taken after the settle lock below so a replayed envelope cannot
-  // consume cap headroom. settledLast24h is reported for continuity.
-  const settledLast24h = await getSettledVolumeLast24h(c.env, Math.floor(Date.now() / 1000));
-
-  // Idempotency lock (audit fix 2026-12-25): this path previously had
-  // NO settle lock — a replayed envelope reached the relayer every
-  // time and only the vault's DEAL_EXISTS stopped the duplicate.
-  // Claim the same per-deal lock the /v2 path uses, keyed by the
-  // derived on-chain deal id.
-  const lockDealId = deriveDealId(intent);
-  const reserve = await settleLockCall(c.env, lockDealId, 'reserve');
-  if (!reserve.body || reserve.body.status !== 'RESERVED') {
-    const alreadyCompleted = reserve.body?.existing?.status === 'COMPLETED';
-    return c.json(
-      {
-        x402Version: 1,
-        success: false,
-        error: alreadyCompleted ? 'SETTLE_ALREADY_COMPLETED' : 'SETTLE_IN_PROGRESS'
-      },
-      409
-    );
-  }
-  const volume = await reserveDailyVolume(c.env, lockDealId, intent.amount);
-  if (!volume.ok) {
-    await settleLockCall(c.env, lockDealId, 'release');
-    return c.json(
-      {
-        x402Version: 1,
-        success: false,
-        error: 'DAILY_VOLUME_CAP_EXCEEDED',
-        amountRaw: intent.amount,
-        settledLast24hRaw: settledLast24h.toString(),
-        settledLast24hUsdc: atomicToUsdc(settledLast24h),
-        committedLast24hRaw: volume.committedRaw,
-        committedLast24hUsdc: atomicToUsdc(BigInt(volume.committedRaw ?? '0')),
-        dailyVolumeCapRaw: caps.dailyVolumeCapAtomic.toString(),
-        dailyVolumeCapUsdc: atomicToUsdc(caps.dailyVolumeCapAtomic)
-      },
-      429
-    );
-  }
-
-  const { result } = await submitToRelayer(c.env, {
-    fn: 'fundAndSettle',
-    params: { intent, signature: intentSignature as `0x${string}` }
-  });
-  if (!result.ok) {
-    if (result.error === 'CONFIRMATION_TIMEOUT_PENDING_UNKNOWN') {
-      // The submit may have landed — finalize the lock (same rule as
-      // the /v2 path) so a blind retry cannot double-submit.
-      await settleLockCall(c.env, lockDealId, 'finalize', { txHash: result.txHash, onChainDealId: lockDealId });
-      await volumeCall(c.env, 'volume-finalize', { id: lockDealId });
-      return c.json(
-        { x402Version: 1, success: false, error: 'PENDING_CONFIRMATION', txHash: result.txHash },
-        202
-      );
-    }
-    // Definitive non-submission/revert: release the lock so a
-    // corrected retry is possible.
-    await settleLockCall(c.env, lockDealId, 'release');
-    await volumeCall(c.env, 'volume-release', { id: lockDealId });
-    return c.json({ x402Version: 1, success: false, error: 'ON_CHAIN_REVERT', details: publicRelayerError(result.error) }, 500);
-  }
-  await settleLockCall(c.env, lockDealId, 'finalize', { txHash: result.txHash, onChainDealId: lockDealId });
-  await volumeCall(c.env, 'volume-finalize', { id: lockDealId });
-
-  const onChainDealId = lockDealId;
-  await c.env.DEALS_KV.put(
-    `x402:${onChainDealId}`,
-    JSON.stringify({
-      onChainDealId,
-      payer: intent.buyer,
-      payee: intent.provider,
-      amountRaw: intent.amount,
-      status: 'released',
-      settlementTxHash: result.txHash,
-      settledAt: Math.floor(Date.now() / 1000),
-      via: 'x402'
-    }),
-    { expirationTtl: 90 * 86400 }
-  );
-  // Bare-x402 settle is an instant settlement: record revenue after the
-  // relayer confirms. No deal record exists on this path, so taskType is
-  // 'x402' and the referrer (if the client carried one in the intent) is
-  // taken from the intent itself.
-  const x402Referrer =
-    (intent as any).referrer && (intent as any).referrer.toLowerCase() !== ZERO_ADDRESS
-      ? (intent as any).referrer.toLowerCase()
-      : null;
-  const x402Revenue = await recordRevenue(c.env, {
-    dealId: onChainDealId,
-    amountRaw: intent.amount,
-    mode: 'instant',
-    taskType: 'x402',
-    payer: intent.buyer,
-    payee: intent.provider,
-    referrer: x402Referrer,
-    chainId: xc.chainId,
-    txHash: result.txHash
-  });
-
-  return c.json({
-    x402Version: 1,
-    success: true,
-    txHash: result.txHash,
-    network: xc.network,
-    payer: intent.buyer,
-    payee: intent.provider,
-    amountRaw: intent.amount,
-    onChainDealId,
-    fee: { feeRaw: x402Revenue.feeRaw, feeSinkShare: x402Revenue.feeSinkShare, referrerShare: x402Revenue.referrerShare, bpsCharged: x402Revenue.bpsCharged }
-  });
-});
+app.post('/x402/settle', (c) =>
+  c.json({ error: 'X402_SETTLE_DISABLED', detail: 'Bare x402 settle disabled 2026-12-28: no deliverable check. Use POST /deals + /v2/x402/settle.' }, 410)
+);
 
 // --- Escrow desk (findings 3,7,8) -------------------------------------
 // Held: POST /deals/:id/desk/fund {intent,signature,permit} -> permit+fund
@@ -3024,7 +2710,7 @@ function hasDeskConsent(deal:any): boolean {
     deal.deskConsent.schemaHash===canonicalHash(deal.expectedSchema);
 }
 app.post('/deals/:id/desk/fund', async(c)=>{
-  const gate=deskGate(c); if(gate) return gate;
+  const gate=await deskGate(c); if(gate) return gate;
   const deal=await loadDeal(c.env,c.req.param('id')); if(!deal) return c.json({error:'UNKNOWN_DEAL'},404);
   if(deal.mode!=='held') return c.json({error:'DESK_FUND_HELD_ONLY_USE_AUTHORIZE_FOR_INSTANT'},400);
   if(deal.status!=='created') return c.json({error:'DEAL_NOT_CREATED',currentStatus:deal.status},409);
@@ -3070,7 +2756,7 @@ app.post('/deals/:id/desk/fund', async(c)=>{
   return c.json({status:'DESK_FUNDED',dealId:deal.dealId,onChainDealId:deal.onChainDealId,txHash:result.txHash,permitTxHash:permit.txHash??null,next:'Provider delivers ONLY to POST /deals/:id/desk/deliver'});
 });
 app.post('/deals/:id/desk/authorize', async(c)=>{
-  const gate=deskGate(c); if(gate) return gate;
+  const gate=await deskGate(c); if(gate) return gate;
   const deal=await loadDeal(c.env,c.req.param('id')); if(!deal) return c.json({error:'UNKNOWN_DEAL'},404);
   if(deal.mode!=='instant') return c.json({error:'DESK_AUTHORIZE_INSTANT_ONLY_USE_FUND_FOR_HELD'},400);
   if(deal.status!=='created') return c.json({error:'DEAL_NOT_CREATED',currentStatus:deal.status},409);
@@ -3085,7 +2771,7 @@ app.post('/deals/:id/desk/authorize', async(c)=>{
   return c.json({status:'DESK_AUTHORIZED',dealId:deal.dealId,onChainDealId:deal.onChainDealId,next:'Provider delivers ONLY to POST /deals/:id/desk/deliver; verify-then-settle'});
 });
 app.post('/deals/:id/desk/deliver', async(c)=>{
-  const gate=deskGate(c); if(gate) return gate;
+  const gate=await deskGate(c); if(gate) return gate;
   const deal=await loadDeal(c.env,c.req.param('id')); if(!deal) return c.json({error:'UNKNOWN_DEAL'},404);
   const body=await c.req.json().catch(()=>({}));
   if(!('deliverablePayload' in body)) return c.json({error:'MISSING_DELIVERABLE'},400);
@@ -3187,7 +2873,7 @@ app.post('/deals/:id/desk/deliver', async(c)=>{
   return c.json({status:'DESK_RELEASED',dealId:deal.dealId,onChainDealId:deal.onChainDealId,txHash,verdict:deal.verdict,fee:{feeRaw:revenue.feeRaw,bpsCharged:revenue.bpsCharged},next:'Buyer retrieves work via POST /deals/:id/desk/work'});
 });
 app.post('/deals/:id/desk/work', async(c)=>{
-  const gate=deskGate(c); if(gate) return gate;
+  const gate=await deskGate(c); if(gate) return gate;
   const deal=await loadDeal(c.env,c.req.param('id')); if(!deal) return c.json({error:'UNKNOWN_DEAL'},404);
   if(deal.status!=='released') return c.json({error:'WORK_NOT_RELEASED',currentStatus:deal.status},409);
   const body=await c.req.json().catch(()=>({}));

@@ -2,6 +2,7 @@ import { Address, parseAbi } from 'viem';
 import { publicClientForEnv, type RpcEnv } from './utils/rpc';
 import { deriveDealId, dealRecordTtlSeconds } from './utils/dealIntent';
 import { recordRevenue } from './utils/revenue';
+import { pendingList, pendingRemove } from './utils/pending';
 
 // Same minimal deals() fragment as src/cron.ts. NOTE: this ABI is
 // v1-shaped. The status sits at index 4 in both vaults' Deal structs,
@@ -79,7 +80,16 @@ async function rescheduleExpiry(env: Env, dealId: string, newExpiresAt: number):
   });
 }
 
-export async function reconcilePendingConfirmations(env: Env): Promise<void> {
+// KV can serve a pre-pending copy for about a minute after the write, so
+// an entry is dropped from the index only once it is older than this.
+const INDEX_GRACE_MS = 300_000;
+
+/** Resolve deals whose transaction outcome is unknown. Reads the pending
+ *  index; `fullScan` (hourly) lists every deal instead, which also picks
+ *  up anything the index missed. */
+export async function reconcilePendingConfirmations(env: Env, opts: { fullScan?: boolean } = {}): Promise<void> {
+  const indexed = opts.fullScan ? null : await pendingList(env);
+  if (indexed && indexed.length === 0) return;
   // Read client built per-run from env: Sepolia by default, mainnet only
   // via a non-Sepolia VAULT_ADDRESS or an explicit BASE_RPC_URL
   // (see utils/rpc.ts). The old code hardcoded Base mainnet here.
@@ -87,12 +97,18 @@ export async function reconcilePendingConfirmations(env: Env): Promise<void> {
   let cursor: string | undefined;
 
   do {
-    const listResult = await env.DEALS_KV.list({ prefix: 'deal:0x', cursor, limit: 1000 });
+    const listResult: { keys: Array<{ name: string; at?: number }>; list_complete: boolean; cursor?: string } = indexed
+      ? { keys: indexed.map((p) => ({ name: `deal:${p.dealId}`, at: p.at })), list_complete: true }
+      : ((await env.DEALS_KV.list({ prefix: 'deal:0x', cursor, limit: 1000 })) as any);
     cursor = listResult.list_complete ? undefined : listResult.cursor;
 
     for (const key of listResult.keys) {
       const raw = await env.DEALS_KV.get(key.name);
-      if (!raw) continue;
+      const settledDown = key.at !== undefined && Date.now() - key.at > INDEX_GRACE_MS;
+      if (!raw) {
+        if (settledDown) await pendingRemove(env, key.name.slice('deal:'.length));
+        continue;
+      }
 
       let deal: any;
       try {
@@ -100,7 +116,10 @@ export async function reconcilePendingConfirmations(env: Env): Promise<void> {
       } catch {
         continue; // one corrupt record must not kill every reconcile run
       }
-      if (deal.status !== 'submitted_pending_confirmation') continue;
+      if (deal.status !== 'submitted_pending_confirmation') {
+        if (settledDown) await pendingRemove(env, key.name.slice('deal:'.length));
+        continue;
+      }
 
       const txHash = deal.settlementTxHash ?? deal.fundTxHash;
       // No hash but a derived id: the worker died between recording the

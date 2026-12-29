@@ -5,6 +5,7 @@
 //   'settle:<dealId>'   per-deal settle lock (reserve/finalize/release/reset)
 //   'daily-volume:v1'   atomic daily-volume reservations (volume-*)
 //   'admin-throttle'    atomic admin failed-attempt gate (admin-*)
+//   'pending:v1'        deals with an unresolved transaction (pending-*)
 //
 // SECURITY REVIEW 2026-12-27 additions:
 // - Daily-volume reservations: the $500/day cap was previously checked
@@ -91,6 +92,7 @@ export class IdempotencyDO implements DurableObject {
       }
       return earliest === Infinity ? null : earliest;
     }
+    if (key.startsWith('pending:')) return null; // removed by reconcile only
     if (key.startsWith('adminfail:')) {
       return typeof value?.windowStart === 'number'
         ? value.windowStart + ADMIN_WINDOW_MS
@@ -192,6 +194,20 @@ export class IdempotencyDO implements DurableObject {
       return this.json({ status: 'RESET' });
     }
 
+    // --- Unresolved-transaction index (instance 'pending:v1') -----------
+    if (action === 'pending-add' || action === 'pending-remove') {
+      if (typeof body?.dealId !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(body.dealId)) {
+        return this.json({ status: 'BAD_REQUEST' }, 400);
+      }
+      if (action === 'pending-add') await this.state.storage.put(`pending:${body.dealId}`, { at: Date.now() });
+      else await this.state.storage.delete(`pending:${body.dealId}`);
+      return this.json({ status: 'OK' });
+    }
+    if (action === 'pending-list') {
+      const all = await this.state.storage.list<{ at: number }>({ prefix: 'pending:' });
+      return this.json({ status: 'OK', pending: [...all].map(([k, v]) => ({ dealId: k.slice('pending:'.length), at: v.at })) });
+    }
+
     // --- Daily-volume reservations (instance 'daily-volume:v1') ---------
     if (action.startsWith('volume-')) {
       const nowSec = Math.floor(Date.now() / 1000);
@@ -205,6 +221,9 @@ export class IdempotencyDO implements DurableObject {
       const total = () =>
         Object.values(entries).reduce((acc, e) => acc + BigInt(e.amountRaw), 0n);
 
+      if (action === 'volume-status') {
+        return this.json({ status: 'OK', committedRaw: total().toString() });
+      }
       if (action === 'volume-reserve') {
         const { id, amountRaw, capRaw, floorRaw } = body;
         if (
