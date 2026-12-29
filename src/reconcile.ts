@@ -51,6 +51,21 @@ async function clearSettleLockAndVolume(env: Env, dealId: string): Promise<void>
   }
 }
 
+/** Reopen provider delivery after a release that never landed. */
+async function clearDeskDeliverLock(env: Env, dealId: string): Promise<void> {
+  if (!env.IDEMPOTENCY_DO) return;
+  try {
+    const stub = env.IDEMPOTENCY_DO.get(env.IDEMPOTENCY_DO.idFromName(`desk-deliver:${dealId}`));
+    await stub.fetch('https://idempotency.internal/reset', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ key: dealId })
+    });
+  } catch {
+    /* TTL is the backstop */
+  }
+}
+
 const PENDING_DROP_THRESHOLD_SECONDS = 600;
 const RETRY_EXPIRY_EXTENSION_SECONDS = 600;
 
@@ -88,12 +103,15 @@ export async function reconcilePendingConfirmations(env: Env): Promise<void> {
       if (deal.status !== 'submitted_pending_confirmation') continue;
 
       const txHash = deal.settlementTxHash ?? deal.fundTxHash;
-      if (!txHash) continue;
+      // No hash but a derived id: the worker died between recording the
+      // attempt and recording its result (E4). The vault decides.
+      if (!txHash && !deal.onChainDealId) continue;
 
       const now = Math.floor(Date.now() / 1000);
       const originalExpiresAt = deal.createdAt + deal.expirySeconds;
 
       try {
+        if (!txHash) throw new Error('transaction hash was never recorded: could not be found');
         const receipt = await publicClient.getTransactionReceipt({ hash: txHash as `0x${string}` });
 
         if (receipt.status === 'success') {
@@ -242,7 +260,15 @@ export async function reconcilePendingConfirmations(env: Env): Promise<void> {
           if (onChainStatus !== 0) {
             const resolvedToFunded = !!deal.fundTxHash && !deal.settlementTxHash;
             deal.status =
-              onChainStatus === 3 ? 'refunded' : resolvedToFunded ? 'funded' : 'released';
+              onChainStatus === 3 ? 'refunded' : onChainStatus === 1 || resolvedToFunded ? 'funded' : 'released';
+            if (onChainStatus === 1 && deal.settlementTxHash) {
+              // E5: HELD means the release never landed. Calling this
+              // "released" handed the buyer the work without payment.
+              deal.lastDroppedTxHash = deal.settlementTxHash;
+              delete deal.settlementTxHash;
+              delete deal.releaseTxHash;
+              await clearDeskDeliverLock(env, deal.dealId);
+            }
             deal.reconciledAt = now;
             deal.reconciledFromChain = true;
             if (!resolvedToFunded && onChainStatus === 2) {

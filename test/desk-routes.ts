@@ -5,7 +5,7 @@ import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 import app from '../src/index';
 import { IdempotencyDO } from '../src/IdempotencyDO';
 import { canonicalHash } from '../src/utils/canonical';
-import { deskDeliverMessage, deskWorkMessage } from '../src/utils/desk';
+import { deskAuthorizeMessage, deskDeliverMessage, deskWorkMessage } from '../src/utils/desk';
 
 const kv = new Map<string, string>();
 let kvPutFails: (key: string) => boolean = () => false;
@@ -59,7 +59,8 @@ const signed = async (d: any, over: any = {}) => {
   const intent = { ...d.sign.dealIntent.message, ...over };
   return { intent, signature: await buyer.signTypedData({ ...d.sign.dealIntent, message: intent } as any) };
 };
-const fund = async (d: any, over?: any) => call('POST', `/deals/${d.dealId}/desk/fund`, await signed(d, over));
+const consent = async (d: any) => ({ deskAuthorization: await buyer.signMessage({ message: deskAuthorizeMessage(d.dealId, canonicalHash(SCHEMA)) }) });
+const fund = async (d: any, over?: any) => call('POST', `/deals/${d.dealId}/desk/fund`, { ...(await signed(d, over)), ...(await consent(d)) });
 const deliver = async (id: string, w: unknown) =>
   call('POST', `/deals/${id}/desk/deliver`, { deliverablePayload: w, providerSignature: await provider.signMessage({ message: deskDeliverMessage(id, canonicalHash(w as any)) }) });
 const collect = async (id: string) =>

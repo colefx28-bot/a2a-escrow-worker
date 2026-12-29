@@ -1103,7 +1103,7 @@ app.post('/deals', async (c) => {
     ...(referrerNorm !== undefined ? { referrer: referrerNorm.toLowerCase() } : {}),
     ...(requestedMode !== undefined ? { modeRequested: requestedMode } : {}),
     deliveryWindowSeconds: deliveryWindowSeconds ?? (mode==='held'?86400:3600),
-    sign:{dealIntent:{domain:escrowDomain(chainIdForVault(c.env),c.env.VAULT_ADDRESS),types:DEAL_INTENT_TYPES,primaryType:'DealIntent',message:{buyer:payer.toLowerCase(),provider:payee.toLowerCase(),amount:amountRaw,nonce:dealId,expiry:String(expiresAt),mode:mode==='held'?1:0,deliveryWindow:String(deliveryWindowSeconds ?? (mode==='held'?86400:3600))}},permit:{required:false,gasless:true,domain:permitDomain(chainIdForVault(c.env),x402Chain(c.env).usdc),types:PERMIT_TYPES,primaryType:'Permit',message:{owner:payer.toLowerCase(),spender:String(c.env.VAULT_ADDRESS).toLowerCase(),value:amountRaw,nonce:'<fetch USDC.nonces(buyer) at signing>',deadline:String(expiresAt)},note:'EIP-2612 permit: sign and send ONLY to Paylane with DealIntent (desk). Relayer submits permit() then fund/fundAndSettle; buyer needs no ETH/approve. Exact amount, spender=vault.'}}
+    sign:{deskAuthorization:{method:'personal_sign',message:deskAuthorizeMessage(dealId,canonicalHash(expectedSchema)),note:'Buyer signs this and sends it as deskAuthorization to desk/fund (held) or desk/authorize (instant). It lets Paylane pay the provider once work passes this exact schema.'},dealIntent:{domain:escrowDomain(chainIdForVault(c.env),c.env.VAULT_ADDRESS),types:DEAL_INTENT_TYPES,primaryType:'DealIntent',message:{buyer:payer.toLowerCase(),provider:payee.toLowerCase(),amount:amountRaw,nonce:dealId,expiry:String(expiresAt),mode:mode==='held'?1:0,deliveryWindow:String(deliveryWindowSeconds ?? (mode==='held'?86400:3600))}},permit:{required:false,gasless:true,domain:permitDomain(chainIdForVault(c.env),x402Chain(c.env).usdc),types:PERMIT_TYPES,primaryType:'Permit',message:{owner:payer.toLowerCase(),spender:String(c.env.VAULT_ADDRESS).toLowerCase(),value:amountRaw,nonce:'<fetch USDC.nonces(buyer) at signing>',deadline:String(expiresAt)},note:'EIP-2612 permit: sign and send ONLY to Paylane with DealIntent (desk). Relayer submits permit() then fund/fundAndSettle; buyer needs no ETH/approve. Exact amount, spender=vault.'}}
   });
 });
 
@@ -3006,21 +3006,21 @@ async function checkDeskIntent(c:any, deal:any, intent:any, signature:any){
  *  signed DealIntent to a desk route (fund/authorize). It binds the
  *  deal id + schema hash at that moment. A deal funded outside the
  *  desk (e.g. /v2/x402/settle) has no consent record and the desk
- *  must never release it without the buyer. An explicit buyer
- *  personal_sign over deskAuthorizeMessage(dealId, schemaHash) may
- *  also be sent as body.deskAuthorization; when present it must
- *  verify. deal.desk alone is NOT consent. */
+ *  must never release it without the buyer. body.deskAuthorization, the
+ *  buyer's personal_sign over deskAuthorizeMessage(dealId, schemaHash),
+ *  is REQUIRED (E1): the DealIntent covers neither the desk nor the
+ *  schema, so whoever holds one could otherwise consent for the buyer,
+ *  or spend it on a look-alike deal with weaker rules. */
 async function recordDeskConsent(c:any, deal:any, body:any, via:string): Promise<{error?:string,status?:number}> {
   const schemaHash=canonicalHash(deal.expectedSchema);
-  if(body?.deskAuthorization!==undefined){
-    if(!(await verifyPartyMessage(deal.payer,deskAuthorizeMessage(deal.dealId,schemaHash),body.deskAuthorization)))
-      return {error:'DESK_AUTHORIZATION_INVALID',status:401};
-  }
-  deal.deskConsent={dealId:deal.dealId,schemaHash,via,authorizedAt:Math.floor(Date.now()/1000),explicit:body?.deskAuthorization!==undefined};
+  if(body?.deskAuthorization===undefined) return {error:'DESK_AUTHORIZATION_REQUIRED',status:401};
+  if(!(await verifyPartyMessage(deal.payer,deskAuthorizeMessage(deal.dealId,schemaHash),body.deskAuthorization)))
+    return {error:'DESK_AUTHORIZATION_INVALID',status:401};
+  deal.deskConsent={dealId:deal.dealId,schemaHash,via,authorizedAt:Math.floor(Date.now()/1000),explicit:true};
   return {};
 }
 function hasDeskConsent(deal:any): boolean {
-  return !!deal.deskConsent && deal.deskConsent.dealId===deal.dealId &&
+  return !!deal.deskConsent && deal.deskConsent.explicit===true && deal.deskConsent.dealId===deal.dealId &&
     deal.deskConsent.schemaHash===canonicalHash(deal.expectedSchema);
 }
 app.post('/deals/:id/desk/fund', async(c)=>{
@@ -3041,6 +3041,13 @@ app.post('/deals/:id/desk/fund', async(c)=>{
   const permit=await submitPermit(c,deal,body.permit);
   if(!permit.ok){ await settleLockCall(c.env,deal.dealId,'release'); await volumeCall(c.env,'volume-release',{id:deal.dealId}); return c.json({error:permit.error},422); }
   deal.intent=chk.typed; deal.onChainDealId=deriveDealId(chk.typed); deal.deliveryWindow=chk.typed.deliveryWindow; deal.desk=true;
+  // E4: record the attempt BEFORE money moves. If this write fails,
+  // nothing is funded; if a later one fails, reconcile reads the vault.
+  deal.status='submitted_pending_confirmation'; deal.pendingSince=Math.floor(Date.now()/1000);
+  try{ await saveDeal(c.env,deal); }catch{
+    await settleLockCall(c.env,deal.dealId,'release'); await volumeCall(c.env,'volume-release',{id:deal.dealId});
+    return c.json({error:'DEAL_STORAGE_FAILED',detail:'Deal could not be recorded; nothing was funded. Retry.'},503);
+  }
   const {result}=await submitToRelayer(c.env,{fn:'fund',params:{intent:chk.typed,signature:body.signature}});
   if(!result.ok){
     if(result.error==='CONFIRMATION_TIMEOUT_PENDING_UNKNOWN'){
@@ -3052,6 +3059,8 @@ app.post('/deals/:id/desk/fund', async(c)=>{
       deal.fundTxHash=result.txHash; deal.permitTxHash=permit.txHash??null; await saveDeal(c.env,deal);
       return pendingConfirmation(c,deal,result.txHash);
     }
+    // Definitive: nothing was funded, so undo the pending marker first.
+    deal.status='created'; delete deal.pendingSince; await saveDeal(c.env,deal);
     await settleLockCall(c.env,deal.dealId,'release'); await volumeCall(c.env,'volume-release',{id:deal.dealId});
     return c.json({error:'ON_CHAIN_REVERT',details:publicRelayerError(result.error)},500);
   }
@@ -3092,13 +3101,21 @@ app.post('/deals/:id/desk/deliver', async(c)=>{
     return c.json({error:'DEAL_NOT_DELIVERABLE',currentStatus:deal.status},409);
   if(!hasDeskConsent(deal))
     return c.json({error:'DESK_CONSENT_REQUIRED',detail:'No buyer desk authorization on record for this deal/schema. Deals funded outside the desk release only with the buyer ReleaseApproval (POST /deals/:id/release).'},403);
+  // E2/E3: one delivery at a time, locked before anything is saved.
+  // KV can serve a stale "funded" for ~60s after payment and a second
+  // delivery can arrive mid-payment; without this either one could
+  // replace the stored work or reopen a paid deal.
+  const deliverLock=await settleLockCall(c.env,deal.dealId,'reserve',undefined,'desk-deliver');
+  if(!deliverLock.body||deliverLock.body.status!=='RESERVED')
+    return c.json({error:deliverLock.body?.existing?.status==='COMPLETED'?'DESK_DELIVER_ALREADY_COMPLETED':'DESK_DELIVER_IN_PROGRESS'},409);
+  const unlockDelivery=()=>settleLockCall(c.env,deal.dealId,'release',undefined,'desk-deliver');
   const schemaErrs=deliverableErrors(deal.expectedSchema,body.deliverablePayload)??[];
   const semErrs=semanticErrors((deal.expectedSchema as any)?.['x-paylane-semantic'],body.deliverablePayload);
   const errors=[...schemaErrs,...semErrs];
   if(errors.length){
     deal.deliverableHash=hash;
     deal.verdict=await buildVerdict(deal,'fail',c.env.RECEIPT_SIGNING_KEY,c.env.RELAYER_PRIVATE_KEY);
-    await saveDeal(c.env,deal);
+    await saveDeal(c.env,deal); await unlockDelivery();
     return c.json({status:'DESK_VERIFY_FAILED',errors,verdict:deal.verdict,note:'Work withheld. Provider may retry within window.'},422);
   }
   // D2: store the work BEFORE paying. If storage fails, nobody is
@@ -3107,18 +3124,16 @@ app.post('/deals/:id/desk/deliver', async(c)=>{
   try{
     await c.env.DEALS_KV.put(`deskwork:${deal.dealId}`,JSON.stringify(body.deliverablePayload),{expirationTtl:90*86400});
   }catch{
+    await unlockDelivery();
     return c.json({error:'WORK_STORAGE_FAILED',detail:'Deliverable could not be stored; no payment submitted. Retry delivery.'},503);
   }
   deal.deliverableHash=hash;
   deal.verdict=await buildVerdict(deal,'pass',c.env.RECEIPT_SIGNING_KEY,c.env.RELAYER_PRIVATE_KEY);
-  // Pay: held release (desk-deliver lock; settle lock was finalized
-  // at fund) or instant verify-then-settle (settle lock, taken
+  // Pay: held release (settle lock was finalized at fund) or
+  // instant verify-then-settle (settle lock as well, taken
   // before the permit — same D3 ordering as desk/fund).
   let txHash:string|undefined;
   if(deal.mode==='held'){
-    const reserve=await settleLockCall(c.env,deal.dealId,'reserve',undefined,'desk-deliver');
-    if(!reserve.body||reserve.body.status!=='RESERVED')
-      return c.json({error:reserve.body?.existing?.status==='COMPLETED'?'DESK_DELIVER_ALREADY_COMPLETED':'DESK_DELIVER_IN_PROGRESS'},409);
     const {result}=await submitToRelayer(c.env,{fn:'release',params:{dealId:deal.onChainDealId}});
     if(!result.ok){
       if(result.error==='CONFIRMATION_TIMEOUT_PENDING_UNKNOWN'){
@@ -3134,19 +3149,22 @@ app.post('/deals/:id/desk/deliver', async(c)=>{
     await settleLockCall(c.env,deal.dealId,'finalize',{txHash:result.txHash},'desk-deliver');
     txHash=result.txHash; deal.releaseTxHash=txHash;
   } else {
-    const raw=await c.env.DEALS_KV.get(`deskauth:${deal.dealId}`); if(!raw) return c.json({error:'DESK_AUTH_EXPIRED'},409);
+    const raw=await c.env.DEALS_KV.get(`deskauth:${deal.dealId}`); if(!raw){ await unlockDelivery(); return c.json({error:'DESK_AUTH_EXPIRED'},409); }
     const auth=JSON.parse(raw);
     const reserve=await settleLockCall(c.env,deal.dealId,'reserve');
-    if(!reserve.body||reserve.body.status!=='RESERVED')
+    if(!reserve.body||reserve.body.status!=='RESERVED'){
+      await unlockDelivery();
       return c.json({error:reserve.body?.existing?.status==='COMPLETED'?'SETTLE_ALREADY_COMPLETED':'SETTLE_IN_PROGRESS'},409);
+    }
     const volume=await reserveDailyVolume(c.env,deal.dealId,deal.amountRaw,deal.dealId);
-    if(!volume.ok){ await settleLockCall(c.env,deal.dealId,'release'); return c.json({error:'DAILY_VOLUME_CAP_EXCEEDED'},400); }
+    if(!volume.ok){ await unlockDelivery(); await settleLockCall(c.env,deal.dealId,'release'); return c.json({error:'DAILY_VOLUME_CAP_EXCEEDED'},400); }
     const permit=await submitPermit(c,deal,auth.permit);
-    if(!permit.ok){ await settleLockCall(c.env,deal.dealId,'release'); await volumeCall(c.env,'volume-release',{id:deal.dealId}); return c.json({error:permit.error},422); }
+    if(!permit.ok){ await unlockDelivery(); await settleLockCall(c.env,deal.dealId,'release'); await volumeCall(c.env,'volume-release',{id:deal.dealId}); return c.json({error:permit.error},422); }
     const {result}=await submitToRelayer(c.env,{fn:'fundAndSettle',params:{intent:auth.intent,signature:auth.signature}});
     if(!result.ok){
       if(result.error==='CONFIRMATION_TIMEOUT_PENDING_UNKNOWN'){
         await settleLockCall(c.env,deal.dealId,'finalize',{txHash:result.txHash,onChainDealId:deal.onChainDealId});
+        await settleLockCall(c.env,deal.dealId,'finalize',{txHash:result.txHash},'desk-deliver');
         await volumeCall(c.env,'volume-finalize',{id:deal.dealId});
         deal.status='submitted_pending_confirmation'; deal.pendingSince=Math.floor(Date.now()/1000);
         deal.settlementTxHash=result.txHash; deal.permitTxHash=permit.txHash??null; deal.desk=true;
@@ -3154,10 +3172,11 @@ app.post('/deals/:id/desk/deliver', async(c)=>{
         await c.env.DEALS_KV.delete(`deskauth:${deal.dealId}`);
         return pendingConfirmation(c,deal,result.txHash);
       }
-      await settleLockCall(c.env,deal.dealId,'release'); await volumeCall(c.env,'volume-release',{id:deal.dealId});
+      await unlockDelivery(); await settleLockCall(c.env,deal.dealId,'release'); await volumeCall(c.env,'volume-release',{id:deal.dealId});
       return c.json({error:'ON_CHAIN_REVERT',details:publicRelayerError(result.error)},500);
     }
     await settleLockCall(c.env,deal.dealId,'finalize',{txHash:result.txHash,onChainDealId:deal.onChainDealId});
+    await settleLockCall(c.env,deal.dealId,'finalize',{txHash:result.txHash},'desk-deliver');
     await volumeCall(c.env,'volume-finalize',{id:deal.dealId});
     txHash=result.txHash; deal.settlementTxHash=txHash; deal.permitTxHash=permit.txHash??null;
     await c.env.DEALS_KV.delete(`deskauth:${deal.dealId}`);
