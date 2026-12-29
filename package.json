@@ -24,7 +24,9 @@
     "desk:live": "tsx scripts/desk-live-test.ts",
     "deploy": "cf deploy",
     "cf-typegen": "cf workers types",
-    "test:mcp-verify": "tsx test/mcp-verify.ts"
+    "test:mcp-verify": "tsx test/mcp-verify.ts",
+    "test:paid": "tsx test/paid.ts",
+    "get-listed": "tsx scripts/get-listed.ts"
   },
   "dependencies": {
     "@cfworker/json-schema": "^4.2.0",

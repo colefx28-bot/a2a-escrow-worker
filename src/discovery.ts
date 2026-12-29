@@ -56,7 +56,7 @@ const LIMITATIONS = [
   'Safety caps are always on: $100/deal, $500/day settled volume. Caps rise only after further review.',
   'Release of held deals is executed by the operator (owner/relayer) key, gated by schema validation AND the buyer ReleaseApproval signature. The arbiter for v2 disputes is the contract owner — a single key, not decentralized arbitration.',
   'The configured vault is v1: no on-chain disputes, no milestone/split release, no volume/premium/referrer fee features (those exist on the deployed-but-unconfigured v2 vault). A stalled v1 held deal refunds in full to the buyer after expiry; the provider has no on-chain recourse.',
-  'x402 support is v1 (exact scheme + DealIntent signature). Bazaar/Agentic.Market discovery needs x402 v2 + CDP facilitator settlement and is not live.',
+  'Escrow deals use x402 v1 (exact scheme + DealIntent signature). One separate call, POST /paid/check-work, uses standard x402 v2 through the Coinbase facilitator when it is configured; it never touches escrow deals.',
   'Validation receipts are unsigned unless a dedicated RECEIPT_SIGNING_KEY is bound (the relayer/owner key is never used for receipt signing); every receipt field is recomputable or on-chain verifiable either way.',
   'ERC-8004 reputation starts empty: no feedback has been submitted yet, and Paylane never seeds its own. The on-chain registration file has known drift (agentId null, MCP endpoint pointing at the repo) — see GET /erc8004/agent.',
   'Service listings (POST /services) are unmoderated and unvetted.',
@@ -270,7 +270,7 @@ ${LIMITATIONS.map((l) => `- ${l}`).join('\n')}
           ]
         }
       ],
-      note: 'x402 v1 only. Bazaar/Agentic.Market discovery (x402 v2 + CDP facilitator) is not live; this document does not claim listing.'
+      note: 'Escrow deals are x402 v1. POST /paid/check-work is standard x402 v2: call it without payment to get the current price in a 402 answer, or a 503 while it is not live.'
     });
   });
 

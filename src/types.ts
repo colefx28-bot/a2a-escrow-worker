@@ -150,4 +150,8 @@ export interface Env {
   // Paylane Verify results: Ed25519 seed, `openssl rand -hex 32`. Secret,
   // used for nothing else. Unset => results are unsigned.
   VERIFY_SIGNING_KEY?: string;
+  // Coinbase API key (Ed25519) for POST /paid/check-work. Both are secrets.
+  // Unset => the paid call answers 503 and never charges.
+  CDP_API_KEY_ID?: string;
+  CDP_API_KEY_SECRET?: string;
 }

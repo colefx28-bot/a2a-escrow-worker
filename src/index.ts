@@ -22,6 +22,7 @@ import {
   structuredOnError
 } from './utils/http';
 import { createVerifyApp } from './verify';
+import { createPaidApp } from './paid';
 import { configuredRpcUrl, endpointState, failoverTransport, isRpcUrl, rpcUrlsForChain, MAINNET_RPC_URLS, RPC_READ_ATTEMPT_TIMEOUT_MS, SEPOLIA_RPC_URLS } from './utils/rpc';
 
 export { IdempotencyDO } from './IdempotencyDO';
@@ -123,6 +124,7 @@ app.use('/mcp', rateLimit(120));
 app.use('/mcp-verify', rateLimit(120));
 // Each call may open 5 outside pages: keep it from becoming a traffic relay.
 app.use('/verify/*', rateLimit(20));
+app.use('/paid/*', rateLimit(60));
 app.use('/a2a', rateLimit(120));
 app.use('/message:send', rateLimit(120));
 app.use('/v1/message:send', rateLimit(120));
@@ -152,6 +154,7 @@ app.route(
   createMcpApp(async (req, env) => app.fetch(req, env))
 );
 app.route('/', createVerifyApp());
+app.route('/', createPaidApp());
 // Paylane Verify: read-only MCP profile (work, source and result checks
 // only, no deal/wallet/fee tools) for directories that do not allow
 // money-movement software. Additive; /mcp above is unchanged.

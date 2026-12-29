@@ -162,7 +162,7 @@ export const KNOWN_ROUTES: Array<[string, string]> = [
   ['GET', '/.well-known/agent.json'], ['GET', '/.well-known/agent-card.json'],
   ['GET', '/.well-known/agent-registration.json'], ['GET', '/.well-known/x402'],
   ['GET', '/.well-known/security.txt'], ['GET', '/sdk-manifest.json'],
-  ['POST', '/verify/work'], ['POST', '/verify/sources'], ['POST', '/verify/result'], ['GET', '/verify/key'],
+  ['POST', '/paid/check-work'], ['POST', '/verify/work'], ['POST', '/verify/sources'], ['POST', '/verify/result'], ['GET', '/verify/key'],
   ['GET', '/openapi.json'], ['POST', '/mcp'], ['GET', '/mcp'], ['DELETE', '/mcp'],
   ['POST', '/message:send'], ['POST', '/v1/message:send'],
   ['POST', '/message:stream'], ['POST', '/v1/message:stream'],
@@ -202,6 +202,7 @@ export function jsonBodyGuard() {
     if (method !== 'POST' && method !== 'PUT' && method !== 'PATCH') return next();
     const pathname = new URL(c.req.url).pathname;
     if (pathname === '/mcp') return next(); // JSON-RPC parse errors there
+    if (pathname === '/paid/check-work') return next(); // price first: marketplaces probe with no body
     // A2A bindings answer with their own error envelope (-32700 etc.).
     if (pathname === '/a2a' || pathname === '/' || pathname === '/message:send' || pathname === '/v1/message:send') return next();
     const isKnownBodyRoute = KNOWN_ROUTES.some(
