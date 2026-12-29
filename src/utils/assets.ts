@@ -103,7 +103,9 @@ export const CHAINS: ChainConfig[] = [
         decimals: 6,
         permit: true,
         eip3009: true,
-        eip712Name: 'USD Coin',
+        // Verified on-chain 2026-12-28: Sepolia USDC name() is "USDC",
+        // NOT "USD Coin" (that is mainnet only). Version "2" on both.
+        eip712Name: 'USDC',
         eip712Version: '2',
         vaultCompatible: true,
         status: 'testnet'

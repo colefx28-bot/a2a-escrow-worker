@@ -266,9 +266,14 @@ class PaylaneClient:
             "nonce": nonce or self.random_nonce(),
             "expiry": str(expiry or deal.get("expiresAt") or (int(time.time()) + 3600)),
             "mode": 1 if deal.get("mode") == "held" else 0,
-            # Signed delivery window (seconds from funding; 0 = vault's 1h
-            # floor, worker cap 30 days). Chosen by the buyer at signing.
-            "deliveryWindow": str(delivery_window_seconds or 0),
+            # Signed delivery window must match the deal's window (D5):
+            # explicit arg, else the deal's deliveryWindowSeconds, else the
+            # mode default (held 86400 / instant 3600).
+            "deliveryWindow": str(
+                delivery_window_seconds
+                or deal.get("deliveryWindowSeconds")
+                or (86400 if deal.get("mode") == "held" else 3600)
+            ),
         }
         if deal.get("referrer"):
             intent["referrer"] = deal["referrer"]

@@ -225,6 +225,8 @@ function randomNonce(): `0x${string}` {
 }
 
 async function signIntent(signer: any, intent: any) {
+  // D5: signed window must match the deal (held 86400 / instant 3600 default).
+  intent.deliveryWindow ??= intent.mode === 1 ? '86400' : '3600';
   return signer.signTypedData({
     domain: ESCROW_DOMAIN,
     types: DEAL_INTENT_TYPES,
@@ -289,7 +291,7 @@ async function signMilestoneApprovalV2(signer: any, onChainDealId: string, miles
 
 async function signEIP3009(signer: any, auth: any) {
   return signer.signTypedData({
-    domain: { name: 'USD Coin', version: '2', chainId: 84532, verifyingContract: USDC_SEPOLIA },
+    domain: { name: 'USDC', version: '2', chainId: 84532, verifyingContract: USDC_SEPOLIA },
     types: {
       TransferWithAuthorization: [
         { name: 'from', type: 'address' },
@@ -797,7 +799,7 @@ async function main() {
       amount: '2000000', nonce: randomNonce(),
       expiry: String(now() + 3600),
       mode: 0,
-      deliveryWindow: '0',
+      deliveryWindow: '3600',
       referrer: referrer.address.toLowerCase()
     };
     const sig = await buyer.signTypedData({
@@ -807,7 +809,7 @@ async function main() {
       message: {
         buyer: intent.buyer as `0x${string}`, provider: intent.provider as `0x${string}`,
         amount: BigInt(intent.amount), nonce: intent.nonce as `0x${string}`,
-        expiry: BigInt(intent.expiry), mode: intent.mode, deliveryWindow: 0n
+        expiry: BigInt(intent.expiry), mode: intent.mode, deliveryWindow: 3600n
       }
     });
     const r = await call('POST', '/v2/x402/settle', {
@@ -1294,7 +1296,7 @@ async function main() {
   });
 
   // --- Bare x402 settle records revenue ------------------------------------
-  await check('bare x402 settle records instant revenue (taskType x402)', async () => {
+  await check('bare x402 settle disabled -> 410, no revenue recorded', async () => {
     const auth = {
       from: buyer.address, to: seller.address, value: '2500000',
       validAfter: '0', validBefore: String(now() + 3600), nonce: randomNonce()
@@ -1303,22 +1305,18 @@ async function main() {
     const intent = {
       buyer: buyer.address.toLowerCase(), provider: seller.address.toLowerCase(),
       amount: auth.value, nonce: auth.nonce, expiry: auth.validBefore,
-      mode: 0 // bare x402 path settles instantly
+      mode: 0
     };
     const intentSig = await signIntent(buyer, intent);
     const xpay = Buffer.from(JSON.stringify({
       x402Version: 1, scheme: 'exact', network: 'base-sepolia',
       payload: { signature: authSig, authorization: auth, intentSignature: intentSig }
     })).toString('base64');
+    const before = countRevenueRecords(() => true);
     const r = await call('POST', '/x402/settle', { headers: { 'X-PAYMENT': xpay } });
-    eq(r.status, 200);
-    eq(r.json.success, true);
-    eq(r.json.fee.feeRaw, '37500'); // 2.5 USDC instant: 150 bps
-    const rev = await call('GET', `/revenue/${r.json.onChainDealId}`);
-    eq(rev.status, 200);
-    eq(rev.json.mode, 'instant');
-    eq(rev.json.taskType, 'x402');
-    eq(rev.json.feeRaw, '37500');
+    eq(r.status, 410);
+    eq(r.json.error, 'X402_SETTLE_DISABLED');
+    eq(countRevenueRecords(() => true), before, 'no revenue from disabled bare settle');
   });
 
   console.log(`\n${passed} passed, ${failed} failed${failed ? ` — FAILED: ${failures.join(', ')}` : ''}`);

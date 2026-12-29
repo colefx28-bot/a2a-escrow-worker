@@ -191,7 +191,6 @@ export async function recordRevenue(env: KVEnv, input: RecordRevenueInput): Prom
   };
 
   await env.DEALS_KV.put(key, JSON.stringify(record));
-  try{_revCache.delete(env.DEALS_KV as any);}catch{}
 
   // Buyer lifetime volume: only provider payouts count (see header).
   const countVolume =
@@ -214,9 +213,10 @@ export async function recordZeroFeeRefund(
 }
 
 /** List all revenue records (paginated KV list, prefix `revenue:`). */
-const _revCache=new WeakMap<object,{at:number,records:RevenueRecord[]}>();
 export async function listRevenueRecords(env: KVEnv): Promise<RevenueRecord[]> {
-  const _c=_revCache.get(env.DEALS_KV as any); if(_c && Date.now()-_c.at<60000) return _c.records;
+  // No isolate cache: the 60s cache returned stale dashboard/cap totals
+  // after external KV writes (dashboard suite, 2026-12-28). Correctness
+  // over KV-list cost until counters land in a Durable Object.
   const out: RevenueRecord[] = [];
   let cursor: string | undefined;
   do {
@@ -249,7 +249,6 @@ export async function listRevenueRecords(env: KVEnv): Promise<RevenueRecord[]> {
       }
     }
   } while (cursor);
-  _revCache.set(env.DEALS_KV as any,{at:Date.now(),records:out});
   return out;
 }
 

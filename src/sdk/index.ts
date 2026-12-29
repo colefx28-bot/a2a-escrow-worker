@@ -250,7 +250,7 @@ export class PaylaneClient {
       // Signed delivery window (2026-12-25): seconds from funding.
       // Falls back to the deal's own deliveryWindowSeconds, then "0"
       // (the vault's MIN_DELIVERY_WINDOW floor).
-      deliveryWindow: String(opts?.deliveryWindow ?? (deal as any).deliveryWindowSeconds ?? '0'),
+      deliveryWindow: String(opts?.deliveryWindow ?? (deal as any).deliveryWindowSeconds ?? (deal.mode === 'held' ? 86400 : 3600)),
       ...(deal.referrer ? { referrer: deal.referrer as `0x${string}` } : {})
     };
   }
@@ -686,7 +686,8 @@ export async function createEscrowAuthorization({
   const nonce = `0x${Array.from(nonceBytes).map(b => b.toString(16).padStart(2, '0')).join('')}` as `0x${string}`;
 
   const domain = {
-    name: 'USD Coin',
+    // Sepolia USDC EIP-712 name is "USDC"; mainnet is "USD Coin".
+    name: isMainnet ? 'USD Coin' : 'USDC',
     version: '2',
     chainId,
     verifyingContract: usdcAddress as `0x${string}`

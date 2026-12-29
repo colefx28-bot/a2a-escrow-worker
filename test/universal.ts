@@ -197,6 +197,8 @@ function randomNonce(): `0x${string}` {
 }
 
 async function signIntent(signer: any, intent: any) {
+  // D5: signed window must match the deal (held 86400 / instant 3600 default).
+  intent.deliveryWindow ??= intent.mode === 1 ? '86400' : '3600';
   return signer.signTypedData({
     domain: ESCROW_DOMAIN,
     types: DEAL_INTENT_TYPES,
@@ -229,7 +231,7 @@ async function signReleaseApproval(signer: any, onChainDealId: string) {
 
 async function signEIP3009(signer: any, auth: any, primaryType = 'TransferWithAuthorization') {
   return signer.signTypedData({
-    domain: { name: 'USD Coin', version: '2', chainId: 84532, verifyingContract: USDC_SEPOLIA },
+    domain: { name: 'USDC', version: '2', chainId: 84532, verifyingContract: USDC_SEPOLIA },
     types: {
       [primaryType]: [
         { name: 'from', type: 'address' },
@@ -358,7 +360,7 @@ async function main() {
     eq(a.asset, USDC_SEPOLIA);
     eq(a.mimeType, 'application/json');
     eq(a.maxTimeoutSeconds, 3600);
-    eq(a.extra.name, 'USD Coin');
+    eq(a.extra.name, 'USDC'); // Sepolia USDC EIP-712 name
   });
 
   await check('GET /x402/pay rejects bad amount', async () => {
@@ -366,15 +368,18 @@ async function main() {
     eq(r.status, 400);
   });
 
-  await check('POST /x402/settle without X-PAYMENT -> 402', async () => {
+  await check('POST /x402/settle disabled -> 410 (bare settle, no deliverable check)', async () => {
+    const before = relayerCalls.length;
     const r = await call('POST', '/x402/settle', { body: {} });
-    eq(r.status, 402);
-    eq(r.json.error, 'MISSING_X_PAYMENT_HEADER');
+    eq(r.status, 410);
+    eq(r.json.error, 'X402_SETTLE_DISABLED');
+    eq(relayerCalls.length, before, 'relayer must not be called');
   });
 
-  await check('POST /x402/settle garbage X-PAYMENT -> 402', async () => {
+  await check('POST /x402/settle garbage X-PAYMENT -> still 410 disabled', async () => {
     const r = await call('POST', '/x402/settle', { headers: { 'X-PAYMENT': '!!!not-base64!!!' } });
-    eq(r.status, 402);
+    eq(r.status, 410);
+    eq(r.json.error, 'X402_SETTLE_DISABLED');
   });
 
   // Build a real EIP-3009 authorization for the x402 tests.
@@ -394,50 +399,34 @@ async function main() {
       payload: { signature: sig, authorization: auth, ...extra }
     })).toString('base64');
 
-  await check('POST /x402/settle tampered EIP-3009 sig -> 422', async () => {
-    // sign a different value, submit the original auth
+  await check('POST /x402/settle tampered EIP-3009 sig -> still 410 disabled', async () => {
     const badSig = await signEIP3009(buyer, { ...auth, value: '9999999' });
     const r = await call('POST', '/x402/settle', { headers: { 'X-PAYMENT': xpay(badSig) } });
-    eq(r.status, 422);
-    eq(r.json.error, 'SIGNATURE_VERIFICATION_FAILED');
+    eq(r.status, 410);
   });
 
-  await check('POST /x402/settle valid EIP-3009, no intentSignature -> 422 INTENT_SIGNATURE_REQUIRED', async () => {
+  await check('POST /x402/settle valid EIP-3009 -> still 410 disabled, no relayer', async () => {
     const before = relayerCalls.length;
     const r = await call('POST', '/x402/settle', { headers: { 'X-PAYMENT': xpay(authSig) } });
-    eq(r.status, 422);
-    eq(r.json.error, 'INTENT_SIGNATURE_REQUIRED');
-    if (!r.json.typedDataToSign) throw new Error('missing typedDataToSign');
-    eq(r.json.intent.buyer, buyer.address.toLowerCase());
+    eq(r.status, 410);
+    eq(r.json.error, 'X402_SETTLE_DISABLED');
     eq(relayerCalls.length, before, 'relayer must not be called');
   });
 
-  await check('POST /x402/settle valid EIP-3009 + intentSignature -> success via fundAndSettle', async () => {
+  await check('POST /x402/settle valid EIP-3009 + intentSignature -> still 410 disabled', async () => {
     const intent = {
       buyer: buyer.address.toLowerCase(),
       provider: seller.address.toLowerCase(),
       amount: auth.value,
       nonce: auth.nonce,
       expiry: auth.validBefore,
-      mode: 0 // bare x402 path settles instantly; must match the worker-derived intent
+      mode: 0
     };
     const intentSig = await signIntent(buyer, intent);
     const before = relayerCalls.length;
     const r = await call('POST', '/x402/settle', { headers: { 'X-PAYMENT': xpay(authSig, { intentSignature: intentSig }) } });
-    eq(r.status, 200);
-    eq(r.json.success, true);
-    eq(r.json.txHash, MOCK_TX);
-    eq(r.json.network, 'base-sepolia');
-    eq(relayerCalls.length, before + 1);
-    const lastCall = relayerCalls[relayerCalls.length - 1];
-    eq(lastCall.fn, 'fundAndSettle');
-    // NEW DealIntent shape: intent tuple + signature, no v/r/s flat args
-    eq(lastCall.params.intent.buyer, buyer.address.toLowerCase());
-    eq(lastCall.params.intent.amount, '2500000');
-    eq(lastCall.params.signature, intentSig);
-    if ('v' in (lastCall.params as any) || 'r' in (lastCall.params as any)) {
-      throw new Error('old EIP-3009 flat args still present in relayer call');
-    }
+    eq(r.status, 410);
+    eq(relayerCalls.length, before, 'relayer must not be called');
   });
 
   // --- /deals universal fields -------------------------------------------
@@ -820,31 +809,26 @@ async function main() {
       payload: { signature: sig, authorization: authM, ...extra }
     })).toString('base64');
 
-  await check('mainnet env: base-sepolia envelope -> 402 UNSUPPORTED_NETWORK [base]', async () => {
+  await check('mainnet env: POST /x402/settle disabled -> 410', async () => {
     const r = await callMainnet('POST', '/x402/settle', { headers: { 'X-PAYMENT': xpayM(authSigM, {}, 'base-sepolia') } });
-    eq(r.status, 402);
-    eq(r.json.error, 'UNSUPPORTED_NETWORK');
-    eq(r.json.supportedNetworks[0], 'base');
+    eq(r.status, 410);
+    eq(r.json.error, 'X402_SETTLE_DISABLED');
   });
 
-  await check('mainnet env: Sepolia-domain EIP-3009 sig in base envelope -> 422', async () => {
+  await check('mainnet env: Sepolia-domain sig -> still 410 disabled', async () => {
     const sepoliaSig = await signEIP3009(buyer, authM);
     const r = await callMainnet('POST', '/x402/settle', { headers: { 'X-PAYMENT': xpayM(sepoliaSig) } });
-    eq(r.status, 422);
-    eq(r.json.error, 'SIGNATURE_VERIFICATION_FAILED');
+    eq(r.status, 410);
   });
 
-  await check('mainnet env: valid mainnet EIP-3009, no intentSignature -> 422 + mainnet typed data', async () => {
+  await check('mainnet env: valid mainnet EIP-3009 -> still 410 disabled, no relayer', async () => {
     const before = relayerCalls.length;
     const r = await callMainnet('POST', '/x402/settle', { headers: { 'X-PAYMENT': xpayM(authSigM) } });
-    eq(r.status, 422);
-    eq(r.json.error, 'INTENT_SIGNATURE_REQUIRED');
-    eq(r.json.typedDataToSign.domain.chainId, 8453);
-    eq(r.json.typedDataToSign.domain.verifyingContract, VAULT_MAINNET);
+    eq(r.status, 410);
     eq(relayerCalls.length, before, 'relayer must not be called');
   });
 
-  await check('mainnet env: valid mainnet EIP-3009 + intentSignature -> success, network base', async () => {
+  await check('mainnet env: valid mainnet EIP-3009 + intentSignature -> still 410 disabled', async () => {
     const intentM = {
       buyer: buyer.address.toLowerCase(), provider: seller.address.toLowerCase(),
       amount: authM.value, nonce: authM.nonce, expiry: authM.validBefore, mode: 0
@@ -854,16 +838,13 @@ async function main() {
       message: {
         buyer: intentM.buyer as `0x${string}`, provider: intentM.provider as `0x${string}`,
         amount: BigInt(intentM.amount), nonce: intentM.nonce,
-        expiry: BigInt(intentM.expiry), mode: 0, deliveryWindow: 0n
+        expiry: BigInt(intentM.expiry), mode: 0, deliveryWindow: 3600n
       }
     });
     const before = relayerCalls.length;
     const r = await callMainnet('POST', '/x402/settle', { headers: { 'X-PAYMENT': xpayM(authSigM, { intentSignature: intentSigM }) } });
-    eq(r.status, 200);
-    eq(r.json.success, true);
-    eq(r.json.network, 'base');
-    eq(relayerCalls.length, before + 1);
-    eq(relayerCalls[relayerCalls.length - 1].fn, 'fundAndSettle');
+    eq(r.status, 410);
+    eq(relayerCalls.length, before, 'relayer must not be called');
   });
 
   // --- SDK defaults (mainnet) ---------------------------------------------

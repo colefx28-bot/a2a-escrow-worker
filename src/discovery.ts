@@ -141,7 +141,7 @@ package (paylane-mcp) with the same tools ships in the repo under mcp/.
 - GET /sdk-manifest.json — truth ledger (versions, surfaces, limitations)
 - GET /llms.txt, GET /llms-full.txt — LLM summaries
 - POST /mcp — remote MCP (streamable HTTP, keyless)
-- POST /message:send — A2A HTTP+JSON SendMessage (data part {payer,payee,amountRaw,expectedSchema} opens a deal, returns Task id=dealId state TASK_STATE_INPUT_REQUIRED; {action:"validate",schema,data} validates; plain text returns a Message naming required fields)
+- POST /message:send — A2A HTTP+JSON SendMessage (data part {payer,payee,amountRaw,expectedSchema} opens a deal, returns {task:{id=dealId, state TASK_STATE_INPUT_REQUIRED}}; {action:"validate",schema,data} and plain text return {message:{...}} — A2A v1 oneof wrapper)
 - GET /tasks/{dealId} — A2A GetTask (task = deal; unknown id -> 404 TaskNotFound -32001)
 - POST /a2a — A2A JSON-RPC 2.0 SendMessage/GetTask (aliases message/send, tasks/get; also POST /)
 - POST /deals, GET /deals/{dealId}, GET /deals/{dealId}/receipt
@@ -440,7 +440,7 @@ ${LIMITATIONS.map((l) => `- ${l}`).join('\n')}
         '/message:send': {
           post: {
             operationId: 'a2aSendMessage',
-            summary: 'A2A HTTP+JSON SendMessage: data part {payer,payee,amountRaw,expectedSchema} pre-registers a deal and returns a Task (id=dealId, state TASK_STATE_INPUT_REQUIRED, no funds moved until buyer signs + POST /v2/x402/settle); {action:"validate",schema,data} returns a validation Message; plain text/missing fields returns a Message naming required fields',
+            summary: 'A2A HTTP+JSON SendMessage: data part {payer,payee,amountRaw,expectedSchema} pre-registers a deal and returns {task:{...}} (id=dealId, state TASK_STATE_INPUT_REQUIRED, no funds moved until buyer signs + POST /v2/x402/settle); {action:"validate",schema,data} and plain text/missing fields return {message:{...}} (A2A v1 oneof wrapper)',
             requestBody: {
               required: true,
               content: {

@@ -17,6 +17,8 @@
 //     (streaming / push-notification methods -> -32004, matching the
 //     agent card's capabilities.streaming/pushNotifications = false).
 //
+// SendMessage results are the A2A v1 oneof wrapper {task:{...}} or
+// {message:{...}}; GetTask returns the Task directly.
 // Semantics, honestly: a Paylane "task" IS an escrow deal. SendMessage
 // with a data part carrying {payer, payee, amountRaw, expectedSchema}
 // pre-registers a real deal via POST /deals and returns a Task whose
@@ -70,6 +72,9 @@ function newId(): string {
   return crypto.randomUUID();
 }
 
+function wrapMessage(text: string, data?: Record<string, unknown>, contextId?: string, taskId?: string) {
+  return { message: agentMessage(text, data, contextId, taskId) };
+}
 function agentMessage(text: string, data?: Record<string, unknown>, contextId?: string, taskId?: string) {
   return {
     messageId: newId(),
@@ -257,7 +262,7 @@ async function sendMessage(ctx: CallCtx, params: any) {
   // A message addressed at an existing task reports that deal's state
   // (there is no chat thread to append to — the deal record is the task).
   if (typeof message.taskId === 'string' && message.taskId && Object.keys(data).length === 0) {
-    return getTask(ctx, message.taskId, contextId);
+    return { task: await getTask(ctx, message.taskId, contextId) };
   }
 
   // Validate action: {action:"validate", schema, data} (or schema+data
@@ -271,7 +276,7 @@ async function sendMessage(ctx: CallCtx, params: any) {
     const schema = data.schema ?? data.expectedSchema;
     const payload = 'data' in data ? data.data : data.deliverable;
     if (schema === undefined || payload === undefined) {
-      return agentMessage(
+      return wrapMessage(
         'Validate needs both fields: {"action":"validate","schema":{…JSON Schema…},"data":{…value to check…}}.',
         howToData(ctx.origin),
         contextId
@@ -284,7 +289,7 @@ async function sendMessage(ctx: CallCtx, params: any) {
         upstream: json
       });
     }
-    return agentMessage(
+    return wrapMessage(
       json.valid
         ? 'Deliverable validates against the schema.'
         : `Deliverable does NOT validate against the schema (${(json.errors ?? []).length} error(s)).`,
@@ -299,7 +304,7 @@ async function sendMessage(ctx: CallCtx, params: any) {
   if (present.length > 0 || data.action === 'create-deal' || data.action === 'createDeal') {
     const missing = DEAL_FIELDS.filter((f) => data[f] === undefined);
     if (missing.length > 0) {
-      return agentMessage(
+      return wrapMessage(
         `Cannot open an escrow deal yet — missing required field(s): ${missing.join(', ')}. ${HOW_TO}`,
         { missingFields: missing, ...howToData(ctx.origin) },
         contextId
@@ -335,11 +340,11 @@ async function sendMessage(ctx: CallCtx, params: any) {
         ]
       }
     });
-    return task;
+    return { task };
   }
 
   // Plain text / unknown intent: explain the interface, create nothing.
-  return agentMessage(HOW_TO, howToData(ctx.origin), contextId);
+  return wrapMessage(HOW_TO, howToData(ctx.origin), contextId);
 }
 
 function unsupported(what: string): A2aFailure {

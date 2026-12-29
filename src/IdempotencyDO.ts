@@ -46,6 +46,12 @@ const ADMIN_WINDOW_MS = 60_000;
 
 export class IdempotencyDO implements DurableObject {
   state: DurableObjectState;
+  // Per-instance serialization chain (D3b, 2026-12-28): reserve is
+  // get-then-put across awaits, so two parallel reserves could both
+  // read "no lock" and both proceed — double funding with fresh
+  // nonces. Every fetch action runs to completion before the next
+  // starts, making check-and-set atomic in-process and in the DO.
+  private tail: Promise<unknown> = Promise.resolve();
 
   constructor(state: DurableObjectState) {
     this.state = state;
@@ -104,6 +110,16 @@ export class IdempotencyDO implements DurableObject {
   }
 
   async fetch(request: Request): Promise<Response> {
+    const run = () => this.handleFetch(request);
+    const result = this.tail.then(run, run);
+    this.tail = result.then(
+      () => {},
+      () => {}
+    );
+    return result;
+  }
+
+  private async handleFetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     const action = url.pathname.replace('/', '');
     let body: any;

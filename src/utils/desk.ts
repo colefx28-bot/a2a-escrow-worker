@@ -20,7 +20,15 @@ export const PERMIT_TYPES = {
 } as const;
 
 export function permitDomain(chainId: number, usdc: string) {
-  return { name: 'USD Coin', version: '2', chainId, verifyingContract: usdc as `0x${string}` } as const;
+  // EIP-712 domain name differs by chain (verified on-chain 2026-12-28):
+  // Base mainnet USDC name()="USD Coin", Base Sepolia USDC name()="USDC".
+  // Version is "2" on both. Using "USD Coin" on Sepolia made every
+  // Sepolia permit signature invalid.
+  return { name: chainId === 84532 ? 'USDC' : 'USD Coin', version: '2', chainId, verifyingContract: usdc as `0x${string}` } as const;
+}
+
+export function usdcDomainName(chainId: number): string {
+  return chainId === 84532 ? 'USDC' : 'USD Coin';
 }
 
 export interface PermitPayload {
@@ -64,6 +72,11 @@ export async function verifyPermit(opts: {
 export const deskDeliverMessage = (dealId: string, deliverableHash: string) =>
   `paylane-desk-deliver:${dealId}:${deliverableHash}`;
 export const deskWorkMessage = (dealId: string) => `paylane-desk-work:${dealId}`;
+/** Buyer desk consent: personal_sign over deal id + schema hash. A deal
+ *  funded outside the desk has no such consent on record, so the desk
+ *  must never release it without the buyer (D1, 2026-12-28). */
+export const deskAuthorizeMessage = (dealId: string, schemaHash: string) =>
+  `paylane-desk-authorize:${dealId}:${schemaHash}`;
 
 export async function verifyPartyMessage(address: string, message: string, signature?: string): Promise<boolean> {
   if (!signature || !/^0x[a-fA-F0-9]+$/.test(signature)) return false;

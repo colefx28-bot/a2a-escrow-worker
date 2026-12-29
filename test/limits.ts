@@ -229,7 +229,7 @@ async function createAndFund(env: any, body: any) {
     nonce: randomNonce(),
     expiry: String(Math.floor(Date.now() / 1000) + 3600),
     mode: r0.json.mode === 'held' ? 1 : 0, // signed mode must match the deal (2026-12-24)
-    deliveryWindow: '0'
+    deliveryWindow: String(r0.json.deliveryWindowSeconds) // D5: signed window must match deal
   };
   const sig = await buyer.signTypedData({
     domain: ESCROW_DOMAIN,
@@ -246,7 +246,7 @@ const USDC_SEPOLIA = '0x036CbD53842c5426634e7929541eC2318f3dCF7e' as `0x${string
 
 async function signEIP3009(signer: any, auth: any) {
   return signer.signTypedData({
-    domain: { name: 'USD Coin', version: '2', chainId: 84532, verifyingContract: USDC_SEPOLIA },
+    domain: { name: 'USDC', version: '2', chainId: 84532, verifyingContract: USDC_SEPOLIA },
     types: {
       TransferWithAuthorization: [
         { name: 'from', type: 'address' },
@@ -516,7 +516,7 @@ async function main_() {
         nonce: randomNonce(), // fresh nonce per attempt — the retry pattern from H2
         expiry: String(Math.floor(Date.now() / 1000) + 3600),
         mode: 1,
-        deliveryWindow: '0' // deal above was created with mode: 'held'
+        deliveryWindow: '86400' // held deal default window (D5)
       };
       const sig = await buyer.signTypedData({
         domain: ESCROW_DOMAIN,
@@ -585,7 +585,7 @@ async function main_() {
       nonce: randomNonce(),
       expiry: String(Math.floor(Date.now() / 1000) + 86400), // deal expires in 3600 s
       mode: 0,
-      deliveryWindow: '0' // 5 USDC default deal is instant
+      deliveryWindow: '3600' // instant deal default window (D5)
     };
     const sig = await buyer.signTypedData({
       domain: ESCROW_DOMAIN,
@@ -705,11 +705,11 @@ async function main_() {
     const intent = {
       buyer: buyer.address.toLowerCase(), provider: seller.address.toLowerCase(),
       amount: '100000000', nonce: randomNonce(), expiry: String(nowS + 1800),
-      mode: 1, deliveryWindow: '0'
+      mode: 1, deliveryWindow: '86400'
     };
     const sig = await buyer.signTypedData({
       domain: ESCROW_DOMAIN, types: DEAL_INTENT_TYPES, primaryType: 'DealIntent',
-      message: { buyer: intent.buyer as `0x${string}`, provider: intent.provider as `0x${string}`, amount: BigInt(intent.amount), nonce: intent.nonce as `0x${string}`, expiry: BigInt(intent.expiry), mode: intent.mode, deliveryWindow: 0n }
+      message: { buyer: intent.buyer as `0x${string}`, provider: intent.provider as `0x${string}`, amount: BigInt(intent.amount), nonce: intent.nonce as `0x${string}`, expiry: BigInt(intent.expiry), mode: intent.mode, deliveryWindow: 86400n }
     });
     const relBefore = relayerCalls.length;
     const r = await call(env, 'POST', '/v2/x402/settle', { body: { dealId: created.json.dealId, intent, signature: sig } });

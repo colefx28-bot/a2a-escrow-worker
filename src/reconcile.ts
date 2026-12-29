@@ -34,6 +34,12 @@ async function clearSettleLockAndVolume(env: Env, dealId: string): Promise<void>
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ key: dealId })
     });
+    const deskStub = env.IDEMPOTENCY_DO.get(env.IDEMPOTENCY_DO.idFromName(`desk-deliver:${dealId}`));
+    await deskStub.fetch('https://idempotency.internal/reset', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ key: dealId })
+    });
     const volStub = env.IDEMPOTENCY_DO.get(env.IDEMPOTENCY_DO.idFromName('daily-volume:v1'));
     await volStub.fetch('https://idempotency.internal/volume-release', {
       method: 'POST',
@@ -104,7 +110,7 @@ export async function reconcilePendingConfirmations(env: Env): Promise<void> {
             await recordRevenue(env, {
               dealId: deal.dealId,
               amountRaw: String(deal.amountRaw),
-              mode: 'instant',
+              mode: deal.mode === 'held' ? 'held' : 'instant',
               taskType: deal.taskType,
               payer: deal.payer,
               payee: deal.payee,
@@ -138,7 +144,12 @@ export async function reconcilePendingConfirmations(env: Env): Promise<void> {
             }
           }
         } else {
-          deal.status = 'created';
+          // Desk held-release timeout that reverted: funds are still
+          // held on-chain, so the deal returns to 'funded' for a
+          // provider re-delivery — not 'created' (D2, 2026-12-28).
+          const deskReleaseRevert = deal.mode === 'held' && deal.desk && deal.fundTxHash && deal.settlementTxHash;
+          deal.status = deskReleaseRevert ? 'funded' : 'created';
+          if (deskReleaseRevert) { delete deal.settlementTxHash; delete deal.releaseTxHash; }
           deal.lastRevertTxHash = txHash;
           await clearSettleLockAndVolume(env, deal.dealId);
           deal.reconciledAt = now;
@@ -238,7 +249,7 @@ export async function reconcilePendingConfirmations(env: Env): Promise<void> {
               await recordRevenue(env, {
                 dealId: deal.dealId,
                 amountRaw: String(deal.amountRaw),
-                mode: 'instant',
+                mode: deal.mode === 'held' ? 'held' : 'instant',
                 taskType: deal.taskType,
                 payer: deal.payer,
                 payee: deal.payee,
@@ -250,7 +261,9 @@ export async function reconcilePendingConfirmations(env: Env): Promise<void> {
             continue;
           }
 
-          deal.status = 'created';
+          const deskReleaseDropped = deal.mode === 'held' && deal.desk && deal.fundTxHash && deal.settlementTxHash;
+          deal.status = deskReleaseDropped ? 'funded' : 'created';
+          if (deskReleaseDropped) { delete deal.settlementTxHash; delete deal.releaseTxHash; }
           deal.lastDroppedTxHash = txHash;
           await clearSettleLockAndVolume(env, deal.dealId);
           deal.reconciledAt = now;

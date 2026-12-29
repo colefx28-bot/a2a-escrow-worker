@@ -345,7 +345,7 @@ class PaylaneClient:
             # Signed delivery window (2026-12-25): seconds, counted
             # from funding. Taken from the deal's deliveryWindowSeconds
             # when present; "0" = the vault's 1h floor.
-            "deliveryWindow": str(deal.get("deliveryWindowSeconds") or 0),
+            "deliveryWindow": str(deal.get("deliveryWindowSeconds") or (86400 if deal.get("mode") == "held" else 3600)),
         }
         # Carried in the intent object (Universal v2 shape); NOT part of the
         # v1 signed struct. See worker src/utils/dealIntent.ts.

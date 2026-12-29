@@ -177,7 +177,7 @@ function randomNonce(): `0x${string}` {
 
 async function signReceiveWithAuthorization(signer: any, auth: any) {
   return signer.signTypedData({
-    domain: { name: 'USD Coin', version: '2', chainId: 84532, verifyingContract: USDC_SEPOLIA },
+    domain: { name: 'USDC', version: '2', chainId: 84532, verifyingContract: USDC_SEPOLIA },
     types: {
       ReceiveWithAuthorization: [
         { name: 'from', type: 'address' },

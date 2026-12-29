@@ -47,7 +47,7 @@ export interface DealIntent {
   expiry: string;
   /** Signed settlement mode: 0 = instant, 1 = held. */
   mode: 0 | 1;
-  /** Signed delivery window, seconds from funding ("0" = 1h floor). */
+  /** Signed delivery window, seconds from funding; must match the deal's window. */
   deliveryWindow: string;
   referrer?: Hex;
 }
@@ -60,6 +60,7 @@ export interface Deal {
   mode: 'instant' | 'held';
   status: string;
   expiresAt?: number;
+  deliveryWindowSeconds?: number;
   onChainDealId?: Hex;
   referrer?: string;
   [k: string]: unknown;
@@ -283,7 +284,7 @@ export class PaylaneClient {
   /**
    * The exact DealIntent the buyer signs (EIP-712, vault domain).
    * Mode is signed: 0 = instant, 1 = held. Expiry defaults to the deal's
-   * expiresAt; deliveryWindow is buyer-chosen at signing (0 = 1h floor).
+   * expiresAt; deliveryWindow must match the deal's window (D5).
    */
   buildDealIntent(
     deal: Deal,
@@ -297,7 +298,9 @@ export class PaylaneClient {
       nonce: opts.nonce ?? this.randomNonce(),
       expiry: String(opts.expiry ?? deal.expiresAt ?? now + 3600),
       mode: deal.mode === 'held' ? 1 : 0,
-      deliveryWindow: String(opts.deliveryWindowSeconds ?? 0),
+      deliveryWindow: String(
+        opts.deliveryWindowSeconds ?? deal.deliveryWindowSeconds ?? (deal.mode === 'held' ? 86400 : 3600),
+      ),
       ...(deal.referrer ? { referrer: deal.referrer as Hex } : {}),
     };
   }
