@@ -24,6 +24,13 @@ export const MCP_SERVER_INFO = {
   title: 'Paylane — schema-verified USDC escrow for AI agents',
   version: '0.1.0'
 };
+export const VERIFY_SERVER_INFO = {
+  name: 'paylane-verify',
+  title: 'Paylane Verify — check agent work against a schema and rules',
+  version: '0.1.0'
+};
+export const VERIFY_INSTRUCTIONS =
+  'Paylane Verify checks JSON work against a JSON Schema plus optional deterministic semantic rules (citations, freshness, numeric ranges, cross-field consistency, minimum length, required terms), and verifies validation receipts by recomputing their hashes (and signature when one is present). Read-only: no accounts, no signing, nothing is stored or changed. Schema compliance is not semantic correctness — a well-formed, well-cited answer can still be wrong; the semantic rules narrow that gap, they do not close it. Citations are checked for presence, URL shape and distinct domains, never fetched. Call validation_info for the exact request shape and rule examples, validate_work for a verdict with errors and content hashes, verify_receipt to check a receipt has not been altered.';
 export const MCP_INSTRUCTIONS =
   'Paylane is USDC escrow for AI-agent-to-agent payments on Base mainnet (chainId 8453, real USDC, caps 100 USDC/deal and 500 USDC/day). A buyer commits to a JSON Schema for the deliverable; the provider is paid only after the deliverable validates against it. Fees only at settlement: instant 1.5% flat, held 2% under 100 USDC / 1.5% at or above; refunds free, full principal. Flow: discover -> create_deal (returns the exact EIP-712 DealIntent typed data) -> buyer signs externally with their own key (this server never signs) -> settle_deal with the signature and deliverable. Held deals: settle_deal funds the vault, release_deal pays out after schema validation plus the buyer ReleaseApproval signature, refund_deal returns full principal after expiry. Verify every field of the create_deal response against what you asked for before signing.';
 
@@ -42,6 +49,9 @@ interface McpTool {
     openWorldHint: boolean;
   };
   route: (args: Record<string, any>) => { method: string; path: string; body?: unknown };
+  /** Optional response shaping (Verify profile strips pricing/escrow
+   * fields the shared REST routes include). */
+  sanitize?: (json: any) => any;
 }
 
 const ADDR = {
@@ -341,6 +351,124 @@ export const MCP_TOOLS: McpTool[] = [
   }
 ];
 
+
+// ---------------------------------------------------------------------------
+// Paylane Verify profile — POST /mcp-verify (2026-12-28).
+// Read-only subset for directories that do not allow money-movement
+// software: schema + semantic validation and receipt verification
+// only. No deal, wallet, fee or payment tools exist on this endpoint
+// (unknown-tool error, not a hidden route), and shared REST responses
+// are sanitized of pricing/escrow fields. Fee quote is deliberately
+// excluded — it prices a payment product. Additive: /mcp is unchanged.
+// ---------------------------------------------------------------------------
+const RO = (title: string) => ({
+  title,
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false
+});
+const stripPricing = (json: any) => {
+  if (json && typeof json === 'object') delete json.pricing;
+  return json;
+};
+
+export const VERIFY_TOOLS: McpTool[] = [
+  {
+    name: 'validate_work',
+    title: 'Validate work against schema and rules',
+    description:
+      'Check any JSON value against a JSON Schema, plus optional deterministic semantic rules: citation count/URL shape/distinct domains, freshness (max age of a timestamp field), numeric ranges, cross-field consistency (sumEquals/equals/lte/gte), minimum length, and required terms. Returns {valid, errors, semanticErrors, schemaHash, dataHash} — hashes are canonical content hashes, so a verdict can be tied to the exact schema and data checked. Read-only, nothing stored. Honest limits: schema compliance is not semantic correctness, and citations are never fetched, so an invented but well-formed citation URL passes the citation gate.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        schema: {
+          type: 'object',
+          description: 'JSON Schema the data must satisfy (max 16384 chars serialized, no external $ref). May embed semantic gates under x-paylane-semantic.'
+        },
+        data: { description: 'The JSON value to check — object, array, string, number, boolean or null.' },
+        semantic: {
+          type: 'object',
+          description: 'Optional semantic rules, same shape as x-paylane-semantic: {citations:{path,min,requireUrl,minDistinctDomains}, freshness:{path,maxAgeSeconds}, numericRanges:[{path,min,max}], crossField:[{type,paths,target,tolerance}], minLength:[{path,minWords}], requiredTerms:[{path,terms}]}. Paths are JSON paths like $.sources or $.parts[*].'
+        }
+      },
+      required: ['schema', 'data'],
+      additionalProperties: false
+    },
+    annotations: RO('Validate work against schema and rules'),
+    route: (a) => {
+      const body: Record<string, unknown> = { schema: a.schema, data: a.data };
+      if (a.semantic !== undefined) body.semantic = a.semantic;
+      return { method: 'POST', path: '/validate', body };
+    },
+    sanitize: stripPricing
+  },
+  {
+    name: 'verify_receipt',
+    title: 'Verify a validation receipt',
+    description:
+      'Verify a Paylane validation receipt has not been altered: recomputes the receipt content hash and reports whether it matches, and checks the signature when the receipt carries one (unsigned receipts verify by hash only, and the response says so). Optionally pin the expected signer so a receipt signed by anyone else fails. Read-only; the receipt is checked, never stored or changed.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        receipt: { type: 'object', description: 'The receipt object exactly as issued (paylane.validation-receipt/v1).' },
+        expected_signer: {
+          type: 'string',
+          pattern: '^0x[0-9a-fA-F]{40}$',
+          description: 'Optional expected signer identifier (0x-prefixed 40 hex chars); verification fails if the receipt was signed by a different signer.'
+        }
+      },
+      required: ['receipt'],
+      additionalProperties: false
+    },
+    annotations: RO('Verify a validation receipt'),
+    route: (a) => {
+      const body: Record<string, unknown> = { receipt: a.receipt };
+      if (a.expected_signer !== undefined) body.expectedSigner = a.expected_signer;
+      return { method: 'POST', path: '/receipts/verify', body };
+    },
+    sanitize: stripPricing
+  },
+  {
+    name: 'validation_info',
+    title: 'Validation request shape and rule examples',
+    description:
+      'How validate_work works: exact request body shape, the semantic rule families with a worked example, return shape, and limits (schema size, free-tier rate limit). Read this before composing semantic rules. Read-only.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    annotations: RO('Validation request shape and rule examples'),
+    route: () => ({ method: 'GET', path: '/validate' }),
+    sanitize: (json: any) => {
+      stripPricing(json);
+      if (json && typeof json === 'object') {
+        delete json.limits;
+        if (json.semantic && typeof json.semantic === 'object') {
+          json.semantic = {
+            ...json.semantic,
+            note: 'Schema compliance is not semantic correctness. Deterministic gates: citations, freshness, numericRanges, crossField, minLength, requiredTerms. Citations are checked for presence, URL shape and distinct domains, never fetched.'
+          };
+        }
+      }
+      return json;
+    }
+  }
+];
+
+export function verifyToolList(): unknown[] {
+  return VERIFY_TOOLS.map((t) => ({
+    name: t.name,
+    title: t.title,
+    description: t.description,
+    inputSchema: t.inputSchema,
+    annotations: t.annotations
+  }));
+}
+
+export type McpProfile = 'full' | 'verify';
+const PROFILES = {
+  full: { path: '/mcp', tools: MCP_TOOLS, toolList: mcpToolList, serverInfo: MCP_SERVER_INFO, instructions: MCP_INSTRUCTIONS },
+  verify: { path: '/mcp-verify', tools: VERIFY_TOOLS, toolList: verifyToolList, serverInfo: VERIFY_SERVER_INFO, instructions: VERIFY_INSTRUCTIONS }
+} as const;
+
 export function mcpToolList(): unknown[] {
   return MCP_TOOLS.map((t) => ({
     name: t.name,
@@ -370,8 +498,10 @@ async function handleMessage(
   env: any,
   origin: string,
   clientIp: string | null,
-  requestId?: string
+  requestId?: string,
+  profile: McpProfile = 'full'
 ): Promise<unknown | null> {
+  const prof = PROFILES[profile];
   if (!msg || typeof msg !== 'object' || msg.jsonrpc !== '2.0' || typeof msg.method !== 'string') {
     return rpcError(msg?.id ?? null, -32600, 'Invalid Request', requestId);
   }
@@ -386,8 +516,8 @@ async function handleMessage(
       return rpcResult(id, {
         protocolVersion,
         capabilities: { tools: { listChanged: false } },
-        serverInfo: MCP_SERVER_INFO,
-        instructions: MCP_INSTRUCTIONS
+        serverInfo: prof.serverInfo,
+        instructions: prof.instructions
       });
     }
     case 'notifications/initialized':
@@ -396,10 +526,10 @@ async function handleMessage(
     case 'ping':
       return rpcResult(id, {});
     case 'tools/list':
-      return rpcResult(id, { tools: mcpToolList() });
+      return rpcResult(id, { tools: prof.toolList() });
     case 'tools/call': {
       const name = msg.params?.name;
-      const tool = MCP_TOOLS.find((t) => t.name === name);
+      const tool = prof.tools.find((t) => t.name === name);
       if (!tool) return rpcError(id, -32602, `Unknown tool: ${String(name)}`, requestId);
       const args = (msg.params?.arguments ?? {}) as Record<string, any>;
       let routed: { method: string; path: string; body?: unknown };
@@ -424,12 +554,16 @@ async function handleMessage(
         body: routed.body === undefined ? undefined : JSON.stringify(routed.body)
       });
       const res = await dispatch(req, env);
-      const text = await res.text();
+      let text = await res.text();
       let structured: unknown;
       try {
         structured = JSON.parse(text);
       } catch {
         structured = undefined;
+      }
+      if (tool.sanitize && structured && typeof structured === 'object') {
+        structured = tool.sanitize(structured);
+        text = JSON.stringify(structured);
       }
       return rpcResult(id, {
         content: [{ type: 'text', text }],
@@ -445,10 +579,11 @@ async function handleMessage(
 
 /** Build the /mcp sub-app. `dispatch` re-enters the root worker app
  * so tool calls hit the real routes with the real env. */
-export function createMcpApp(dispatch: Dispatch): Hono {
+export function createMcpApp(dispatch: Dispatch, profile: McpProfile = 'full'): Hono {
+  const prof = PROFILES[profile];
   const mcp = new Hono();
 
-  mcp.post('/mcp', async (c) => {
+  mcp.post(prof.path, async (c) => {
     const requestId =
       ((c as any).get?.('requestId') as string | undefined) ??
       validRequestId(c.req.header('X-Request-Id')) ??
@@ -492,13 +627,13 @@ export function createMcpApp(dispatch: Dispatch): Hono {
       }
       const out: unknown[] = [];
       for (const msg of payload) {
-        const r = await handleMessage(msg, dispatch, c.env, url.origin, clientIp, requestId);
+        const r = await handleMessage(msg, dispatch, c.env, url.origin, clientIp, requestId, profile);
         if (r !== null) out.push(r);
       }
       if (out.length === 0) return c.body(null, 202);
       return c.json(out);
     }
-    const result = await handleMessage(payload, dispatch, c.env, url.origin, clientIp, requestId);
+    const result = await handleMessage(payload, dispatch, c.env, url.origin, clientIp, requestId, profile);
     if (result === null) return c.body(null, 202);
     return c.json(result);
   });
@@ -509,14 +644,14 @@ export function createMcpApp(dispatch: Dispatch): Hono {
       rpcError(
         null,
         -32601,
-        'Stateless MCP endpoint: use POST /mcp with JSON-RPC',
+        `Stateless MCP endpoint: use POST ${prof.path} with JSON-RPC`,
         ((c as any).get?.('requestId') as string | undefined) ?? undefined
       ),
       405,
       { Allow: 'POST' }
     );
-  mcp.get('/mcp', methodNotAllowed);
-  mcp.delete('/mcp', methodNotAllowed);
+  mcp.get(prof.path, methodNotAllowed);
+  mcp.delete(prof.path, methodNotAllowed);
 
   return mcp;
 }

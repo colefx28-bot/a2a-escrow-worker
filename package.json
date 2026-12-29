@@ -23,7 +23,8 @@
     "test:desk": "tsx test/desk.ts && tsx test/desk-routes.ts && tsx test/desk-routes-2.ts && tsx test/counters.ts && tsx test/rpc.ts",
     "desk:live": "tsx scripts/desk-live-test.ts",
     "deploy": "cf deploy",
-    "cf-typegen": "cf workers types"
+    "cf-typegen": "cf workers types",
+    "test:mcp-verify": "tsx test/mcp-verify.ts"
   },
   "dependencies": {
     "@cfworker/json-schema": "^4.2.0",

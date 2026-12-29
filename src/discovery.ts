@@ -499,6 +499,14 @@ ${LIMITATIONS.map((l) => `- ${l}`).join('\n')}
         '/receipts/verify': { post: { operationId: 'verifyReceipt', summary: 'Verify a paylane validation receipt (hash/signature when bound)', requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', required: ['receipt'], properties: { receipt: { type: 'object' }, expectedSigner: { type: 'string' } } } } } }, responses: { '200': json('Verification result'), '400': json('MISSING_FIELDS') } } },
         '/.well-known/agent-card.json': { get: { operationId: 'agentCard', summary: 'A2A v1.0 Agent Card (caps, fees, unaudited status, HTTP+JSON + JSONRPC interfaces)', responses: { '200': json('Agent Card') } } },
         '/message:stream': { post: { operationId: 'a2aStreamUnsupported', summary: 'A2A streaming not supported (capabilities.streaming=false)', responses: { '400': json('UnsupportedOperation {error:{code:-32004}}') } } },
+        '/mcp-verify': {
+          post: {
+            operationId: 'mcpVerify',
+            summary: 'Paylane Verify read-only MCP endpoint (stateless streamable HTTP, keyless): validate_work (JSON Schema + semantic rules), verify_receipt, validation_info. No deal, wallet, fee or payment tools.',
+            requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', additionalProperties: true } } } },
+            responses: { '200': json('JSON-RPC response'), '202': { description: 'Notification accepted' }, '403': json('Origin not allowed') }
+          }
+        },
         '/mcp': {
           post: {
             operationId: 'mcp',
