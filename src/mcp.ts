@@ -378,7 +378,7 @@ export const VERIFY_TOOLS: McpTool[] = [
       type: 'object',
       properties: {
         schema: { type: 'object', description: 'JSON Schema (draft-07) the work must satisfy, max 16384 characters. Must constrain something, e.g. {"type":"object","required":["answer"]}.' },
-        data: { description: 'The JSON work to check: object, array, string, number, boolean or null.' },
+        data: { anyOf: [{ type: 'object' }, { type: 'array' }, { type: 'string' }, { type: 'number' }, { type: 'boolean' }, { type: 'null' }], description: 'The JSON work to check: object, array, string, number, boolean or null.' },
         semantic: { type: 'object', description: 'Optional rules: {citations, freshness, numericRanges, crossField, minLength, requiredTerms}. Call validation_info for a worked example.' },
         sources_path: { type: 'string', description: 'Optional path in the work to its sources, e.g. $.sources: an array of up to 5 URLs or {url, quote} objects. Each page is opened.' }
       },
