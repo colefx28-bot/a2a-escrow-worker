@@ -23,7 +23,7 @@ import { deliverableErrors, schemaProblem } from './utils/schema';
 import { semanticErrors, semanticProblem, SEMANTIC_EXAMPLE } from './utils/semantic';
 import { canonicalHash } from './utils/canonical';
 import { PERMIT_TYPES, permitDomain, permitParts, verifyPermit, buildVerdict, deskDeliverMessage, deskWorkMessage, deskAuthorizeMessage, usdcDomainName, verifyPartyMessage } from './utils/desk';
-import { rpcUrlsForChain } from './utils/rpc';
+import { publicClientForEnv } from './utils/rpc';
 import { buildReceipt, dealHasReceipt, receiptSignerAddress, signReceipt, verifyReceipt } from './utils/receipt';
 import { getCommittedVolume, getSafetyCaps } from './utils/limits';
 import { pendingAdd } from './utils/pending';
@@ -55,6 +55,8 @@ type Bindings = {
   RECEIPT_SIGNING_KEY?: string;
   // Read only to refuse receipt-signing with the relayer key.
   RELAYER_PRIVATE_KEY?: string;
+  BASE_RPC_URL?: string;
+  BASE_RPC_SECRET_URL?: string;
   DESK_ENABLED?: string;
   // While the desk is off: the one buyer address allowed to use it.
   DESK_TEST_BUYER?: string;
@@ -319,14 +321,14 @@ async function reserveDailyVolume(
  *  (security review 2026-12-27); the full error is logged. */
 function publicRelayerError(error: string | undefined): string {
   if (!error) return 'RELAYER_ERROR';
-  if (error.startsWith('RPC_UNAVAILABLE')||error.startsWith('TX_REJECTED')) return error.slice(0,220);
   const m = error.match(/TX_REVERTED_ON_CHAIN(?::[A-Z_]+)?/);
   if (m) return m[0];
   for (const code of [
     'CONFIRMATION_TIMEOUT_PENDING_UNKNOWN',
     'RELAYER_MISCONFIGURED',
     'VAULT_HAS_NO_CODE_ON_CONFIGURED_CHAIN',
-    'RPC_UNAVAILABLE'
+    'RPC_UNAVAILABLE',
+    'TX_REJECTED'
   ]) {
     if (error.includes(code)) return code;
   }
@@ -600,12 +602,12 @@ function chainIdForRevenue(env: Bindings): number {
 }
 
 
+/** One USDC view call through the shared failover (null = unavailable). */
 async function usdcEthCall(env: Bindings, data: string): Promise<string|null> {
-  const xc=x402Chain(env);
-  for (const url of rpcUrlsForChain(xc.chainId===CHAIN_MAINNET, (env as any).BASE_RPC_URL)) {
-    try { const r=await fetch(url,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:1,method:'eth_call',params:[{to:xc.usdc,data},'latest']})});
-      const j:any=await r.json(); if(j.result) return BigInt(j.result).toString(); } catch {}
-  } return null;
+  try{
+    const out=await publicClientForEnv(env).call({to:x402Chain(env).usdc as Address,data:data as `0x${string}`});
+    return out.data?BigInt(out.data).toString():null;
+  }catch{ return null; }
 }
 async function usdcNonce(env: Bindings, owner: string): Promise<string|null> {
   return usdcEthCall(env,'0x7ecebe00'+owner.toLowerCase().replace('0x','').padStart(64,'0'));
@@ -658,11 +660,11 @@ async function submitPermit(c:any, deal:any, permit:any): Promise<{ok:boolean,er
   // on-chain (2026-12-28 live test: RPC estimate failure was misread
   // as revert, allowance was 0, fund reverted). Otherwise fail here.
   if(!result.ok && String(result.error).includes('TX_REVERTED')){
-    const allowance=await usdcEthCall(c.env,'0xdd62ed3e'+deal.payer.toLowerCase().replace('0x','').padStart(64,'0')+String(c.env.VAULT_ADDRESS).toLowerCase().replace('0x','').padStart(64,'0'));
-    if(allowance!==null && BigInt(allowance)>=BigInt(deal.amountRaw)) return {ok:true,txHash:result.txHash};
-    return {ok:false,error:'PERMIT_REVERTED_NO_ALLOWANCE:'+String(result.error).slice(0,160),txHash:result.txHash};
+    const allowance=await usdcAllowance(c.env,deal.payer);
+    if(allowance!==null && allowance>=BigInt(deal.amountRaw)) return {ok:true,txHash:result.txHash};
+    return {ok:false,error:'PERMIT_REVERTED_NO_ALLOWANCE',txHash:result.txHash};
   }
-  return {ok:result.ok,error:result.ok?undefined:(String(result.error).startsWith('RPC_UNAVAILABLE')?String(result.error).slice(0,220):publicRelayerError(result.error)),txHash:result.txHash};
+  return {ok:result.ok,error:result.ok?undefined:publicRelayerError(result.error),txHash:result.txHash};
 }
 /** The delivery window the deal was created with. Signed intents must
  *  match it exactly (D5, 2026-12-28): a window signed as 0 on a 24h

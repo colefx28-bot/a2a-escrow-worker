@@ -15,45 +15,39 @@
 // already succeeded) because every health/relayer/deal call went to
 // base-rpc.publicnode.com alone, which is slow/unreliable from
 // Cloudflare Workers egress even though it answers fine from elsewhere.
-// All paths now go through a viem `fallback` transport over an ordered
-// endpoint list with a short per-attempt timeout and no same-endpoint
-// retries: a hanging endpoint costs one timeout, then the next endpoint
-// answers. If EVERY endpoint fails the call still throws — fail closed,
-// never silently proceed (health reports RPC_UNAVAILABLE, relayer
-// refuses, exactly as before).
+// Every call now goes through failoverTransport below: an ordered list,
+// ONE short attempt per endpoint, and a cooldown so an endpoint that just
+// refused (HTTP 429) or hung is tried last for a while. If every endpoint
+// fails the call throws: fail closed, never silently proceed.
 //
-// Endpoint order = observed latency from the VM on 2026-12-27
-// (eth_chainId + eth_getCode on the mainnet vault, 3 rounds each):
-// publicnode ~70-690 ms, drpc ~245-311 ms steady, 1rpc ~143-1111 ms.
-// Rejected in the same probe: blastapi (timeouts / compute-unit limit),
-// meowrpc (timeout + bad getCode), tenderly gateway (rate limit on
-// getCode). mainnet.base.org is fast from the VM but unreachable from
-// Workers egress, so it stays LAST as a harmless final fallback.
+// Do not retry the same endpoint in place (2026-12-28): 3 tries x 4 s on a
+// rate-limited primary outlasted the 10 s health budget, so the healthy
+// second endpoint was never reached.
 //
-// Env: BASE_RPC_URL overrides the primary endpoint (it is tried first,
-// the built-in list for its chain family follows); VAULT_ADDRESS picks
-// the chain when BASE_RPC_URL is unset. Both optional — unset means
-// Sepolia.
-import { createPublicClient, fallback, http, type Address, type Chain, type PublicClient, type Transport } from 'viem';
+// Public endpoints limit by caller IP, and Workers share egress IPs with
+// everyone else, so a dedicated endpoint is the real fix. Order used:
+//   BASE_RPC_SECRET_URL  dedicated endpoint, may contain an API key; set it
+//                        with `wrangler secret put`, never in a config file
+//   BASE_RPC_URL         plain var, public endpoints only
+//   built-in list        for the same chain family
+// The configured URL's family ('sepolia' in it, or not) picks the chain.
+import { createPublicClient, createTransport, http, shouldThrow, type Address, type Chain, type PublicClient, type Transport } from 'viem';
 import { base, baseSepolia } from 'viem/chains';
 
 export const SEPOLIA_RPC_URLS = ['https://sepolia.base.org'];
 export const MAINNET_RPC_URLS = [
-  // drpc first (2026-12-28 live desk test): publicnode estimateGas
-  // timed out / HTTP-errored from Workers egress, misread as revert.
-  'https://base.drpc.org',
-  'https://1rpc.io/base',
   'https://base-rpc.publicnode.com',
-  // Last: unreachable from Cloudflare Workers egress (2026-12-27), but
-  // harmless as a final fallback if that ever changes.
-  'https://mainnet.base.org'
+  'https://base.drpc.org',
+  'https://base-mainnet.public.blastapi.io',
+  'https://mainnet.base.org', // was unreachable from Workers egress 2026-12-27
+  'https://1rpc.io/base' // often over quota; answers 410 to eth_estimateGas
 ];
 export const SEPOLIA_RPC_URL = SEPOLIA_RPC_URLS[0];
 export const MAINNET_RPC_URL = MAINNET_RPC_URLS[0];
 
 /** Per-attempt timeout for read calls. A dead endpoint must cost
  *  seconds, not the old 8 s timeout x viem's 3 default retries. */
-export const RPC_READ_ATTEMPT_TIMEOUT_MS = 4000;
+export const RPC_READ_ATTEMPT_TIMEOUT_MS = 2000;
 /** Per-attempt timeout for write (relayer/eip3009 submission) calls.
  *  Longer than reads: if eth_sendRawTransaction was accepted but the
  *  response hangs, failover resubmits the same signed tx to the next
@@ -74,6 +68,17 @@ export const V2_MAINNET_VAULT = '0x6fd4F9F398A76753F9A4BB3d91Cd1248dda4a1AA';
 export interface RpcEnv {
   VAULT_ADDRESS?: Address | string;
   BASE_RPC_URL?: string;
+  BASE_RPC_SECRET_URL?: string;
+}
+
+/** The operator's endpoint: the dedicated secret one when it is a usable
+ *  URL, else the plain var. */
+export function configuredRpcUrl(env: RpcEnv): string | undefined {
+  return isRpcUrl(env.BASE_RPC_SECRET_URL) ? env.BASE_RPC_SECRET_URL!.trim() : env.BASE_RPC_URL;
+}
+/** False for a set-but-unusable value, e.g. a bare API key. */
+export function isRpcUrl(value: string | undefined): boolean {
+  return !!value && /^https:\/\/[^\s]+$/.test(value.trim());
 }
 
 /** Chain for a vault address: a known Sepolia vault => baseSepolia,
@@ -108,9 +113,8 @@ export function rpcUrlsForChain(isMainnet: boolean, configuredUrl?: string): str
  * list follows the vault's chain; with neither set, Sepolia.
  */
 export function rpcUrlsForEnv(env: RpcEnv): string[] {
-  if (env.BASE_RPC_URL) {
-    return rpcUrlsForChain(!env.BASE_RPC_URL.includes('sepolia'), env.BASE_RPC_URL);
-  }
+  const configured = configuredRpcUrl(env);
+  if (configured) return rpcUrlsForChain(!configured.includes('sepolia'), configured);
   const chain = chainForVault(env.VAULT_ADDRESS);
   return rpcUrlsForChain(chain.id === base.id);
 }
@@ -123,23 +127,65 @@ export function rpcUrlForEnv(env: RpcEnv): string {
   return rpcUrlsForEnv(env)[0];
 }
 
+const COOLDOWN_MS = 30_000;
+interface EndpointState { failedAt: number; reason: string }
+/** Per isolate. An endpoint here failed recently and is tried last. */
+const failing = new Map<string, EndpointState>();
+
+function reasonOf(err: any): string {
+  if (typeof err?.status === 'number') return `HTTP_${err.status}`;
+  return err?.name === 'TimeoutError' ? 'TIMEOUT' : 'ERROR';
+}
+/** Last known state per endpoint, for /health. Never includes messages:
+ *  they can carry the full URL. */
+export function endpointState(url: string): string {
+  const s = failing.get(url);
+  return s && Date.now() - s.failedAt < COOLDOWN_MS ? s.reason : 'ok';
+}
+
 /**
- * Failover transport over the given endpoints, tried in order.
- * retryCount 0 both per-endpoint and for the fallback as a whole:
- * a failing endpoint is abandoned for the next one immediately
- * instead of being retried in place. viem's default shouldThrow
- * still applies, so deterministic errors (contract revert, rejected
- * tx) throw immediately without walking the list. If every endpoint
- * fails, the last error throws — callers fail closed.
+ * Failover transport: endpoints in order, those that failed in the last
+ * 30 s last. One attempt each, then (reads only) one more round, since a
+ * 429 is often gone a moment later. Deterministic errors (a contract
+ * revert, a rejected tx) throw at once without walking the list. A signed
+ * transaction gets a single round: the relayer resolves ambiguity by hash.
  */
 export function failoverTransport(
   urls: string[],
   attemptTimeoutMs: number = RPC_READ_ATTEMPT_TIMEOUT_MS
 ): Transport {
-  return fallback(
-    urls.map((url) => http(url, { timeout: attemptTimeoutMs, retryCount: 0 })),
-    { retryCount: 0, rank: false }
-  );
+  return (config) => {
+    const endpoints = urls.map((url) => ({
+      url,
+      transport: http(url, { timeout: attemptTimeoutMs, retryCount: 0 })({ ...config, retryCount: 0 })
+    }));
+    return createTransport({
+      key: 'paylane-failover',
+      name: 'Paylane RPC failover',
+      type: 'failover',
+      retryCount: 0,
+      async request(args: any) {
+        const rounds = args.method === 'eth_sendRawTransaction' ? 1 : 2;
+        let lastError: unknown;
+        for (let round = 0; round < rounds; round++) {
+          if (round > 0) await new Promise((r) => setTimeout(r, 250));
+          const cooling = (e: { url: string }) => (endpointState(e.url) === 'ok' ? 0 : 1);
+          for (const e of [...endpoints].sort((x, y) => cooling(x) - cooling(y))) {
+            try {
+              const result = await e.transport.request(args);
+              failing.delete(e.url);
+              return result as any;
+            } catch (err: any) {
+              if (shouldThrow(err)) throw err;
+              lastError = err;
+              failing.set(e.url, { failedAt: Date.now(), reason: reasonOf(err) });
+            }
+          }
+        }
+        throw lastError;
+      }
+    });
+  };
 }
 
 /**
@@ -156,8 +202,9 @@ export function publicClientForEnv(env: RpcEnv): PublicClient {
   // concrete chain clients are not mutually assignable (viem's OP-stack
   // block types differ) and a union return type fails tsc (TS2719).
   let chain: Chain;
-  if (env.BASE_RPC_URL) {
-    chain = env.BASE_RPC_URL.includes('sepolia') ? baseSepolia : base;
+  const configured = configuredRpcUrl(env);
+  if (configured) {
+    chain = configured.includes('sepolia') ? baseSepolia : base;
   } else {
     chain = chainForVault(env.VAULT_ADDRESS);
   }

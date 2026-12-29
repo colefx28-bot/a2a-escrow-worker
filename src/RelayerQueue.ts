@@ -6,6 +6,7 @@ import { maybeAppendBuilderCode } from './utils/builderCode';
 import {
   failoverTransport,
   rpcUrlsForChain,
+  configuredRpcUrl,
   RPC_READ_ATTEMPT_TIMEOUT_MS,
   RPC_WRITE_ATTEMPT_TIMEOUT_MS
 } from './utils/rpc';
@@ -14,6 +15,7 @@ interface Env {
   RELAYER_PRIVATE_KEY: `0x${string}`;
   VAULT_ADDRESS: Address;
   BASE_RPC_URL?: string;
+  BASE_RPC_SECRET_URL?: string;
   RELAYER_ALLOW_MAINNET?: string;
   // ERC-8021 Builder Code attribution opt-in ('1' enables; default
   // OFF — see utils/builderCode.ts for why and the enable gate).
@@ -186,12 +188,12 @@ function chainForVault(vaultAddress: Address, env: Env) {
     // fail-closed family check as utils/eip3009.ts). The configured
     // mainnet URL, if any, is primary; built-in mainnet endpoints
     // follow it as failover (utils/rpc.ts).
-    if (env.BASE_RPC_URL?.includes('sepolia')) {
+    if (configuredRpcUrl(env)?.includes('sepolia')) {
       throw new Error(
         'BASE_RPC_URL_CHAIN_MISMATCH: BASE_RPC_URL looks like Sepolia but VAULT_ADDRESS routes to mainnet — refusing to submit.'
       );
     }
-    return { chain: base, rpcUrls: rpcUrlsForChain(true, env.BASE_RPC_URL) };
+    return { chain: base, rpcUrls: rpcUrlsForChain(true, configuredRpcUrl(env)) };
   }
   throw new Error(
     `UNKNOWN_VAULT_CHAIN: VAULT_ADDRESS ${vaultAddress} is not a known Sepolia vault and RELAYER_ALLOW_MAINNET is not set — refusing to guess a chain for the relayer key.`

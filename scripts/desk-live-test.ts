@@ -3,15 +3,17 @@
 //
 //   npm run desk:live
 //
-// It makes two throwaway wallets, saves them in .desk-test-wallets.json
-// (gitignored, readable by you only) and prints an address. Send exactly
+// It makes two throwaway wallets, saves them in
+// ~/.paylane/desk-test-wallets.json (readable by you only) and prints an
+// address. Not in the working folder: a run in /tmp once lost its keys. Send exactly
 // 1 USDC on Base there: that deposit is the go-ahead, the rest is automatic.
 // Keys stay on this machine; only signatures are sent. No ETH is needed.
 // Keep the file until you have moved the 0.98 USDC out of the provider wallet.
 //
 // Own wallets instead: BUYER_KEY=0x… PROVIDER_KEY=0x… CONFIRM_SPEND=1
 declare const process: { env: Record<string, string | undefined>; exit(code: number): never };
-import { chmodSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { createPublicClient, http, parseAbi } from 'viem';
 import { base } from 'viem/chains';
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
@@ -37,11 +39,14 @@ function must(ok: unknown, what: string) {
   console.log(`  FAIL  ${what}\n\nSTOPPED. Leave the desk off.${dealId ? ` Deal ${dealId}` : ''}`);
   process.exit(1);
 }
-const FILE = '.desk-test-wallets.json';
+const DIR = `${homedir()}/.paylane`;
+// A file from an older version of this script is still used if present.
+const FILE = existsSync('.desk-test-wallets.json') ? '.desk-test-wallets.json' : `${DIR}/desk-test-wallets.json`;
 const auto = !process.env.BUYER_KEY && !process.env.PROVIDER_KEY;
 if (auto && !existsSync(FILE)) {
+  mkdirSync(DIR, { recursive: true, mode: 0o700 });
   writeFileSync(FILE, JSON.stringify({ BUYER_KEY: generatePrivateKey(), PROVIDER_KEY: generatePrivateKey() }, null, 2), { mode: 0o600 });
-  chmodSync(FILE, 0o600);
+  console.log(`Wallet keys saved in ${FILE}. BACK THIS FILE UP before sending money: no file, no refund.\n`);
 }
 const keys: Record<string, string | undefined> = auto ? JSON.parse(readFileSync(FILE, 'utf8')) : process.env;
 const key = (name: string) => {

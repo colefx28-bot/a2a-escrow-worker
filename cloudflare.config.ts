@@ -33,7 +33,7 @@ export default defineConfig({
 			}),
 		],
 		env: {
-			BASE_RPC_URL: bindings.text("https://base.drpc.org"),
+			BASE_RPC_URL: bindings.text("https://base-rpc.publicnode.com"),
 			DAILY_VOLUME_CAP_USDC: bindings.text("500"),
 			DESK_ENABLED: bindings.text("0"),
 			FEE_SINK_ADDRESS: bindings.text("0x44b28353654bf6E94687aD3af17583263c2d6834"),

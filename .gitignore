@@ -17,3 +17,4 @@ __pycache__/
 
 # Throwaway wallets made by npm run desk:live
 .desk-test-wallets.json
+.keys/

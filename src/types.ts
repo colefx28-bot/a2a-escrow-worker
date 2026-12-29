@@ -119,6 +119,9 @@ export interface Env {
   FEE_SINK_ADDRESS?: `0x${string}`;
   RELAYER_PRIVATE_KEY?: `0x${string}`;
   BASE_RPC_URL?: string;
+  // Dedicated Base endpoint, may contain an API key: secret only
+  // (`wrangler secret put BASE_RPC_SECRET_URL`), never in a config file.
+  BASE_RPC_SECRET_URL?: string;
   // Safety caps enforced at deal creation (POST /deals) — USDC decimal
   // strings, set as plain worker vars (wrangler.jsonc `vars` / dashboard),
   // NOT secrets. Unset/invalid/non-positive => defaults 100 / 500 USDC;

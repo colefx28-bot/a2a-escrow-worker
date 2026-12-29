@@ -20,7 +20,7 @@
     "test:provider-builder-receipt": "tsx test/provider-builder-receipt.ts",
     "test:hardening": "tsx test/hardening.ts",
     "test:a2a": "tsx test/a2a.ts",
-    "test:desk": "tsx test/desk.ts && tsx test/desk-routes.ts && tsx test/desk-routes-2.ts && tsx test/counters.ts",
+    "test:desk": "tsx test/desk.ts && tsx test/desk-routes.ts && tsx test/desk-routes-2.ts && tsx test/counters.ts && tsx test/rpc.ts",
     "desk:live": "tsx scripts/desk-live-test.ts",
     "deploy": "cf deploy",
     "cf-typegen": "cf workers types"

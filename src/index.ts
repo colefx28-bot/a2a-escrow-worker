@@ -21,7 +21,7 @@ import {
   structuredError,
   structuredOnError
 } from './utils/http';
-import { failoverTransport, rpcUrlsForChain, MAINNET_RPC_URLS, RPC_READ_ATTEMPT_TIMEOUT_MS, SEPOLIA_RPC_URLS } from './utils/rpc';
+import { configuredRpcUrl, endpointState, failoverTransport, isRpcUrl, rpcUrlsForChain, MAINNET_RPC_URLS, RPC_READ_ATTEMPT_TIMEOUT_MS, SEPOLIA_RPC_URLS } from './utils/rpc';
 
 export { IdempotencyDO } from './IdempotencyDO';
 export { RelayerQueue } from './RelayerQueue';
@@ -800,6 +800,11 @@ app.get('/health', async (c) => {
   return c.json(await healthInflight.promise);
 });
 
+const MULTICALL_VIEW_ABI = parseAbi([
+  'function getChainId() view returns (uint256)',
+  'function getEthBalance(address) view returns (uint256)'
+]);
+
 async function computeHealth(env: any, vault: `0x${string}`): Promise<Record<string, unknown>> {
   // Chain follows the configured deployment: BASE_RPC_URL decides the
   // endpoint (sepolia in the URL => Sepolia, else mainnet); without it,
@@ -808,7 +813,7 @@ async function computeHealth(env: any, vault: `0x${string}`): Promise<Record<str
   // the configured endpoint first, built-in endpoints for the same
   // chain family after it, short per-attempt timeout. All endpoints
   // down still means RPC_UNAVAILABLE — fail closed.
-  const envRpc = env?.BASE_RPC_URL as string | undefined;
+  const envRpc = configuredRpcUrl(env ?? {});
   const isMainnet = envRpc
     ? !envRpc.includes('sepolia')
     : vault.toLowerCase() === VAULT_MAINNET.toLowerCase() ||
@@ -852,6 +857,10 @@ async function computeHealth(env: any, vault: `0x${string}`): Promise<Record<str
   // from config/the checks above — nothing here can turn a problem
   // into a pass; `ready` is still problems.length === 0.
   checks.computedAt = new Date().toISOString();
+  // A dedicated endpoint keeps settlements off shared, rate-limited ones.
+  checks.rpcDedicated = isRpcUrl(envAny.BASE_RPC_SECRET_URL);
+  if (envAny.BASE_RPC_SECRET_URL && !checks.rpcDedicated) warnings.push('BASE_RPC_SECRET_URL_NOT_AN_HTTPS_URL_IGNORED');
+  else if (!checks.rpcDedicated) warnings.push('NO_DEDICATED_RPC_USING_PUBLIC_ENDPOINTS');
   checks.rpcEndpointCount = rpcEndpoints.length;
   checks.rpcAttemptTimeoutMs = RPC_READ_ATTEMPT_TIMEOUT_MS;
   checks.mockMode = envAny.MOCK_MODE === 'true';
@@ -869,26 +878,27 @@ async function computeHealth(env: any, vault: `0x${string}`): Promise<Record<str
       transport: failoverTransport(rpcEndpoints)
     });
     const timed = <T>(p: Promise<T>) =>
-      Promise.race([p, new Promise<never>((_, rej) => setTimeout(() => rej(new Error('RPC_TIMEOUT_10S')), 10000))]);
-    // All checks in parallel (balance is read for the expected owner;
-    // the owner read itself is verified against the same constant
-    // below). Sequential calls meant one slow endpoint stacked its
-    // latency into every step and any single failure after rpcChainId
-    // still reported RPC_UNAVAILABLE.
-    const [chainId, code, owner, feeSink, paused, relayerBal] = await timed(
-      Promise.all([
-        client.getChainId(),
-        client.getBytecode({ address: vault }),
-        client.readContract({ address: vault, abi: VAULT_ABI, functionName: 'owner' }),
-        client.readContract({ address: vault, abi: VAULT_ABI, functionName: 'feeSink' }),
-        client.readContract({ address: vault, abi: VAULT_ABI, functionName: 'paused' }),
-        client.getBalance({ address: (relayerAddress ?? '0x890598dDD178a78cf840419c9121b412C7CCa0EC') as `0x${string}` })
-      ])
-    );
-    checks.rpcChainId = chainId;
-    if (chainId !== expectedChainId) problems.push(`RPC_CHAIN_MISMATCH: expected ${expectedChainId}, got ${chainId}`);
-    checks.vaultHasCode = !!code && code !== '0x';
-    if (!checks.vaultHasCode) problems.push('VAULT_HAS_NO_CODE');
+      Promise.race([p, new Promise<never>((_, rej) => setTimeout(() => rej(new Error('RPC_TIMEOUT_15S')), 15000))]);
+    // ONE eth_call through Multicall3 instead of six parallel requests:
+    // six at once is what trips public rate limits, and any one failing
+    // reported the whole RPC as down. owner() answering proves the vault
+    // has code, so a separate getCode is not needed.
+    const mc = client.chain.contracts.multicall3.address;
+    const [chainId, owner, feeSink, paused, relayerBal] = (await timed(
+      client.multicall({
+        allowFailure: false,
+        contracts: [
+          { address: mc, abi: MULTICALL_VIEW_ABI, functionName: 'getChainId' },
+          { address: vault, abi: VAULT_ABI, functionName: 'owner' },
+          { address: vault, abi: VAULT_ABI, functionName: 'feeSink' },
+          { address: vault, abi: VAULT_ABI, functionName: 'paused' },
+          { address: mc, abi: MULTICALL_VIEW_ABI, functionName: 'getEthBalance', args: [(relayerAddress ?? '0x890598dDD178a78cf840419c9121b412C7CCa0EC') as `0x${string}`] }
+        ] as any
+      })
+    )) as [bigint, string, string, boolean, bigint];
+    checks.rpcChainId = Number(chainId);
+    if (Number(chainId) !== expectedChainId) problems.push(`RPC_CHAIN_MISMATCH: expected ${expectedChainId}, got ${chainId}`);
+    checks.vaultHasCode = true;
     checks.vaultOwner = owner;
     checks.vaultFeeSink = feeSink;
     checks.vaultPaused = paused;
@@ -913,8 +923,13 @@ async function computeHealth(env: any, vault: `0x${string}`): Promise<Record<str
     // Do not echo the raw RPC exception to unauthenticated callers
     // (endpoint internals); log it and report the fixed code.
     console.error('health RPC check failed:', e?.message ?? String(e));
-    problems.push('RPC_UNAVAILABLE');
+    // An answer that is not this vault is a config problem, not an outage.
+    const noVault = /returned no data|reverted/i.test(String(e?.message ?? ''));
+    if (noVault) checks.vaultHasCode = false;
+    problems.push(noVault ? 'VAULT_NOT_FOUND_AT_ADDRESS' : 'RPC_UNAVAILABLE');
   }
+  // From the last 30 s in this isolate: which endpoint is refusing us?
+  checks.rpcEndpointState = Object.fromEntries(rpcEndpoints.map((u) => [redactRpcUrl(u), endpointState(u)]));
   checks.cacheTtlMs = problems.length === 0 ? 30_000 : 5_000;
   checks.summary = {
     config: problems.some((x) =>

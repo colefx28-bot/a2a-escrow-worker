@@ -16,7 +16,7 @@
 import { Hono } from 'hono';
 import { createPublicClient, parseAbi } from 'viem';
 import { base } from 'viem/chains';
-import { failoverTransport, rpcUrlsForChain } from './utils/rpc';
+import { configuredRpcUrl, failoverTransport, rpcUrlsForChain } from './utils/rpc';
 import { canonicalJson } from './utils/canonical';
 import {
   ERC8004_AGENT_ID,
@@ -53,7 +53,8 @@ function store(key: string, body: unknown): void {
 function mainnetClient(env: any) {
   // ERC-8004 registration lives on Base mainnet regardless of which
   // chain this worker settles; always read mainnet.
-  const urls = rpcUrlsForChain(true, env?.BASE_RPC_URL?.includes('sepolia') ? undefined : env?.BASE_RPC_URL);
+  const configured = configuredRpcUrl(env ?? {});
+  const urls = rpcUrlsForChain(true, configured?.includes('sepolia') ? undefined : configured);
   return createPublicClient({ chain: base, transport: failoverTransport(urls) });
 }
 

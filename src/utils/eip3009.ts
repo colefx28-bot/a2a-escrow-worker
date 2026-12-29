@@ -2,7 +2,7 @@ import { createWalletClient, parseAbi } from 'viem';
 import { baseSepolia, base } from 'viem/chains';
 import { privateKeyToAccount } from 'viem/accounts';
 import { EIP3009Authorization, Env } from '../types';
-import { failoverTransport, rpcUrlsForChain, RPC_WRITE_ATTEMPT_TIMEOUT_MS } from './rpc';
+import { configuredRpcUrl, failoverTransport, rpcUrlsForChain, RPC_WRITE_ATTEMPT_TIMEOUT_MS } from './rpc';
 import { builderCodeAttributionEnabled, erc8021Suffix } from './builderCode';
 
 const USDC_ABI = parseAbi([
@@ -34,7 +34,7 @@ export async function submitEIP3009Relay(
   // in utils/rpc.ts (URL contains 'sepolia' => Sepolia, else mainnet):
   // a configured URL whose family contradicts the target chain is a
   // misconfiguration, not something to silently submit through.
-  const rpcUrl = env.BASE_RPC_URL;
+  const rpcUrl = configuredRpcUrl(env);
   if (rpcUrl) {
     const urlIsSepolia = rpcUrl.includes('sepolia');
     if (urlIsSepolia === isMainnet) {
