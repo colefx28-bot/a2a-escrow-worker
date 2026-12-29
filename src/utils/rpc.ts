@@ -137,7 +137,7 @@ export function failoverTransport(
   attemptTimeoutMs: number = RPC_READ_ATTEMPT_TIMEOUT_MS
 ): Transport {
   return fallback(
-    urls.map((url) => http(url, { timeout: attemptTimeoutMs, retryCount: 2, retryDelay: 500 })),
+    urls.map((url) => http(url, { timeout: attemptTimeoutMs, retryCount: 0 })),
     { retryCount: 0, rank: false }
   );
 }
