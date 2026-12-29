@@ -198,24 +198,14 @@ export const MCP_TOOLS: McpTool[] = [
           },
           additionalProperties: true
         },
-        intent: { type: 'object', description: 'Optional DealIntent object passed through for SDK compatibility; must match the signed typed data (including deliveryWindow).' }
+        intent: { type: 'object', description: 'Required DealIntent object (sign.dealIntent.message from create_deal) passed through for SDK compatibility; must match the signed typed data (including deliveryWindow).' }
       },
-      required: ['deal_id', 'signature'],
+      required: ['deal_id', 'signature', 'intent'],
       additionalProperties: false
     },
     annotations: { title: 'Settle deal (schema-verified)', readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     route: (a) => {
-      const paymentPayload: Record<string, unknown> = { signature: a.signature };
-      if (a.permit !== undefined) paymentPayload.permit = a.permit;
-      const body: Record<string, unknown> = {
-        dealId: a.deal_id,
-        paymentPayload,
-        deliverablePayload: a.deliverable_payload ?? null
-      };
-      if (a.intent !== undefined) {
-        body.intent = a.intent;
-        body.signature = a.signature;
-      }
+      const body: Record<string, unknown> = { dealId: a.deal_id, intent: a.intent, signature: a.signature, deliverablePayload: a.deliverable_payload ?? null };
       return { method: 'POST', path: '/v2/x402/settle', body };
     }
   },

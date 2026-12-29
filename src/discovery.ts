@@ -125,8 +125,8 @@ package (paylane-mcp) with the same tools ships in the repo under mcp/.
 ## How a deal works
 
 1. POST /deals {payer, payee, amountRaw, expectedSchema, mode?} -> dealId + sign.dealIntent typed data (+ sign.permit when required)
-2. Buyer signs off-chain (no ETH, no transaction). Verify every field first.
-3. POST /v2/x402/settle {dealId, paymentPayload:{signature, permit?}, deliverablePayload} — validated, then settled/funded by the relayer
+2. Buyer signs DealIntent + USDC permit off-chain, sends ONLY to Paylane desk (gasless). Verify every field first.
+3. POST /v2/x402/settle {dealId, intent, signature, deliverablePayload} — validated, then settled/funded by the relayer
 4. Held: POST /deals/{dealId}/release {deliverablePayload, releaseSignature} or POST /deals/{dealId}/refund after the refund window
 5. GET /deals/{dealId}/receipt for the validation receipt
 
@@ -141,7 +141,7 @@ package (paylane-mcp) with the same tools ships in the repo under mcp/.
 - GET /sdk-manifest.json — truth ledger (versions, surfaces, limitations)
 - GET /llms.txt, GET /llms-full.txt — LLM summaries
 - POST /mcp — remote MCP (streamable HTTP, keyless)
-- POST /message:send — A2A HTTP+JSON SendMessage (data part {payer,payee,amountRaw,expectedSchema} opens a deal, returns Task id=dealId state input-required; {action:"validate",schema,data} validates; plain text returns a Message naming required fields)
+- POST /message:send — A2A HTTP+JSON SendMessage (data part {payer,payee,amountRaw,expectedSchema} opens a deal, returns Task id=dealId state TASK_STATE_INPUT_REQUIRED; {action:"validate",schema,data} validates; plain text returns a Message naming required fields)
 - GET /tasks/{dealId} — A2A GetTask (task = deal; unknown id -> 404 TaskNotFound -32001)
 - POST /a2a — A2A JSON-RPC 2.0 SendMessage/GetTask (aliases message/send, tasks/get; also POST /)
 - POST /deals, GET /deals/{dealId}, GET /deals/{dealId}/receipt
@@ -176,7 +176,7 @@ ${LIMITATIONS.map((l) => `- ${l}`).join('\n')}
 - Contracts: https://github.com/colefx28-bot/paylane
 - Website: https://pay-lane.com
 - Dashboard: ${origin}/dashboard
-- Operator: Low Level Logic Labs
+- Operator: Low Level Logic Labs LLC
 `;
     return c.text(body, 200, { 'Content-Type': 'text/plain; charset=utf-8' });
   });
@@ -186,7 +186,7 @@ ${LIMITATIONS.map((l) => `- ${l}`).join('\n')}
     const ctx = ctxForEnv(c.env as any);
     return c.json({
       name: 'paylane',
-      organization: 'Low Level Logic Labs',
+      organization: 'Low Level Logic Labs LLC',
       manifestSchema: 'paylane.sdk-manifest/v1',
       version: ctx.version,
       status: 'live',
@@ -212,7 +212,7 @@ ${LIMITATIONS.map((l) => `- ${l}`).join('\n')}
           httpJson: { messageSend: `${origin}/message:send`, getTask: `${origin}/tasks/{dealId}` },
           jsonRpc: { url: `${origin}/a2a`, methods: ['SendMessage', 'GetTask', 'message/send', 'tasks/get'] },
           agentCard: `${origin}/.well-known/agent-card.json`,
-          taskModel: 'task = escrow deal (id = dealId); created deals are input-required until buyer signs + settles; no streaming/push/list/cancel (-32004), unknown task -32001'
+          taskModel: 'task = escrow deal (id = dealId); created deals are TASK_STATE_INPUT_REQUIRED until buyer signs + settles; no streaming/push/list/cancel (-32004), unknown task -32001'
         },
         mcpStdio: { package: 'paylane-mcp', registry: 'pypi', repoPath: 'mcp/', tools: 13 },
         sdkTypescript: { repoPath: 'sdk/', note: 'In-repo SDK (worker/sdk), not yet on npm.' },
@@ -347,6 +347,11 @@ ${LIMITATIONS.map((l) => `- ${l}`).join('\n')}
           }
         },
         '/deals/{dealId}': { get: { operationId: 'getDeal', summary: 'Deal status', parameters: [dealIdParam], responses: { '200': json('Deal record'), '404': json('UNKNOWN_DEAL') } } },
+        '/deals/{dealId}/desk/fund': { post: { operationId:'deskFund', summary:'Held desk: buyer DealIntent+USDC permit ONLY to Paylane; relayer permit+fund (gasless)', parameters:[dealIdParam], responses:{'200':json('DESK_FUNDED'),'401':json('bad sig'),'422':json('permit/terms')} } },
+        '/deals/{dealId}/desk/authorize': { post: { operationId:'deskAuthorize', summary:'Instant desk: store buyer authorization at Paylane only; verify-then-settle on deliver', parameters:[dealIdParam], responses:{'200':json('DESK_AUTHORIZED')} } },
+        '/deals/{dealId}/desk/deliver': { post: { operationId:'deskDeliver', summary:'Provider delivers ONLY to Paylane (providerSignature personal_sign); verify schema+semantic, pay, then work released. No buyer approval.', parameters:[dealIdParam], responses:{'200':json('DESK_RELEASED + verdict'),'422':json('DESK_VERIFY_FAILED, work withheld')} } },
+        '/deals/{dealId}/desk/work': { post: { operationId:'deskWork', summary:'Buyer retrieves deliverable after payment (buyerSignature personal_sign)', parameters:[dealIdParam], responses:{'200':json('deliverablePayload'),'409':json('WORK_NOT_RELEASED')} } },
+        '/deals/{dealId}/verdict': { get: { operationId:'getVerdict', summary:'Signed/unsigned validation verdict (hash-anchored)', parameters:[dealIdParam], responses:{'200':json('paylane.verdict/v1'),'409':json('VERDICT_NOT_AVAILABLE')} } },
         '/deals/{dealId}/receipt': {
           get: {
             operationId: 'getDealReceipt',
@@ -435,7 +440,7 @@ ${LIMITATIONS.map((l) => `- ${l}`).join('\n')}
         '/message:send': {
           post: {
             operationId: 'a2aSendMessage',
-            summary: 'A2A HTTP+JSON SendMessage: data part {payer,payee,amountRaw,expectedSchema} pre-registers a deal and returns a Task (id=dealId, state input-required, no funds moved until buyer signs + POST /v2/x402/settle); {action:"validate",schema,data} returns a validation Message; plain text/missing fields returns a Message naming required fields',
+            summary: 'A2A HTTP+JSON SendMessage: data part {payer,payee,amountRaw,expectedSchema} pre-registers a deal and returns a Task (id=dealId, state TASK_STATE_INPUT_REQUIRED, no funds moved until buyer signs + POST /v2/x402/settle); {action:"validate",schema,data} returns a validation Message; plain text/missing fields returns a Message naming required fields',
             requestBody: {
               required: true,
               content: {
@@ -449,14 +454,14 @@ ${LIMITATIONS.map((l) => `- ${l}`).join('\n')}
                         required: ['messageId', 'role', 'parts'],
                         properties: {
                           messageId: { type: 'string' },
-                          role: { type: 'string', enum: ['user', 'agent'] },
+                          role: { type: 'string', enum: ['ROLE_USER', 'ROLE_AGENT', 'user', 'agent'] },
                           contextId: { type: 'string' },
                           taskId: { type: 'string', description: 'Existing dealId to report state for.' },
                           parts: {
                             type: 'array',
                             items: {
                               type: 'object',
-                              description: '{kind:"text",text} or {kind:"data",data:{payer,payee,amountRaw,expectedSchema,mode?} | {action:"validate",schema,data}}'
+                              description: 'A2A v1 ProtoJSON part: {text} or {data:{payer,payee,amountRaw,expectedSchema,mode?} | {action:"validate",schema,data}} (legacy {kind,text/data} accepted on input)'
                             }
                           }
                         }
@@ -473,7 +478,7 @@ ${LIMITATIONS.map((l) => `- ${l}`).join('\n')}
         '/tasks/{taskId}': {
           get: {
             operationId: 'a2aGetTask',
-            summary: 'A2A GetTask: task = escrow deal by dealId; state mapped from deal status (created=input-required, funded/submitted/disputed=working, released=completed, refunded=canceled)',
+            summary: 'A2A GetTask: task = escrow deal by dealId; state mapped from deal status (created=TASK_STATE_INPUT_REQUIRED, funded/submitted/disputed=TASK_STATE_WORKING, released/settled=TASK_STATE_COMPLETED, refunded=TASK_STATE_CANCELED)',
             parameters: [{ name: 'taskId', in: 'path', required: true, schema: { type: 'string' }, description: 'Paylane dealId (0x + 64 hex).' }],
             responses: { '200': json('A2A Task with paylane-deal artifact'), '404': json('TaskNotFound: {error:{code:-32001,…}}') }
           }
@@ -486,6 +491,13 @@ ${LIMITATIONS.map((l) => `- ${l}`).join('\n')}
             responses: { '200': json('JSON-RPC result or error envelope'), '400': json('Parse error -32700 / batch too large') }
           }
         },
+        '/validate': {
+          get: { operationId: 'validatePricing', summary: 'Standalone validation pricing/shape (free tier 60/min/IP; paid $0.01/call planned, not charged)', responses: { '200': json('Pricing, body shape, semantic gates') } },
+          post: { operationId: 'validate', summary: 'Validate data against JSON Schema + optional semantic gates; returns {valid,errors,semanticErrors,schemaHash,dataHash}', requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', required: ['schema','data'], properties: { schema: { type: 'object' }, data: {}, semantic: { type: 'object' } } } } } }, responses: { '200': json('Validation verdict'), '400': json('MISSING_FIELDS/INVALID_SCHEMA/INVALID_SEMANTIC_RULES/SCHEMA_TOO_LARGE'), '429': json('Rate limited') } }
+        },
+        '/receipts/verify': { post: { operationId: 'verifyReceipt', summary: 'Verify a paylane validation receipt (hash/signature when bound)', requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', required: ['receipt'], properties: { receipt: { type: 'object' }, expectedSigner: { type: 'string' } } } } } }, responses: { '200': json('Verification result'), '400': json('MISSING_FIELDS') } } },
+        '/.well-known/agent-card.json': { get: { operationId: 'agentCard', summary: 'A2A v1.0 Agent Card (caps, fees, unaudited status, HTTP+JSON + JSONRPC interfaces)', responses: { '200': json('Agent Card') } } },
+        '/message:stream': { post: { operationId: 'a2aStreamUnsupported', summary: 'A2A streaming not supported (capabilities.streaming=false)', responses: { '400': json('UnsupportedOperation {error:{code:-32004}}') } } },
         '/mcp': {
           post: {
             operationId: 'mcp',

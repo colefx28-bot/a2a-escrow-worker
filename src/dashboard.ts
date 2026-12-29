@@ -111,10 +111,10 @@ function dashboardHtml(cfg: DashboardConfig): string {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Paylane Dashboard — Low Level Logic Labs</title>
+<title>Paylane Dashboard — Low Level Logic Labs LLC</title>
 <meta name="description" content="Live read-only status for Paylane, USDC escrow for AI-agent payments on Base. Silence settles there. Schema settles here.">
 <meta name="color-scheme" content="dark">
-<meta property="og:title" content="Paylane Dashboard — Low Level Logic Labs">
+<meta property="og:title" content="Paylane Dashboard — Low Level Logic Labs LLC">
 <meta property="og:description" content="Live health, totals, cap usage and recent settlements. Read-only.">
 <meta property="og:image" content="https://raw.githubusercontent.com/colefx28-bot/paylane/main/assets/paylane-logo.svg">
 <link rel="icon" href="https://raw.githubusercontent.com/colefx28-bot/paylane/main/assets/paylane-logo.svg">
@@ -147,7 +147,7 @@ footer{color:var(--muted);font-size:13px;margin-top:32px}
 <body>
 <main>
 <h1>Paylane Dashboard</h1>
-<p class="sub">USDC escrow for AI-agent payments on Base · Low Level Logic Labs · read-only, refreshes every 30s · <span id="updated" aria-live="polite">loading…</span></p>
+<p class="sub">USDC escrow for AI-agent payments on Base · Low Level Logic Labs LLC · read-only, refreshes every 30s · <span id="updated" aria-live="polite">loading…</span></p>
 
 <h2>Status</h2>
 <div class="grid">
@@ -183,7 +183,7 @@ footer{color:var(--muted);font-size:13px;margin-top:32px}
 <a href="https://repo.sourcify.dev/8453/${cfg.vault}">Sourcify verification</a> ·
 <a href="/health">/health</a> · <a href="/.well-known/agent-card.json">agent card</a> ·
 <a href="/llms.txt">llms.txt</a> · <a href="https://pay-lane.com">Paylane site</a></p>
-<p>Safety caps always on: $100/deal, $500/day. © 2026 Cole Farrar / Low Level Logic Labs.</p>
+<p>Safety caps always on: $100/deal, $500/day. © 2026 Cole Farrar / Low Level Logic Labs LLC.</p>
 </footer>
 </main>
 <script>

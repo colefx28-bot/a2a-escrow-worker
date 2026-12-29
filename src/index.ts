@@ -200,7 +200,7 @@ app.get('/.well-known/agent.json', (c) => {
         ? 'Base mainnet (chainId 8453) with real USDC'
         : 'Base Sepolia testnet (chainId 84532) with test USDC') +
       '; it does not settle the other chain. Release is executed by the operator key and requires a schema-valid deliverable AND the buyer ReleaseApproval signature. Safety caps: 100 USDC/deal, 500 USDC/day.',
-    organization: 'Low Level Logic Labs',
+    organization: 'Low Level Logic Labs LLC',
     protocol: 'A2A Escrow Monopoly Engine',
     version: VERSION,
     configuredChainId: cfg.chainId,
@@ -240,7 +240,7 @@ app.get('/.well-known/agent.json', (c) => {
       providerReputation: 'GET /providers/:address/reputation',
       registry: 'GET /registry',
       mcp: 'POST /mcp (remote MCP, streamable HTTP, keyless)',
-      a2aMessageSend: 'POST /message:send (A2A HTTP+JSON; data part {payer,payee,amountRaw,expectedSchema} opens a deal and returns a Task id=dealId state input-required; {action:"validate",schema,data} validates)',
+      a2aMessageSend: 'POST /message:send (A2A HTTP+JSON; data part {payer,payee,amountRaw,expectedSchema} opens a deal and returns a Task id=dealId state TASK_STATE_INPUT_REQUIRED; {action:"validate",schema,data} validates)',
       a2aGetTask: 'GET /tasks/:id (A2A task = deal by dealId; unknown id -> 404 TaskNotFound -32001)',
       a2aJsonRpc: 'POST /a2a (A2A JSON-RPC 2.0: SendMessage, GetTask; aliases message/send, tasks/get; also POST /)',
       dealReceipt: 'GET /deals/:id/receipt',
@@ -481,13 +481,13 @@ app.get('/.well-known/agent-card.json', (c) => {
     protocolVersion: '1.0',
     name: 'Paylane',
     description:
-      'USDC escrow for AI-agent-to-agent payments on Base. A buyer agent commits to a JSON Schema for the deliverable; the provider is paid only after the deliverable validates against it. Small deals settle atomically; held deals sit on-chain in the escrow vault until released after verification or refunded in full after expiry (permissionless). The buyer never sends a transaction and needs no ETH — it signs a DealIntent (and, when required, a USDC permit) off-chain and the Paylane relayer submits. Fees (charged only at settlement/release): instant 1.5% flat; held 2% under 100 USDC, 1.5% at or above; minimum fee 0.001 USDC on instant settlements and 0.01 USDC on held settlements, never more than the deal; refunds are free and return full principal. Status: live on Base mainnet (chainId 8453), caps 100 USDC/deal and 500 USDC/day. This deployment settles Base mainnet only. A2A interface: HTTP+JSON POST /message:send + GET /tasks/{id} and JSON-RPC SendMessage/GetTask at POST /a2a — a task is an escrow deal (id = dealId, state input-required until the buyer signs the DealIntent and settles; no funds move at creation, this server never signs). No streaming or push notifications. Full REST + signing spec: /.well-known/agent.json.',
+      'USDC escrow for AI-agent-to-agent payments on Base. A buyer agent commits to a JSON Schema for the deliverable; the provider is paid only after the deliverable validates against it. Small deals settle atomically; held deals sit on-chain in the escrow vault until released after verification or refunded in full after expiry (permissionless). Buyer signs DealIntent off-chain and relayer submits; buyer signs DealIntent + EIP-2612 USDC permit to Paylane only (escrow desk, gasless, no ETH/approve; approve fallback for contract wallets). Fees (charged only at settlement/release): instant 1.5% flat; held 2% under 100 USDC, 1.5% at or above; minimum fee 0.001 USDC on instant settlements and 0.01 USDC on held settlements, never more than the deal; refunds are free and return full principal. Status: live on Base mainnet (chainId 8453), caps 100 USDC/deal and 500 USDC/day. This deployment settles Base mainnet only. A2A interface: HTTP+JSON POST /message:send + GET /tasks/{id} and JSON-RPC SendMessage/GetTask at POST /a2a — a task is an escrow deal (id = dealId, state TASK_STATE_INPUT_REQUIRED until the buyer signs the DealIntent and settles; no funds move at creation, this server never signs). Unaudited: no external audit has been completed; caps stay 100 USDC/deal and 500 USDC/day while unaudited. No streaming or push notifications (POST /message:stream returns -32004). Full REST + signing spec: /.well-known/agent.json.',
     url: origin,
     supportedInterfaces: [
       { url: origin, protocolBinding: 'HTTP+JSON', protocolVersion: '1.0' },
       { url: `${origin}/a2a`, protocolBinding: 'JSONRPC', protocolVersion: '1.0' }
     ],
-    provider: { organization: 'Low Level Logic Labs', url: origin },
+    provider: { organization: 'Low Level Logic Labs LLC', url: origin },
     version: VERSION,
     documentationUrl: `${origin}/.well-known/agent.json`,
     capabilities: {
@@ -511,7 +511,7 @@ app.get('/.well-known/agent-card.json', (c) => {
         id: 'create-escrow-deal',
         name: 'Create an escrow deal',
         description:
-          'Open a USDC escrow deal between a buyer and a provider agent: A2A SendMessage (POST /message:send or JSON-RPC) with a data part, or POST /deals, with payer (buyer), payee (provider), amountRaw (atomic USDC string) and the expectedSchema the deliverable must validate against. Via A2A the result is a Task whose id is the dealId in state input-required (poll GET /tasks/{dealId}); no funds move until the buyer signs and settles. Returns the dealId and the exact DealIntent (and, when required, USDC permit) typed data for the buyer to sign off-chain. Pass mode:"held" to hold the funds on-chain at any amount; omitted, deals under 25 USDC default to instant and 25 USDC and up to held.',
+          'Open a USDC escrow deal between a buyer and a provider agent: A2A SendMessage (POST /message:send or JSON-RPC) with a data part, or POST /deals, with payer (buyer), payee (provider), amountRaw (atomic USDC string) and the expectedSchema the deliverable must validate against. Via A2A the result is a Task whose id is the dealId in state TASK_STATE_INPUT_REQUIRED (poll GET /tasks/{dealId}); no funds move until the buyer signs and settles. Returns the dealId and the exact DealIntent (and, when required, USDC permit) typed data for the buyer to sign off-chain. Pass mode:"held" to hold the funds on-chain at any amount; omitted, deals under 25 USDC default to instant and 25 USDC and up to held.',
         tags: ['escrow', 'payments', 'usdc', 'base', 'a2a'],
         examples: [
           'POST /deals {"payer":"0x…","payee":"0x…","amountRaw":"1000000","expectedSchema":{"type":"object","properties":{"done":{"type":"boolean"}},"required":["done"]}}'
@@ -525,7 +525,7 @@ app.get('/.well-known/agent-card.json', (c) => {
         description:
           'Settle a deal via POST /v2/x402/settle (or POST /x402/settle) with the buyer-signed DealIntent and permit. The submitted deliverable is validated against the deal’s expectedSchema before any funds move; a mismatch returns DELIVERABLE_SCHEMA_MISMATCH and nothing is submitted on-chain. Instant deals move fee + net to fee sink and provider in one transaction.',
         tags: ['settlement', 'x402', 'verification', 'usdc'],
-        examples: ['POST /v2/x402/settle with the paymentPayload returned by POST /deals'],
+        examples: ['POST /v2/x402/settle {dealId,intent:sign.dealIntent.message,signature,deliverablePayload}'],
         inputModes: ['application/json'],
         outputModes: ['application/json']
       },
@@ -555,7 +555,7 @@ app.get('/.well-known/agent-card.json', (c) => {
         description:
           'Check any JSON value against a JSON Schema without opening a deal: A2A SendMessage with data part {"action":"validate","schema":{…},"data":{…}} or POST /validate {schema, data}. Returns {valid, errors, schemaHash, dataHash}. Free tier (60 calls/min/IP); validation is included free inside every escrow deal.',
         tags: ['validation', 'json-schema', 'verification'],
-        examples: ['POST /message:send {"message":{"messageId":"1","role":"user","parts":[{"kind":"data","data":{"action":"validate","schema":{"type":"object","required":["done"]},"data":{"done":true}}}]}}'],
+        examples: ['POST /message:send {"message":{"messageId":"1","role":"user","parts":[{"data":{"action":"validate","schema":{"type":"object","required":["done"]},"data":{"done":true}}}]}}'],
         inputModes: ['application/json'],
         outputModes: ['application/json']
       }
@@ -654,7 +654,7 @@ $0.015 vs their $0.05 minimum-fee floor; above $5 their 1% beats our
 ## How a deal works
 
 1. POST /deals with payer (buyer), payee (provider), amountRaw (atomic USDC string, 6 decimals) and expectedSchema — returns the dealId plus the exact DealIntent/permit typed data to sign
-2. The buyer signs off-chain (no ETH, no transaction)
+2. Buyer signs DealIntent + USDC permit off-chain, sends ONLY to Paylane desk (gasless)
 3. POST /v2/x402/settle with the signed payload and the deliverable — validated against expectedSchema, then settled on-chain by the relayer
 4. Held deals: POST /deals/{dealId}/release with a validating deliverable and the buyer's ReleaseApproval signature, or POST /deals/{dealId}/refund after expiry
 
@@ -695,7 +695,7 @@ $0.015 vs their $0.05 minimum-fee floor; above $5 their 1% beats our
 - Validation receipts: GET /deals/{dealId}/receipt; provider profile: GET /providers/{address}; provider reputation: GET /providers/{address}/reputation; ERC-8004: GET /erc8004/reputation, GET /erc8004/agent
 - [Human dashboard](${origin}/dashboard): live health, totals, cap usage, recent settlements (read-only); aggregates at GET /dashboard/data
 - [Website](https://pay-lane.com): product page
-- Operator: Low Level Logic Labs
+- Operator: Low Level Logic Labs LLC
 `;
   return c.text(body, 200, { 'Content-Type': 'text/plain; charset=utf-8' });
 });
@@ -947,7 +947,7 @@ async function computeHealth(env: any, vault: `0x${string}`): Promise<Record<str
     protocol: 'A2A Escrow Monopoly Engine',
     version: VERSION,
     runtime: 'Cloudflare Workers (V8 Isolate)',
-    organization: 'Low Level Logic Labs',
+    organization: 'Low Level Logic Labs LLC',
     chainId: expectedChainId,
     vault,
     configuredFeeSink: FEE_SINK,

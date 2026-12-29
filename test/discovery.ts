@@ -178,7 +178,7 @@ async function main_() {
     eq(iface.protocolVersion, '1.0');
     if (!String(iface.url).startsWith('http://test')) throw new Error('interface url must be the request origin');
     eq(r.json.url, iface.url);
-    eq(r.json.provider.organization, 'Low Level Logic Labs'); // entity not yet formed — no LLC claim
+    eq(r.json.provider.organization, 'Low Level Logic Labs LLC'); // LLC formed 2026-12-28
     if (!r.json.capabilities) throw new Error('capabilities missing');
     eq(r.json.capabilities.streaming, false);
     eq(r.json.capabilities.pushNotifications, false);
@@ -208,7 +208,8 @@ async function main_() {
     eq(card.json.version, aj.json.version);
     includes(card.json.description, 'live on Base mainnet');
     includes(card.json.description, 'caps 100 USDC/deal');
-    if (/audited/i.test(card.json.description)) throw new Error('agent card must not carry an audit tag/claim');
+    if (!/unaudited/i.test(card.json.description)) throw new Error('agent card must disclose unaudited status');
+    if (/\baudited\b(?!\s*[:—-]?\s*no)/i.test(card.json.description.replace(/unaudited/gi,''))) throw new Error('agent card must not claim audited');
     includes(card.json.description, 'chainId 8453');
   });
 

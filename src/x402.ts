@@ -22,6 +22,8 @@ import { atomicToUsdc, quoteFee, quoteZeroFee, usdcToAtomic } from './utils/fees
 import { deliverableErrors, schemaProblem } from './utils/schema';
 import { semanticErrors, semanticProblem, SEMANTIC_EXAMPLE } from './utils/semantic';
 import { canonicalHash } from './utils/canonical';
+import { PERMIT_TYPES, permitDomain, permitParts, verifyPermit, buildVerdict, deskDeliverMessage, deskWorkMessage, verifyPartyMessage } from './utils/desk';
+import { rpcUrlsForChain } from './utils/rpc';
 import { buildReceipt, dealHasReceipt, receiptSignerAddress, signReceipt, verifyReceipt } from './utils/receipt';
 import { getSafetyCaps, getSettledVolumeLast24h, getCommittedVolumeLast24h } from './utils/limits';
 import {
@@ -51,6 +53,7 @@ type Bindings = {
   RECEIPT_SIGNING_KEY?: string;
   // Read only to refuse receipt-signing with the relayer key.
   RELAYER_PRIVATE_KEY?: string;
+  DESK_ENABLED?: string;
 };
 
 const app = new Hono<{ Bindings: Bindings }>();
@@ -592,6 +595,29 @@ function chainIdForRevenue(env: Bindings): number {
   return chainIdForVault(env);
 }
 
+
+async function usdcNonce(env: Bindings, owner: string): Promise<string|null> {
+  const xc=x402Chain(env); const data='0x7ecebe00'+owner.toLowerCase().replace('0x','').padStart(64,'0');
+  for (const url of rpcUrlsForChain(xc.chainId===CHAIN_MAINNET, (env as any).BASE_RPC_URL)) {
+    try { const r=await fetch(url,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:1,method:'eth_call',params:[{to:xc.usdc,data},'latest']})});
+      const j:any=await r.json(); if(j.result) return BigInt(j.result).toString(); } catch {}
+  } return null;
+}
+async function submitPermit(c:any, deal:any, permit:any): Promise<{ok:boolean,error?:string,txHash?:string}> {
+  if(!permit) return {ok:true};
+  const parts=permitParts(permit); if(!parts||!permit.deadline) return {ok:false,error:'INVALID_PERMIT'};
+  const nonce=permit.nonce ?? await usdcNonce(c.env, deal.payer);
+  if(nonce===null||nonce===undefined) return {ok:false,error:'PERMIT_NONCE_UNAVAILABLE'};
+  const xc=x402Chain(c.env);
+  const valid=await verifyPermit({chainId:xc.chainId,usdc:xc.usdc,owner:deal.payer,spender:String(c.env.VAULT_ADDRESS),value:deal.amountRaw,nonce:String(nonce),permit});
+  if(!valid) return {ok:false,error:'PERMIT_SIGNATURE_INVALID'};
+  const {result}=await submitToRelayer(c.env,{fn:'permit',params:{owner:deal.payer,spender:String(c.env.VAULT_ADDRESS).toLowerCase() as any,value:deal.amountRaw,deadline:String(permit.deadline),...parts}});
+  // Permit front-run / already-set allowance: estimate revert may mean allowance already exact; fund() will prove it.
+  if(!result.ok && String(result.error).includes('TX_REVERTED')) return {ok:true,txHash:result.txHash};
+  return {ok:result.ok,error:result.ok?undefined:publicRelayerError(result.error),txHash:result.txHash};
+}
+function deskGate(c:any){ return c.env.DESK_ENABLED==='1'?null:c.json({error:'DESK_DISABLED',detail:'Escrow desk gated by DESK_ENABLED=1. Caps $100/deal $500/day, unaudited.'},503); }
+
 // ---------------------------------------------------------------------------
 // /verify-escrow — UNTOUCHED for backwards compat. Signature verification
 // only, no funds move. Verifies an EIP-3009 ReceiveWithAuthorization
@@ -775,7 +801,7 @@ app.post('/receipts/verify', async (c) => {
 // record stores.
 // ---------------------------------------------------------------------------
 app.post('/deals', async (c) => {
-  const { payer, payee, amountRaw, expectedSchema, expirySeconds, taskType, schemaHash, parentDealId, milestones, referrer, mode: requestedMode } =
+  const { payer, payee, amountRaw, expectedSchema, expirySeconds, deliveryWindowSeconds, taskType, schemaHash, parentDealId, milestones, referrer, mode: requestedMode } =
     await c.req.json();
 
   if (!payer || !payee || !amountRaw || expectedSchema === undefined) {
@@ -833,7 +859,9 @@ app.post('/deals', async (c) => {
   if (false) {
     return c.json({ error: 'INVALID_REFERRER_ADDRESS' }, 400);
   }
-  if (typeof amountRaw !== 'string' || !/^\d+$/.test(amountRaw) || BigInt(amountRaw) === 0n) {
+  if (typeof amountRaw !== 'string' || !/^\d+$/.test(amountRaw) || BigInt(amountRaw) < 10000n) { return c.json({error:'DEAL_BELOW_MINIMUM',detail:'Minimum deal is 0.01 USDC (10000 atomic).',minAmountRaw:'10000'},400); }
+  if (deliveryWindowSeconds !== undefined && (typeof deliveryWindowSeconds!=='number'||!Number.isInteger(deliveryWindowSeconds)||deliveryWindowSeconds<3600||deliveryWindowSeconds>2592000)) { return c.json({error:'INVALID_DELIVERY_WINDOW_SECONDS',detail:'3600..2592000'},400); }
+  if (false) {
     return c.json({ error: 'INVALID_AMOUNT_RAW_MUST_BE_POSITIVE_STRING_ATOMIC_UNITS' }, 400);
   }
   // L1: expirySeconds was previously `expirySeconds || 3600` — negatives,
@@ -972,6 +1000,7 @@ app.post('/deals', async (c) => {
     );
   }
 
+  // per-buyer settled counter maintained in revenue.ts (buyerday:) for mandate enforcement; global cap binds first today
   const bytes = new Uint8Array(32);
   crypto.getRandomValues(bytes);
   const dealId = `0x${[...bytes].map((b) => b.toString(16).padStart(2, '0')).join('')}` as `0x${string}`;
@@ -995,6 +1024,7 @@ app.post('/deals', async (c) => {
     ...(requestedMode !== undefined ? { modeRequested: requestedMode } : {}),
     status: 'created',
     expirySeconds: expirySecs,
+    deliveryWindowSeconds: deliveryWindowSeconds ?? (mode==='held'?86400:3600),
     createdAt,
     ...(taskType !== undefined ? { taskType } : {}),
     ...(schemaHash !== undefined ? { schemaHash } : {}),
@@ -1050,7 +1080,9 @@ app.post('/deals', async (c) => {
     ...(parentDealId !== undefined ? { parentDealId } : {}),
     ...(milestones !== undefined ? { milestones } : {}),
     ...(referrerNorm !== undefined ? { referrer: referrerNorm.toLowerCase() } : {}),
-    ...(requestedMode !== undefined ? { modeRequested: requestedMode } : {})
+    ...(requestedMode !== undefined ? { modeRequested: requestedMode } : {}),
+    deliveryWindowSeconds: deliveryWindowSeconds ?? (mode==='held'?86400:3600),
+    sign:{dealIntent:{domain:escrowDomain(chainIdForVault(c.env),c.env.VAULT_ADDRESS),types:DEAL_INTENT_TYPES,primaryType:'DealIntent',message:{buyer:payer.toLowerCase(),provider:payee.toLowerCase(),amount:amountRaw,nonce:dealId,expiry:String(expiresAt),mode:mode==='held'?1:0,deliveryWindow:String(deliveryWindowSeconds ?? (mode==='held'?86400:3600))}},permit:{required:false,gasless:true,domain:permitDomain(chainIdForVault(c.env),x402Chain(c.env).usdc),types:PERMIT_TYPES,primaryType:'Permit',message:{owner:payer.toLowerCase(),spender:String(c.env.VAULT_ADDRESS).toLowerCase(),value:amountRaw,nonce:'<fetch USDC.nonces(buyer) at signing>',deadline:String(expiresAt)},note:'EIP-2612 permit: sign and send ONLY to Paylane with DealIntent (desk). Relayer submits permit() then fund/fundAndSettle; buyer needs no ETH/approve. Exact amount, spender=vault.'}}
   });
 });
 
@@ -2598,7 +2630,8 @@ app.get('/x402/pay', async (c) => {
   return c.json(x402Accepts(c.env, amount, payTo, resource, description, taskType), 402);
 });
 
-app.post('/x402/settle', async (c) => {
+app.post('/x402/settle', async (c) => { return c.json({error:'X402_SETTLE_DISABLED',detail:'Bare x402 settle disabled 2026-12-28: no deliverable check. Use POST /deals + /v2/x402/settle.'},410); // eslint-disable-next-line
+  if(false){} 
   const xc = x402Chain(c.env);
   const header = c.req.header('X-PAYMENT');
   if (!header) {
@@ -2615,7 +2648,7 @@ app.post('/x402/settle', async (c) => {
 
   let envelope: any;
   try {
-    const decoded = atob(header);
+    const decoded = atob(header as string);
     envelope = JSON.parse(decoded);
   } catch {
     return c.json({ x402Version: 1, success: false, error: 'INVALID_X_PAYMENT_ENCODING' }, 402);
@@ -2921,6 +2954,121 @@ app.post('/x402/settle', async (c) => {
     onChainDealId,
     fee: { feeRaw: x402Revenue.feeRaw, feeSinkShare: x402Revenue.feeSinkShare, referrerShare: x402Revenue.referrerShare, bpsCharged: x402Revenue.bpsCharged }
   });
+});
+
+// --- Escrow desk (findings 3,7,8) -------------------------------------
+// Held: POST /deals/:id/desk/fund {intent,signature,permit} -> permit+fund
+// Instant: POST /deals/:id/desk/authorize {intent,signature,permit} stores
+//   authorization at Paylane only; provider delivers, verify, then settle.
+// Provider: POST /deals/:id/desk/deliver {deliverablePayload,providerSignature}
+//   providerSignature = personal_sign(deskDeliverMessage(dealId,hash))
+//   Pass+funded held -> release WITHOUT buyer approval, work stored.
+//   Pass+instant authorized -> permit+fundAndSettle, work stored.
+// Buyer: POST /deals/:id/desk/work {buyerSignature} -> deliverable after pay.
+// GET /deals/:id/verdict -> signed/unsigned verdict.
+async function checkDeskIntent(c:any, deal:any, intent:any, signature:any){
+  const shapeError=validateIntentShape(intent); if(shapeError) return {error:shapeError,status:400};
+  if(!signature||typeof signature!=='string') return {error:'MISSING_SIGNATURE',status:400};
+  const typed:DealIntent={buyer:intent.buyer.toLowerCase(),provider:intent.provider.toLowerCase(),amount:String(intent.amount),nonce:intent.nonce,expiry:String(intent.expiry),mode:Number(intent.mode),deliveryWindow:String(intent.deliveryWindow??'0')};
+  if(typed.buyer!==deal.payer||typed.provider!==deal.payee||typed.amount!==deal.amountRaw) return {error:'TERMS_MISMATCH',status:422};
+  if(typed.mode!==(deal.mode==='held'?1:0)) return {error:'INTENT_MODE_MISMATCH',status:422};
+  if(BigInt(typed.expiry)<=BigInt(Math.floor(Date.now()/1000))) return {error:'INTENT_EXPIRED',status:422};
+  let ok=false; try{ ok=await verifyTypedData({address:typed.buyer,domain:escrowDomain(chainIdForVault(c.env),c.env.VAULT_ADDRESS),types:DEAL_INTENT_TYPES,primaryType:'DealIntent',message:intentMessage(typed),signature:signature as `0x${string}`}); }catch{}
+  if(!ok) return {error:'SIGNATURE_VERIFICATION_FAILED',status:422};
+  return {typed};
+}
+app.post('/deals/:id/desk/fund', async(c)=>{
+  const gate=deskGate(c); if(gate) return gate;
+  const deal=await loadDeal(c.env,c.req.param('id')); if(!deal) return c.json({error:'UNKNOWN_DEAL'},404);
+  if(deal.mode!=='held') return c.json({error:'DESK_FUND_HELD_ONLY_USE_AUTHORIZE_FOR_INSTANT'},400);
+  if(deal.status!=='created') return c.json({error:'DEAL_NOT_CREATED',currentStatus:deal.status},409);
+  const body=await c.req.json().catch(()=>({}));
+  const chk:any=await checkDeskIntent(c,deal,body.intent,body.signature); if(chk.error) return c.json({error:chk.error},chk.status);
+  const volume=await reserveDailyVolume(c.env,deal.dealId,deal.amountRaw,deal.dealId);
+  if(!volume.ok) return c.json({error:'DAILY_VOLUME_CAP_EXCEEDED'},400);
+  const permit=await submitPermit(c,deal,body.permit);
+  if(!permit.ok){ await volumeCall(c.env,'volume-release',{id:deal.dealId}); return c.json({error:permit.error},422); }
+  deal.intent=chk.typed; deal.onChainDealId=deriveDealId(chk.typed); deal.deliveryWindow=chk.typed.deliveryWindow; deal.desk=true;
+  const {result}=await submitToRelayer(c.env,{fn:'fund',params:{intent:chk.typed,signature:body.signature}});
+  if(!result.ok){ await volumeCall(c.env,'volume-release',{id:deal.dealId}); return c.json({error:'ON_CHAIN_REVERT',details:publicRelayerError(result.error)},500); }
+  await volumeCall(c.env,'volume-finalize',{id:deal.dealId});
+  deal.status='funded'; deal.fundTxHash=result.txHash; deal.permitTxHash=permit.txHash??null; await saveDeal(c.env,deal);
+  return c.json({status:'DESK_FUNDED',dealId:deal.dealId,onChainDealId:deal.onChainDealId,txHash:result.txHash,permitTxHash:permit.txHash??null,next:'Provider delivers ONLY to POST /deals/:id/desk/deliver'});
+});
+app.post('/deals/:id/desk/authorize', async(c)=>{
+  const gate=deskGate(c); if(gate) return gate;
+  const deal=await loadDeal(c.env,c.req.param('id')); if(!deal) return c.json({error:'UNKNOWN_DEAL'},404);
+  if(deal.mode!=='instant') return c.json({error:'DESK_AUTHORIZE_INSTANT_ONLY_USE_FUND_FOR_HELD'},400);
+  if(deal.status!=='created') return c.json({error:'DEAL_NOT_CREATED',currentStatus:deal.status},409);
+  const body=await c.req.json().catch(()=>({}));
+  const chk:any=await checkDeskIntent(c,deal,body.intent,body.signature); if(chk.error) return c.json({error:chk.error},chk.status);
+  deal.intent=chk.typed; deal.onChainDealId=deriveDealId(chk.typed); deal.desk=true; deal.status='desk_authorized';
+  await saveDeal(c.env,deal);
+  // Bearer authorization stored at Paylane only, TTL to intent expiry. Never returned by GET /deals/:id (separate key).
+  const ttl=Math.max(60,Number(chk.typed.expiry)-Math.floor(Date.now()/1000));
+  await c.env.DEALS_KV.put(`deskauth:${deal.dealId}`,JSON.stringify({intent:chk.typed,signature:body.signature,permit:body.permit??null}),{expirationTtl:ttl});
+  return c.json({status:'DESK_AUTHORIZED',dealId:deal.dealId,onChainDealId:deal.onChainDealId,next:'Provider delivers ONLY to POST /deals/:id/desk/deliver; verify-then-settle'});
+});
+app.post('/deals/:id/desk/deliver', async(c)=>{
+  const gate=deskGate(c); if(gate) return gate;
+  const deal=await loadDeal(c.env,c.req.param('id')); if(!deal) return c.json({error:'UNKNOWN_DEAL'},404);
+  const body=await c.req.json().catch(()=>({}));
+  if(!('deliverablePayload' in body)) return c.json({error:'MISSING_DELIVERABLE'},400);
+  const hash=canonicalHash(body.deliverablePayload??null);
+  if(!(await verifyPartyMessage(deal.payee,deskDeliverMessage(deal.dealId,hash),body.providerSignature)))
+    return c.json({error:'PROVIDER_SIGNATURE_INVALID',detail:`personal_sign "${deskDeliverMessage(deal.dealId,'<deliverableHash>')}" as provider`},401);
+  const schemaErrs=deliverableErrors(deal.expectedSchema,body.deliverablePayload)??[];
+  const semErrs=semanticErrors((deal.expectedSchema as any)?.['x-paylane-semantic'],body.deliverablePayload);
+  const errors=[...schemaErrs,...semErrs];
+  deal.deliverableHash=hash;
+  if(errors.length){
+    deal.verdict=await buildVerdict(deal,'fail',c.env.RECEIPT_SIGNING_KEY,c.env.RELAYER_PRIVATE_KEY);
+    await saveDeal(c.env,deal);
+    return c.json({status:'DESK_VERIFY_FAILED',errors,verdict:deal.verdict,note:'Work withheld. Provider may retry within window.'},422);
+  }
+  // Pass: pay first, then release work to buyer.
+  let txHash:string|undefined;
+  if(deal.mode==='held'){
+    if(deal.status!=='funded') return c.json({error:'DEAL_NOT_FUNDED',currentStatus:deal.status},409);
+    const {result}=await submitToRelayer(c.env,{fn:'release',params:{dealId:deal.onChainDealId}});
+    if(!result.ok) return c.json({error:'ON_CHAIN_REVERT',details:publicRelayerError(result.error)},500);
+    txHash=result.txHash; deal.releaseTxHash=txHash;
+  } else {
+    if(deal.status!=='desk_authorized') return c.json({error:'DEAL_NOT_DESK_AUTHORIZED',currentStatus:deal.status},409);
+    const raw=await c.env.DEALS_KV.get(`deskauth:${deal.dealId}`); if(!raw) return c.json({error:'DESK_AUTH_EXPIRED'},409);
+    const auth=JSON.parse(raw);
+    const volume=await reserveDailyVolume(c.env,deal.dealId,deal.amountRaw,deal.dealId);
+    if(!volume.ok) return c.json({error:'DAILY_VOLUME_CAP_EXCEEDED'},400);
+    const permit=await submitPermit(c,deal,auth.permit);
+    if(!permit.ok){ await volumeCall(c.env,'volume-release',{id:deal.dealId}); return c.json({error:permit.error},422); }
+    const {result}=await submitToRelayer(c.env,{fn:'fundAndSettle',params:{intent:auth.intent,signature:auth.signature}});
+    if(!result.ok){ await volumeCall(c.env,'volume-release',{id:deal.dealId}); return c.json({error:'ON_CHAIN_REVERT',details:publicRelayerError(result.error)},500); }
+    await volumeCall(c.env,'volume-finalize',{id:deal.dealId});
+    txHash=result.txHash; deal.settlementTxHash=txHash; deal.permitTxHash=permit.txHash??null;
+    await c.env.DEALS_KV.delete(`deskauth:${deal.dealId}`);
+  }
+  deal.status='released'; deal.validatedAt=Math.floor(Date.now()/1000); deal.desk=true;
+  deal.verdict=await buildVerdict(deal,'pass',c.env.RECEIPT_SIGNING_KEY,c.env.RELAYER_PRIVATE_KEY);
+  await c.env.DEALS_KV.put(`deskwork:${deal.dealId}`,JSON.stringify(body.deliverablePayload),{expirationTtl:90*86400});
+  await saveDeal(c.env,deal);
+  const revenue=await recordRevenue(c.env,{dealId:deal.dealId,amountRaw:deal.amountRaw,mode:deal.mode,taskType:deal.taskType,payer:deal.payer,payee:deal.payee,referrer:deal.referrer??null,chainId:chainIdForRevenue(c.env),txHash});
+  return c.json({status:'DESK_RELEASED',dealId:deal.dealId,onChainDealId:deal.onChainDealId,txHash,verdict:deal.verdict,fee:{feeRaw:revenue.feeRaw,bpsCharged:revenue.bpsCharged},next:'Buyer retrieves work via POST /deals/:id/desk/work'});
+});
+app.post('/deals/:id/desk/work', async(c)=>{
+  const gate=deskGate(c); if(gate) return gate;
+  const deal=await loadDeal(c.env,c.req.param('id')); if(!deal) return c.json({error:'UNKNOWN_DEAL'},404);
+  if(deal.status!=='released') return c.json({error:'WORK_NOT_RELEASED',currentStatus:deal.status},409);
+  const body=await c.req.json().catch(()=>({}));
+  if(!(await verifyPartyMessage(deal.payer,deskWorkMessage(deal.dealId),body.buyerSignature)))
+    return c.json({error:'BUYER_SIGNATURE_INVALID',detail:`personal_sign "${deskWorkMessage(deal.dealId)}" as buyer`},401);
+  const raw=await c.env.DEALS_KV.get(`deskwork:${deal.dealId}`);
+  if(!raw) return c.json({error:'WORK_NOT_STORED',detail:'Non-desk deal or work expired; deliverableHash on deal record.'},404);
+  return c.json({status:'OK',dealId:deal.dealId,deliverablePayload:JSON.parse(raw),deliverableHash:deal.deliverableHash,verdict:deal.verdict??null});
+});
+app.get('/deals/:id/verdict', async(c)=>{
+  const deal=await loadDeal(c.env,c.req.param('id')); if(!deal) return c.json({error:'UNKNOWN_DEAL'},404);
+  if(!deal.verdict) return c.json({error:'VERDICT_NOT_AVAILABLE',currentStatus:deal.status},409);
+  return c.json(deal.verdict);
 });
 
 export default app;

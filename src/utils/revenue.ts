@@ -191,12 +191,15 @@ export async function recordRevenue(env: KVEnv, input: RecordRevenueInput): Prom
   };
 
   await env.DEALS_KV.put(key, JSON.stringify(record));
+  try{_revCache.delete(env.DEALS_KV as any);}catch{}
 
   // Buyer lifetime volume: only provider payouts count (see header).
   const countVolume =
     input.countVolume ?? (input.mode !== 'refund' && !(input.mode === 'dispute' && input.resolution === 'refund'));
   if (countVolume) {
     await addBuyerVolume(env, input.payer, input.amountRaw);
+    const dk=`buyerday:${input.payer.toLowerCase()}:${Math.floor(record.settledAt/86400)}`;
+    const cur=await env.DEALS_KV.get(dk); await env.DEALS_KV.put(dk,((cur&&/^\d+$/.test(cur)?BigInt(cur):0n)+BigInt(input.amountRaw)).toString(),{expirationTtl:172800});
   }
   return record;
 }
@@ -211,7 +214,9 @@ export async function recordZeroFeeRefund(
 }
 
 /** List all revenue records (paginated KV list, prefix `revenue:`). */
+const _revCache=new WeakMap<object,{at:number,records:RevenueRecord[]}>();
 export async function listRevenueRecords(env: KVEnv): Promise<RevenueRecord[]> {
+  const _c=_revCache.get(env.DEALS_KV as any); if(_c && Date.now()-_c.at<60000) return _c.records;
   const out: RevenueRecord[] = [];
   let cursor: string | undefined;
   do {
@@ -244,6 +249,7 @@ export async function listRevenueRecords(env: KVEnv): Promise<RevenueRecord[]> {
       }
     }
   } while (cursor);
+  _revCache.set(env.DEALS_KV as any,{at:Date.now(),records:out});
   return out;
 }
 

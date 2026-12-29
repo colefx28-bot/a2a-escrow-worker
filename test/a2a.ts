@@ -67,30 +67,30 @@ let dealId = '';
 await check('message:send plain text -> agent Message naming required fields, no task fabricated', async () => {
   const r = await call('POST', '/message:send', msg([{ kind: 'text', text: 'hello, what can you do?' }]));
   eq(r.status, 200, 'status');
-  eq(r.json.kind, 'message', 'kind');
-  eq(r.json.role, 'agent', 'role');
-  const text = r.json.parts.find((p: any) => p.kind === 'text')?.text ?? '';
+  eq(r.json.kind, undefined, 'no kind');
+  eq(r.json.role, 'ROLE_AGENT', 'role');
+  const text = r.json.parts.find((p: any) => p.text !== undefined)?.text ?? '';
   ok(text.includes('payer') && text.includes('expectedSchema'), 'names required fields');
   ok(text.includes('no funds move'), 'honest about funds');
-  const data = r.json.parts.find((p: any) => p.kind === 'data')?.data;
+  const data = r.json.parts.find((p: any) => p.data !== undefined)?.data;
   eq(JSON.stringify(data.actions.createDeal.requiredDataFields), JSON.stringify(['payer', 'payee', 'amountRaw', 'expectedSchema']), 'required fields data');
 });
 
 await check('message:send partial deal fields -> Message naming the missing ones', async () => {
   const r = await call('POST', '/message:send', msg([{ kind: 'data', data: { payer: PAYER, amountRaw: '5' } }]));
   eq(r.status, 200, 'status');
-  eq(r.json.kind, 'message', 'kind');
-  const data = r.json.parts.find((p: any) => p.kind === 'data')?.data;
+  eq(r.json.kind, undefined, 'no kind');
+  const data = r.json.parts.find((p: any) => p.data !== undefined)?.data;
   eq(JSON.stringify(data.missingFields), JSON.stringify(['payee', 'expectedSchema']), 'missing fields');
 });
 
-await check('message:send complete deal data -> Task id=dealId input-required, deal really stored', async () => {
+await check('message:send complete deal data -> Task id=dealId TASK_STATE_INPUT_REQUIRED, deal really stored', async () => {
   const r = await call('POST', '/message:send', msg([{ kind: 'data', data: dealData }]));
   eq(r.status, 200, 'status');
-  eq(r.json.kind, 'task', 'kind');
+  eq(r.json.kind, undefined, 'no kind');
   ok(/^0x[0-9a-f]{64}$/.test(r.json.id), 'task id is dealId');
   dealId = r.json.id;
-  eq(r.json.status.state, 'input-required', 'state');
+  eq(r.json.status.state, 'TASK_STATE_INPUT_REQUIRED', 'state');
   ok(r.json.status.message.parts[0].text.includes('no funds have moved'), 'honest state note');
   const artifact = r.json.artifacts?.[0];
   eq(artifact.name, 'paylane-deal', 'artifact');
@@ -103,9 +103,9 @@ await check('message:send complete deal data -> Task id=dealId input-required, d
 await check('GET /tasks/{dealId} -> same task; /v1 alias works', async () => {
   const r = await call('GET', `/tasks/${dealId}`);
   eq(r.status, 200, 'status');
-  eq(r.json.kind, 'task', 'kind');
+  eq(r.json.kind, undefined, 'no kind');
   eq(r.json.id, dealId, 'id');
-  eq(r.json.status.state, 'input-required', 'state');
+  eq(r.json.status.state, 'TASK_STATE_INPUT_REQUIRED', 'state');
   const v1 = await call('GET', `/v1/tasks/${dealId}`);
   eq(v1.status, 200, 'v1 status');
   eq(v1.json.id, dealId, 'v1 id');
@@ -123,10 +123,10 @@ await check('GET /tasks/{unknown} -> 404 TaskNotFound -32001 (deal-shaped and no
 await check('message:send validate action -> real verdict Message (valid + invalid)', async () => {
   const good = await call('POST', '/message:send', msg([{ kind: 'data', data: { action: 'validate', schema: SCHEMA, data: { done: true } } }]));
   eq(good.status, 200, 'status');
-  eq(good.json.kind, 'message', 'kind');
-  eq(good.json.parts.find((p: any) => p.kind === 'data').data.valid, true, 'valid');
+  eq(good.json.kind, undefined, 'no kind');
+  eq(good.json.parts.find((p: any) => p.data !== undefined).data.valid, true, 'valid');
   const bad = await call('POST', '/message:send', msg([{ kind: 'data', data: { action: 'validate', schema: SCHEMA, data: { done: 'yes' } } }]));
-  eq(bad.json.parts.find((p: any) => p.kind === 'data').data.valid, false, 'invalid');
+  eq(bad.json.parts.find((p: any) => p.data !== undefined).data.valid, false, 'invalid');
 });
 
 await check('message:send invalid deal (self-deal) -> -32602, no deal created', async () => {
@@ -154,8 +154,8 @@ await check('JSON-RPC SendMessage + GetTask at /a2a; aliases message/send + task
   });
   eq(send.status, 200, 'status');
   eq(send.json.id, 1, 'rpc id');
-  eq(send.json.result.kind, 'task', 'task');
-  eq(send.json.result.status.state, 'input-required', 'state');
+  eq(send.json.result.kind, undefined, 'no kind'); ok(send.json.result.id, 'task id');
+  eq(send.json.result.status.state, 'TASK_STATE_INPUT_REQUIRED', 'state');
   const heldId = send.json.result.id;
   const get = await call('POST', '/a2a', { jsonrpc: '2.0', id: 'g', method: 'GetTask', params: { id: heldId } });
   eq(get.json.result.id, heldId, 'get id');
@@ -165,7 +165,7 @@ await check('JSON-RPC SendMessage + GetTask at /a2a; aliases message/send + task
     jsonrpc: '2.0', id: 3, method: 'message/send',
     params: msg([{ kind: 'text', text: 'hi' }])
   });
-  eq(aliasSend.json.result.kind, 'message', 'root rpc message/send');
+  eq(aliasSend.json.result.role, 'ROLE_AGENT', 'root rpc message/send');
 });
 
 await check('JSON-RPC errors: unknown task -32001, cancel/list/stream -32004, push -32003, unknown method -32601', async () => {
@@ -194,7 +194,7 @@ await check('HTTP cancel/list -> -32004 UnsupportedOperation', async () => {
 
 await check('message addressed to existing taskId reports its state', async () => {
   const r = await call('POST', '/message:send', msg([{ kind: 'text', text: 'status?' }], { taskId: dealId }));
-  eq(r.json.kind, 'task', 'kind');
+  eq(r.json.kind, undefined, 'no kind');
   eq(r.json.id, dealId, 'id');
 });
 
@@ -210,6 +210,14 @@ await check('agent card declares both bindings truthfully; openapi + agent.json 
   ok(oa.json.paths['/message:send']?.post, 'openapi message:send');
   ok(oa.json.paths['/tasks/{taskId}']?.get, 'openapi tasks');
   ok(oa.json.paths['/a2a']?.post, 'openapi a2a');
+  ok(oa.json.paths['/validate']?.post && oa.json.paths['/validate']?.get, 'openapi validate');
+  ok(oa.json.paths['/receipts/verify']?.post, 'openapi receipts verify');
+  ok(oa.json.paths['/.well-known/agent-card.json']?.get, 'openapi agent card');
+  ok(oa.json.paths['/message:stream']?.post, 'openapi stream');
+  ok(card.json.description.toLowerCase().includes('unaudited'), 'card unaudited');
+  eq(card.json.provider.organization, 'Low Level Logic Labs LLC', 'card LLC');
+  const stream = await call('POST', '/message:stream', msg([{ text: 'x' }]));
+  eq(stream.json.error?.code, -32004, 'stream -32004');
   const aj = await call('GET', '/.well-known/agent.json');
   ok(String(aj.json.endpoints.a2aMessageSend).includes('/message:send'), 'agent.json a2a endpoint');
 });

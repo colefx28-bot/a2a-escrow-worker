@@ -41,6 +41,8 @@ interface Env {
 // releaseMilestone/releaseSplit are v2-vault functions: the ABI entries are
 // here so the queue can forward them once VAULT_ADDRESS points at a v2
 // vault; the HTTP layer 501s them while the v1 vault is configured.
+const USDC_ABI=[{type:'function',name:'permit',inputs:[{name:'owner',type:'address'},{name:'spender',type:'address'},{name:'value',type:'uint256'},{name:'deadline',type:'uint256'},{name:'v',type:'uint8'},{name:'r',type:'bytes32'},{name:'s',type:'bytes32'}],outputs:[],stateMutability:'nonpayable'}] as const;
+const USDC_BY_CHAIN:Record<number,string>={8453:'0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913',84532:'0x036CbD53842c5426634e7929541eC2318f3dCF7e'};
 const VAULT_ABI = [
   {
     type: 'function',
@@ -292,6 +294,7 @@ export class RelayerQueue implements DurableObject {
           req.params.signature
         ];
       }
+      case 'permit': { const q=req.params; return [q.owner,q.spender,BigInt(q.value),BigInt(q.deadline),q.v,q.r,q.s]; }
       case 'release':
         return [req.params.dealId];
       case 'resolveDispute':
@@ -373,14 +376,14 @@ export class RelayerQueue implements DurableObject {
       // here — nothing broadcasts, no funds move. Flag off (default)
       // leaves calldata byte-identical. See utils/builderCode.ts.
       const data = maybeAppendBuilderCode(
-        encodeFunctionData({ abi: VAULT_ABI, functionName: req.fn, args: args as any }),
+        encodeFunctionData({ abi: req.fn==='permit'?USDC_ABI:VAULT_ABI, functionName: req.fn, args: args as any }),
         this.env
       );
       let gasEstimate: bigint;
       try {
         gasEstimate = await this.publicClient.estimateGas({
           account: this.account.address,
-          to: this.env.VAULT_ADDRESS,
+          to: (req.fn==='permit'?USDC_BY_CHAIN[this.chainId]:this.env.VAULT_ADDRESS) as Address,
           data
         });
       } catch (estErr: any) {
@@ -414,7 +417,7 @@ export class RelayerQueue implements DurableObject {
       const serialized = await this.account.signTransaction({
         chainId: this.chainId,
         nonce,
-        to: this.env.VAULT_ADDRESS,
+        to: (req.fn==='permit'?USDC_BY_CHAIN[this.chainId]:this.env.VAULT_ADDRESS) as Address,
         data,
         gas,
         maxFeePerGas,
@@ -492,7 +495,7 @@ export class RelayerQueue implements DurableObject {
         try {
           await this.publicClient.call({
             account: this.account.address,
-            to: this.env.VAULT_ADDRESS,
+            to: (req.fn==='permit'?USDC_BY_CHAIN[this.chainId]:this.env.VAULT_ADDRESS) as Address,
             data
           });
         } catch (callErr: any) {

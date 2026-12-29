@@ -20,7 +20,7 @@
 // Semantics, honestly: a Paylane "task" IS an escrow deal. SendMessage
 // with a data part carrying {payer, payee, amountRaw, expectedSchema}
 // pre-registers a real deal via POST /deals and returns a Task whose
-// id is the dealId, state "input-required": no funds have moved and
+// id is the dealId, state TASK_STATE_INPUT_REQUIRED: no funds have moved and
 // none can until the BUYER signs the EIP-712 DealIntent with their own
 // key and settles via POST /v2/x402/settle (this server never signs).
 // GetTask reads the deal back and maps its status to a task state.
@@ -72,14 +72,13 @@ function newId(): string {
 
 function agentMessage(text: string, data?: Record<string, unknown>, contextId?: string, taskId?: string) {
   return {
-    kind: 'message',
     messageId: newId(),
-    role: 'agent',
+    role: 'ROLE_AGENT',
     ...(contextId ? { contextId } : {}),
     ...(taskId ? { taskId } : {}),
     parts: [
-      { kind: 'text', text },
-      ...(data ? [{ kind: 'data', data }] : [])
+      { text },
+      ...(data ? [{ data }] : [])
     ]
   };
 }
@@ -88,7 +87,7 @@ const HOW_TO =
   'Paylane is schema-verified USDC escrow on Base mainnet (caps 100 USDC/deal, 500 USDC/day). ' +
   'To open an escrow deal, send a data part {"payer":"0x…(buyer)","payee":"0x…(provider)","amountRaw":"1000000","expectedSchema":{…JSON Schema…}} ' +
   '(optional: mode "instant"|"held", expirySeconds, taskType). That pre-registers the deal and returns a task whose id is the dealId, ' +
-  'state input-required: no funds move until the buyer signs the EIP-712 DealIntent with their own key and settles via POST /v2/x402/settle ' +
+  'state TASK_STATE_INPUT_REQUIRED: no funds move until the buyer signs the EIP-712 DealIntent with their own key and settles via POST /v2/x402/settle ' +
   '(signing spec: GET /.well-known/agent.json). Poll the deal with GET /tasks/{dealId}. ' +
   'To validate a deliverable without a deal, send {"action":"validate","schema":{…},"data":{…}}.';
 
@@ -105,7 +104,7 @@ function howToData(origin: string): Record<string, unknown> {
           amountRaw: '1000000',
           expectedSchema: { type: 'object', properties: { done: { type: 'boolean' } }, required: ['done'] }
         },
-        result: 'Task (id = dealId, state input-required). Buyer then signs the DealIntent and POSTs /v2/x402/settle; this server never signs and no funds move at creation.'
+        result: 'Task (id = dealId, state TASK_STATE_INPUT_REQUIRED). Buyer then signs the DealIntent and POSTs /v2/x402/settle; this server never signs and no funds move at creation.'
       },
       validate: {
         requiredDataFields: ['action="validate"', 'schema', 'data'],
@@ -180,33 +179,32 @@ async function dispatchJson(
 
 /** Map a stored deal record to an A2A Task. State mapping is stated
  * in the status message so nothing is oversold: "created" is
- * input-required (awaiting the buyer's signature + settle), a funded
+ * TASK_STATE_INPUT_REQUIRED (awaiting the buyer's signature + settle), a funded
  * held deal is working (awaiting deliverable/release or refund),
  * released is completed, refunded is canceled (full principal back). */
 function dealToTask(deal: any, contextId?: string) {
   const status = String(deal?.status ?? 'unknown');
   const map: Record<string, { state: string; note: string }> = {
     created: {
-      state: 'input-required',
+      state: 'TASK_STATE_INPUT_REQUIRED',
       note: 'Deal pre-registered; no funds have moved. The buyer must sign the EIP-712 DealIntent with their own key and POST /v2/x402/settle (signing spec: GET /.well-known/agent.json) before the deal expiry.'
     },
     submitted_pending_confirmation: {
-      state: 'working',
+      state: 'TASK_STATE_WORKING',
       note: 'Settlement/funding transaction submitted and awaiting on-chain confirmation.'
     },
     funded: {
-      state: 'working',
+      state: 'TASK_STATE_WORKING',
       note: 'Held deal funded on-chain. Release needs a schema-valid deliverable plus the buyer ReleaseApproval signature (POST /deals/{dealId}/release); after expiry anyone can refund the buyer in full (POST /deals/{dealId}/refund).'
     },
-    released: { state: 'completed', note: 'Deal settled/released after schema validation; fee taken at settlement only.' },
-    settled: { state: 'completed', note: 'Deal settled after schema validation; fee taken at settlement only.' },
-    refunded: { state: 'canceled', note: 'Deal refunded: full principal returned to the buyer, no fee.' },
-    disputed: { state: 'working', note: 'Deal is disputed on-chain; resolution is owner-only on the v2 vault.' }
+    released: { state: 'TASK_STATE_COMPLETED', note: 'Deal settled/released after schema validation; fee taken at settlement only.' },
+    settled: { state: 'TASK_STATE_COMPLETED', note: 'Deal settled after schema validation; fee taken at settlement only.' },
+    refunded: { state: 'TASK_STATE_CANCELED', note: 'Deal refunded: full principal returned to the buyer, no fee.' },
+    disputed: { state: 'TASK_STATE_WORKING', note: 'Deal is disputed on-chain; resolution is owner-only on the v2 vault.' }
   };
-  const mapped = map[status] ?? { state: 'working', note: `Deal status: ${status}.` };
+  const mapped = map[status] ?? { state: 'TASK_STATE_WORKING', note: `Deal status: ${status}.` };
   const taskId = String(deal?.dealId ?? '');
   return {
-    kind: 'task',
     id: taskId,
     contextId: contextId ?? taskId,
     status: {
@@ -219,7 +217,7 @@ function dealToTask(deal: any, contextId?: string) {
         artifactId: `deal-${taskId}`,
         name: 'paylane-deal',
         description: 'Paylane deal record (same public metadata as GET /deals/{dealId}; signatures are never stored).',
-        parts: [{ kind: 'data', data: deal }]
+        parts: [{ data: deal }]
       }
     ],
     metadata: { paylaneDealStatus: status, mode: deal?.mode ?? null }
@@ -249,7 +247,7 @@ async function sendMessage(ctx: CallCtx, params: any) {
     throw new A2aFailure(
       400,
       A2A_ERRORS.invalidParams,
-      'SendMessage requires {message:{messageId, role:"user", parts:[…]}} with at least one text or data part.',
+      'SendMessage requires {message:{messageId, role:"ROLE_USER", parts:[…]}} with at least one text or data part.',
       { type: 'InvalidParamsError' }
     );
   }
@@ -325,15 +323,14 @@ async function sendMessage(ctx: CallCtx, params: any) {
     const read = await dispatchJson(ctx, 'GET', `/deals/${json.dealId}`);
     const deal = read.json?.deal ?? { dealId: json.dealId, status: 'created', ...json };
     const task: any = dealToTask(deal, contextId);
-    task.history = [message, task.status.message];
+    task.history = [{ messageId: message.messageId ?? newId(), role: 'ROLE_USER', contextId, parts: (message.parts||[]).map((part:any)=> part?.data!==undefined?{data:part.data}:part?.text!==undefined?{text:part.text}:part) }, task.status.message];
     task.artifacts[0].parts.push({
-      kind: 'data',
       data: {
         createDealResponse: json,
         nextSteps: [
           'Buyer verifies payer/payee/amountRaw/mode/fee quote against what was asked for.',
           'Buyer signs the EIP-712 DealIntent with their OWN key (domain/types: GET /.well-known/agent.json "signing"; this server never signs).',
-          'POST /v2/x402/settle {dealId, paymentPayload:{signature, permit?}, deliverablePayload} — instant deals schema-validate the deliverable before funds move; held deals fund the vault.',
+          'POST /v2/x402/settle {dealId, intent, signature, deliverablePayload} — instant deals schema-validate the deliverable before funds move; held deals fund the vault.',
           `Poll GET /tasks/${json.dealId} (or GetTask) for state.`
         ]
       }
@@ -446,6 +443,11 @@ export function createA2aApp(dispatch: Dispatch): Hono {
   };
   app.post('/message:send', messageSend);
   app.post('/v1/message:send', messageSend);
+
+  const streamUnsupported = (c: any) =>
+    httpError(c, unsupported('Streaming (capabilities.streaming is false; SendMessage is synchronous and GetTask polls state)'));
+  app.post('/message:stream', streamUnsupported);
+  app.post('/v1/message:stream', streamUnsupported);
 
   const taskGet = async (c: any) => {
     try {

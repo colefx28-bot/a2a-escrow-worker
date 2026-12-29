@@ -164,6 +164,7 @@ export const KNOWN_ROUTES: Array<[string, string]> = [
   ['GET', '/.well-known/security.txt'], ['GET', '/sdk-manifest.json'],
   ['GET', '/openapi.json'], ['POST', '/mcp'], ['GET', '/mcp'], ['DELETE', '/mcp'],
   ['POST', '/message:send'], ['POST', '/v1/message:send'],
+  ['POST', '/message:stream'], ['POST', '/v1/message:stream'],
   ['GET', '/tasks'], ['GET', '/v1/tasks'],
   ['GET', '/tasks/:id'], ['GET', '/v1/tasks/:id'],
   ['POST', '/a2a'], ['POST', '/'],

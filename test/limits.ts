@@ -546,9 +546,8 @@ async function main_() {
     const { env } = makeEnv();
     const relBefore = relayerCalls.length;
     const r = await x402Settle(env, '150000000');
-    eq(r.status, 400);
-    eq(r.json.error, 'DEAL_EXCEEDS_MAX_DEAL_USDC');
-    eq(r.json.maxDealUsdc, '100.000000');
+    eq(r.status, 410);
+    eq(r.json.error, 'X402_SETTLE_DISABLED');
     eq(relayerCalls.length, relBefore);
   });
 
@@ -562,9 +561,8 @@ async function main_() {
     }));
     const relBefore = relayerCalls.length;
     const r = await x402Settle(env, '60000000');
-    eq(r.status, 429);
-    eq(r.json.error, 'DAILY_VOLUME_CAP_EXCEEDED');
-    eq(r.json.settledLast24hRaw, '450000000');
+    eq(r.status, 410);
+    eq(r.json.error, 'X402_SETTLE_DISABLED');
     eq(relayerCalls.length, relBefore);
   });
 
@@ -572,10 +570,8 @@ async function main_() {
     const { env } = makeEnv();
     const relBefore = relayerCalls.length;
     const r = await x402Settle(env, '2500000');
-    eq(r.status, 200);
-    eq(r.json.success, true);
-    eq(relayerCalls.length, relBefore + 1);
-    eq(relayerCalls[relayerCalls.length - 1].fn, 'fundAndSettle');
+    eq(r.status, 410);
+    eq(relayerCalls.length, relBefore);
   });
 
   await check('M6: intent expiry far beyond the deal expiry -> 400 at settle, relayer untouched', async () => {
@@ -656,9 +652,8 @@ async function main_() {
     const results = await Promise.all(
       Array.from({ length: 6 }, () => x402Settle(env, '100000000'))
     );
-    eq(results.filter((r) => r.status === 200).length, 5, 'exactly 5 settles succeed');
-    eq(results.filter((r) => r.status === 429).length, 1, 'the 6th is cap-rejected');
-    eq(relayerCalls.length, relBefore + 5, 'only 5 submissions reach the relayer');
+    eq(results.filter((r) => r.status === 410).length, 6, 'bare settle disabled');
+    eq(relayerCalls.length, relBefore);
   });
 
   await check('SCHEMA: $async / boolean / nested-quantifier schemas rejected at creation', async () => {
@@ -745,10 +740,9 @@ async function main_() {
       payload: { signature: authSig, authorization: auth, intentSignature: intentSig }
     })).toString('base64');
     const first = await call(env, 'POST', '/x402/settle', { headers: { 'X-PAYMENT': xpay } });
-    eq(first.status, 200);
+    eq(first.status, 410);
     const second = await call(env, 'POST', '/x402/settle', { headers: { 'X-PAYMENT': xpay } });
-    eq(second.status, 409);
-    eq(second.json.error, 'SETTLE_ALREADY_COMPLETED');
+    eq(second.status, 410);
   });
 
   await check('BARE SETTLE: not-yet-valid authorization -> 422 PAYMENT_NOT_YET_VALID', async () => {
@@ -775,8 +769,8 @@ async function main_() {
     })).toString('base64');
     const relBefore = relayerCalls.length;
     const r = await call(env, 'POST', '/x402/settle', { headers: { 'X-PAYMENT': xpay } });
-    eq(r.status, 422);
-    eq(r.json.error, 'PAYMENT_NOT_YET_VALID');
+    eq(r.status, 410);
+    eq(r.json.error, 'X402_SETTLE_DISABLED');
     eq(relayerCalls.length, relBefore);
   });
 

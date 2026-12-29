@@ -19,7 +19,9 @@
     "test:gaps": "tsx test/competitor-gaps.ts",
     "test:provider-builder-receipt": "tsx test/provider-builder-receipt.ts",
     "test:hardening": "tsx test/hardening.ts",
-    "test:a2a": "tsx test/a2a.ts"
+    "test:a2a": "tsx test/a2a.ts",
+    "deploy": "cf deploy",
+    "cf-typegen": "cf workers types"
   },
   "dependencies": {
     "@cfworker/json-schema": "^4.2.0",
@@ -28,9 +30,12 @@
     "viem": "^2.19.0"
   },
   "devDependencies": {
+    "@cloudflare/vite-plugin": "^2.0.0",
     "@cloudflare/workers-types": "^4.20240806.0",
+    "cf": "^1.4.0",
     "tsx": "^4.15.0",
     "typescript": "^5.4.5",
+    "vite": "^8.0.0",
     "wrangler": "^3.70.0"
   }
 }

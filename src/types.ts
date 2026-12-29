@@ -39,6 +39,7 @@ export interface DealIntent {
 }
 
 export type RelayerRequest =
+  | { fn: 'permit'; params: { owner:`0x${string}`; spender:`0x${string}`; value:string; deadline:string; v:number; r:`0x${string}`; s:`0x${string}` } }
   | {
       fn: 'fundAndSettle';
       params: { intent: DealIntent; signature: `0x${string}` };
