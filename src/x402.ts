@@ -1525,6 +1525,13 @@ app.post('/v2/x402/settle', async (c) => {
   ) {
     return c.json({ x402Status: 'SETTLEMENT_FAILED', reason: 'PAYMENT_PAYLOAD_TERMS_MISMATCH' }, 422);
   }
+  // The signature must name THIS deal. Without this, one signed intent fits
+  // any deal with the same buyer, provider, amount and mode, so whoever holds
+  // it could create a look-alike deal with weaker rules (or no Verify gate)
+  // and spend it there. POST /deals already returns nonce = dealId to sign.
+  if (!intentNamesDeal(typedIntent, deal)) {
+    return c.json({ x402Status: 'SETTLEMENT_FAILED', reason: 'INTENT_NONCE_MUST_BE_DEAL_ID', detail: 'Sign the DealIntent with nonce set to this dealId, as returned in sign.dealIntent.message. A signature with any other nonce is not tied to this deal and its rules.', expectedNonce: deal.dealId }, 422);
+  }
   // The signed mode must be the deal's mode. The vault enforces this
   // on-chain too (MODE_MISMATCH), but failing here keeps a mismatched
   // settle from ever reaching the relayer — and, more importantly, a
@@ -3091,11 +3098,16 @@ app.post('/x402/settle', (c) =>
 //   Pass+instant authorized -> permit+fundAndSettle, work stored.
 // Buyer: POST /deals/:id/desk/work {buyerSignature} -> deliverable after pay.
 // GET /deals/:id/verdict -> signed/unsigned verdict.
+/** The signed nonce is the dealId, which ties the signature to one deal record and its locked rules. */
+function intentNamesDeal(intent: { nonce: string }, deal: any): boolean {
+  return String(intent.nonce).toLowerCase() === String(deal.dealId).toLowerCase();
+}
 async function checkDeskIntent(c:any, deal:any, intent:any, signature:any){
   const shapeError=validateIntentShape(intent); if(shapeError) return {error:shapeError,status:400};
   if(!signature||typeof signature!=='string') return {error:'MISSING_SIGNATURE',status:400};
   const typed:DealIntent={buyer:intent.buyer.toLowerCase(),provider:intent.provider.toLowerCase(),amount:String(intent.amount),nonce:intent.nonce,expiry:String(intent.expiry),mode:Number(intent.mode),deliveryWindow:String(intent.deliveryWindow??'0')};
   if(typed.buyer!==deal.payer||typed.provider!==deal.payee||typed.amount!==deal.amountRaw) return {error:'TERMS_MISMATCH',status:422};
+  if(!intentNamesDeal(typed,deal)) return {error:'INTENT_NONCE_MUST_BE_DEAL_ID',status:422};
   if(typed.mode!==(deal.mode==='held'?1:0)) return {error:'INTENT_MODE_MISMATCH',status:422};
   if(typed.deliveryWindow!==expectedDeliveryWindow(deal)) return {error:'DELIVERY_WINDOW_MISMATCH',status:422};
   if(BigInt(typed.expiry)<=BigInt(Math.floor(Date.now()/1000))) return {error:'INTENT_EXPIRED',status:422};

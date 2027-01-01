@@ -348,7 +348,7 @@ async function settleInstant(dealId: string, amount: string, signer: any, extraI
   const intent = {
     buyer: buyer.address.toLowerCase(),
     provider: seller.address.toLowerCase(),
-    amount, nonce: randomNonce(),
+    amount, nonce: dealId,
     expiry: String(now() + 3600),
     mode: 0, // settleInstant settles instant deals
     ...extraIntent
@@ -796,7 +796,7 @@ async function main() {
     const intent = {
       buyer: buyer.address.toLowerCase(),
       provider: seller.address.toLowerCase(),
-      amount: '2000000', nonce: randomNonce(),
+      amount: '2000000', nonce: dealId,
       expiry: String(now() + 3600),
       mode: 0,
       deliveryWindow: '3600',
@@ -865,7 +865,7 @@ async function main() {
     const dealId = r0.json.dealId;
     const intent = {
       buyer: buyer.address.toLowerCase(), provider: seller.address.toLowerCase(),
-      amount: '1000000', nonce: randomNonce(), expiry: String(now() + 3600),
+      amount: '1000000', nonce: dealId, expiry: String(now() + 3600),
       mode: 0
     };
     const sig = await signIntent(buyer, intent);
@@ -892,7 +892,7 @@ async function main() {
     const dealId = r0.json.dealId;
     const intent = {
       buyer: buyer.address.toLowerCase(), provider: seller.address.toLowerCase(),
-      amount: '30000000', nonce: randomNonce(), expiry: String(now() + 3600),
+      amount: '30000000', nonce: dealId, expiry: String(now() + 3600),
       mode: 1
     };
     const sig = await signIntent(buyer, intent);
@@ -928,7 +928,7 @@ async function main() {
     const dealId = r0.json.dealId;
     const intent = {
       buyer: buyer.address.toLowerCase(), provider: seller.address.toLowerCase(),
-      amount: '30000000', nonce: randomNonce(), expiry: String(now() + 3600),
+      amount: '30000000', nonce: dealId, expiry: String(now() + 3600),
       mode: 1
     };
     const sig = await signIntent(buyer, intent);

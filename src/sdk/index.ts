@@ -7,7 +7,7 @@
 //   const buyer = privateKeyToAccount('0x...'); // buyer key — never commit it
 //   const deal = await client.createDeal({ payer: buyer.address, payee: '0x...', amountUsdc: 2.5,
 //     expectedSchema: { type: 'object', properties: { done: { type: 'boolean' } }, required: ['done'] } });
-//   const intent = client.buildDealIntent(deal, { nonce: client.randomNonce() });
+//   const intent = client.buildDealIntent(deal); // nonce = dealId, which the worker requires
 //   const sig = await client.signDealIntent(buyer, intent);
 //   await client.settle(deal.dealId, intent, sig, { done: true }); // -> { x402Status: 'SETTLED', txHash }
 //
@@ -244,7 +244,9 @@ export class PaylaneClient {
       buyer: deal.payer as `0x${string}`,
       provider: deal.payee as `0x${string}`,
       amount: deal.amountRaw,
-      nonce: opts?.nonce ?? this.randomNonce(),
+      // The worker only accepts a nonce equal to the dealId: it ties the
+      // signature to this deal and its rules.
+      nonce: opts?.nonce ?? (deal.dealId as `0x${string}`),
       expiry: String(opts?.expiry ?? (deal as any).expiresAt ?? now + 3600),
       mode: deal.mode === 'held' ? 1 : 0,
       // Signed delivery window (2026-12-25): seconds from funding.

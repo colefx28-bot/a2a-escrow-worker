@@ -377,7 +377,7 @@ app.get('/.well-known/agent.json', (c) => {
       worker: 'POST /deals/:id/dispute opens a dispute on a funded held deal: the caller must be the deal\'s buyer or provider and prove it with an EIP-712 DisputeRaise signature over the on-chain deal id (401 without one, 403 for a non-party signature); the worker then submits raiseDisputeWithSig via the relayer and marks the deal disputed only after the chain call succeeds — worker state and chain state cannot diverge. POST /deals/:id/dispute/resolve (ADMIN_SECRET-gated, owner only) resolves it via the v2 vault\'s resolveDispute. On a v1-vault worker, dispute opening returns 501 VAULT_V1_NO_DISPUTES — v1 has no dispute function and the post-expiry refund is the remedy.'
     },
     signing: {
-      note: 'Verify every field against the deal you asked for before signing: whoever controls the worker response controls what you are asked to sign. Buyer signatures are checked with OpenZeppelin SignatureChecker (EOA ECDSA and ERC-1271 contract wallets).',
+      note: 'Verify every field against the deal you asked for before signing: whoever controls the worker response controls what you are asked to sign. Set nonce to the dealId (POST /deals returns it that way): the worker refuses any other nonce, because the nonce is what ties your signature to one deal and its locked rules. Buyer signatures are checked with OpenZeppelin SignatureChecker (EOA ECDSA and ERC-1271 contract wallets).',
       dealIntent: {
         primaryType: 'DealIntent',
         domain: {

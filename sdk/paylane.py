@@ -336,7 +336,8 @@ class PaylaneClient:
             "buyer": deal["payer"].lower(),
             "provider": deal["payee"].lower(),
             "amount": str(deal["amountRaw"]),
-            "nonce": nonce or self.random_nonce(),
+            # The worker requires nonce == dealId (ties the signature to this deal).
+            "nonce": nonce or deal["dealId"],
             "expiry": str(expiry or deal.get("expiresAt") or (int(time.time()) + 3600)),
             # Signed settlement mode (2026-12-24): 0 = instant, 1 = held,
             # taken from the deal's mode. The vault rejects a signature

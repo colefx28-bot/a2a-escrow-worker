@@ -17,8 +17,8 @@ Paylane relayer submits.
 ## Install
 
 ```bash
-pip install paylane-langchain            # tools + client
-pip install "paylane-langchain[signing]" # + eth-account for local key signing
+# Not on PyPI yet. Install from this repo:
+pip install "paylane-langchain[signing] @ git+https://github.com/colefx28-bot/a2a-escrow-worker#subdirectory=integrations/langchain"
 ```
 
 ## Quickstart

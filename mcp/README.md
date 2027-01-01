@@ -23,13 +23,11 @@ instead of hand-rolling HTTP calls.
 
 ## Install & run
 
-From PyPI (package name `paylane-mcp`, console command `paylane-mcp`):
+Not on PyPI yet. Install from GitHub (console command `paylane-mcp`):
 
 ```bash
-pip install paylane-mcp
+pip install "git+https://github.com/colefx28-bot/a2a-escrow-worker#subdirectory=mcp"
 paylane-mcp                                  # stdio transport
-# or, without installing:
-uvx paylane-mcp
 ```
 
 From a source checkout of
@@ -59,7 +57,7 @@ block:
   "mcpServers": {
     "paylane": {
       "command": "uvx",
-      "args": ["paylane-mcp"],
+      "args": ["--from", "git+https://github.com/colefx28-bot/a2a-escrow-worker#subdirectory=mcp", "paylane-mcp"],
       "env": {
         "PAYLANE_BASE_URL": "https://a2a-escrow-worker.colefarrar70.workers.dev"
       }

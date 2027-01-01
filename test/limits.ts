@@ -156,7 +156,7 @@ async function createAndFund(env: any, body: any) {
     buyer: buyer.address.toLowerCase(),
     provider: seller.address.toLowerCase(),
     amount: body.amountRaw,
-    nonce: randomNonce(),
+    nonce: r0.json.dealId,
     expiry: String(Math.floor(Date.now() / 1000) + 3600),
     mode: r0.json.mode === 'held' ? 1 : 0, // signed mode must match the deal (2026-12-24)
     deliveryWindow: String(r0.json.deliveryWindowSeconds) // D5: signed window must match deal
@@ -431,13 +431,14 @@ async function main_() {
     const created = await call(env, 'POST', '/deals', { body: { ...base, amountRaw: '5000000', mode: 'held' } });
     eq(created.status, 200);
     const dealId = created.json.dealId;
+    let n = 0;
     const mkSettle = async () => {
       const intent = {
         buyer: buyer.address.toLowerCase(),
         provider: seller.address.toLowerCase(),
         amount: '5000000',
-        nonce: randomNonce(), // fresh nonce per attempt — the retry pattern from H2
-        expiry: String(Math.floor(Date.now() / 1000) + 3600),
+        nonce: dealId, // required; the two intents differ by expiry instead (H2)
+        expiry: String(Math.floor(Date.now() / 1000) + 3500 + n++),
         mode: 1,
         deliveryWindow: '86400' // held deal default window (D5)
       };
@@ -505,7 +506,7 @@ async function main_() {
       buyer: buyer.address.toLowerCase(),
       provider: seller.address.toLowerCase(),
       amount: '5000000',
-      nonce: randomNonce(),
+      nonce: created.json.dealId,
       expiry: String(Math.floor(Date.now() / 1000) + 86400), // deal expires in 3600 s
       mode: 0,
       deliveryWindow: '3600' // instant deal default window (D5)
@@ -622,7 +623,7 @@ async function main_() {
     for (let i = 0; i < 5; i++) await seedVolume(env, `other-${i}`, '100000000');
     const intent = {
       buyer: buyer.address.toLowerCase(), provider: seller.address.toLowerCase(),
-      amount: '100000000', nonce: randomNonce(), expiry: String(nowS + 1800),
+      amount: '100000000', nonce: created.json.dealId, expiry: String(nowS + 1800),
       mode: 1, deliveryWindow: '86400'
     };
     const sig = await buyer.signTypedData({

@@ -130,7 +130,7 @@ A second, read-only MCP profile serves Paylane Verify at POST /mcp-verify — va
 
 1. POST /deals {payer, payee, amountRaw, expectedSchema, mode?} -> dealId + sign.dealIntent typed data (+ sign.permit when required)
 2. Buyer signs the DealIntent (+ USDC permit, when sign.permit.required) off-chain and sends both with the settle call in step 3 — the worker submits the permit before funding (gasless; buyer needs no ETH). A standing USDC allowance granted to the vault also works and skips the permit. The escrow desk is disabled; there is no desk step. Verify every field first.
-3. POST /v2/x402/settle {dealId, intent, signature, deliverablePayload} — validated, then settled/funded by the relayer
+3. POST /v2/x402/settle {dealId, intent, signature, deliverablePayload} — validated, then settled/funded by the relayer. The signed nonce must equal the dealId (422 INTENT_NONCE_MUST_BE_DEAL_ID otherwise)
 4. Held: POST /deals/{dealId}/release {deliverablePayload, releaseSignature} or POST /deals/{dealId}/refund after the refund window
 5. GET /deals/{dealId}/receipt for the validation receipt
 

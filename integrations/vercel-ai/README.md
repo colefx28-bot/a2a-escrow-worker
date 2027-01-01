@@ -17,7 +17,10 @@ Paylane relayer submits.
 ## Install
 
 ```bash
-npm install paylane-vercel-ai ai zod viem
+# Not on npm yet. Build it from this repo, then install the folder in your project:
+git clone https://github.com/colefx28-bot/a2a-escrow-worker
+cd a2a-escrow-worker/integrations/vercel-ai && npm install && npm run build
+cd /path/to/your-project && npm install /path/to/a2a-escrow-worker/integrations/vercel-ai ai zod viem
 ```
 
 Requires `ai` ^7 (tools use `inputSchema`), `zod` ^4, `viem` ^2.

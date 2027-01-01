@@ -155,5 +155,28 @@ await check('S6 fund right after a permit survives an RPC node that has not seen
   must(JSON.stringify(sent()) === JSON.stringify(['permit', 'fund', 'fund']), `relayer calls: ${sent()}`);
 });
 
+// Look-alike deals: a signature is only good for the deal it names.
+const WEAK = { type: 'object', required: ['x'], properties: { x: { type: 'number' } } };
+for (const mode of ['instant', 'held']) {
+  await check(`L1 ${mode}: a signature for one deal is refused on a look-alike deal with weaker rules`, async () => {
+    allowanceNow = 1000000n;
+    const real = await create(mode); const s = await signed(real);
+    const fake = (await call('POST', '/deals', { payer: buyer.address, payee: provider.address, amountRaw: '1000000', mode, expectedSchema: WEAK })).json;
+    const r = await withRpc(() => call('POST', '/v2/x402/settle', { dealId: fake.dealId, ...s, deliverablePayload: { x: 1 } }));
+    must(r.status === 422 && r.json.reason === 'INTENT_NONCE_MUST_BE_DEAL_ID', `HTTP ${r.status} ${JSON.stringify(r.json).slice(0, 140)}`);
+    must(calls.length === 0, `relayer calls: ${sent()}`);
+    const ok = await withRpc(() => call('POST', '/v2/x402/settle', { dealId: real.dealId, ...s, deliverablePayload: WORK }));
+    must(ok.status === 200, `the real deal still settles: HTTP ${ok.status}`);
+  });
+}
+await check('L2 a Verify-gated deal signature cannot fund an ungated look-alike', async () => {
+  allowanceNow = 1000000n; calls = []; locks.delete('daily-volume:v1');
+  const body = { payer: buyer.address, payee: provider.address, amountRaw: '1000000', mode: 'held', expectedSchema: SCHEMA };
+  const gated = (await call('POST', '/deals', { ...body, verifyRequired: true })).json; const s = await signed(gated);
+  const open = (await call('POST', '/deals', body)).json;
+  const r = await withRpc(() => call('POST', '/v2/x402/settle', { dealId: open.dealId, ...s }));
+  must(r.status === 422 && calls.length === 0, `HTTP ${r.status}, calls ${sent()}`);
+});
+
 console.log(failed === 0 ? 'SETTLE-PERMIT: ALL PASS' : `SETTLE-PERMIT: ${failed} FAILED`);
 process.exit(failed === 0 ? 0 : 1);

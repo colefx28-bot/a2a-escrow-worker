@@ -295,7 +295,8 @@ export class PaylaneClient {
       buyer: deal.payer.toLowerCase() as Hex,
       provider: deal.payee.toLowerCase() as Hex,
       amount: String(deal.amountRaw),
-      nonce: opts.nonce ?? this.randomNonce(),
+      // The worker requires nonce === dealId (ties the signature to this deal).
+      nonce: opts.nonce ?? (deal.dealId as Hex),
       expiry: String(opts.expiry ?? deal.expiresAt ?? now + 3600),
       mode: deal.mode === 'held' ? 1 : 0,
       deliveryWindow: String(

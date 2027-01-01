@@ -475,7 +475,7 @@ async function main() {
       buyer: buyer.address.toLowerCase(),
       provider: seller.address.toLowerCase(),
       amount: '2000000',
-      nonce: randomNonce(),
+      nonce: instantDealId,
       expiry: String(Math.floor(Date.now() / 1000) + 3600),
       mode: 0
     };
@@ -502,7 +502,7 @@ async function main() {
     const dealId = r0.json.dealId;
     const intent = {
       buyer: buyer.address.toLowerCase(), provider: seller.address.toLowerCase(),
-      amount: '1000000', nonce: randomNonce(),
+      amount: '1000000', nonce: dealId,
       expiry: String(Math.floor(Date.now() / 1000) + 3600),
       mode: 0
     };
@@ -522,7 +522,7 @@ async function main() {
     });
     const intent = {
       buyer: buyer.address.toLowerCase(), provider: seller.address.toLowerCase(),
-      amount: '999999', nonce: randomNonce(),
+      amount: '999999', nonce: r0.json.dealId,
       expiry: String(Math.floor(Date.now() / 1000) + 3600),
       mode: 0
     };
@@ -540,7 +540,7 @@ async function main() {
     });
     const intent = {
       buyer: buyer.address.toLowerCase(), provider: seller.address.toLowerCase(),
-      amount: '1000000', nonce: randomNonce(),
+      amount: '1000000', nonce: r0.json.dealId,
       expiry: String(Math.floor(Date.now() / 1000) + 3600),
       mode: 0
     };
@@ -581,7 +581,7 @@ async function main() {
     heldDealId = r0.json.dealId;
     heldIntent = {
       buyer: buyer.address.toLowerCase(), provider: seller.address.toLowerCase(),
-      amount: '30000000', nonce: randomNonce(),
+      amount: '30000000', nonce: heldDealId,
       expiry: String(Math.floor(Date.now() / 1000) + 3600),
       mode: 1
     };
@@ -619,7 +619,7 @@ async function main() {
     const dealId = r0.json.dealId;
     const intent = {
       buyer: buyer.address.toLowerCase(), provider: seller.address.toLowerCase(),
-      amount: '30000000', nonce: randomNonce(),
+      amount: '30000000', nonce: dealId,
       expiry: String(Math.floor(Date.now() / 1000) + 3600),
       mode: 1
     };
@@ -679,7 +679,7 @@ async function main() {
     const dealId = r0.json.dealId;
     const intent = {
       buyer: buyer.address.toLowerCase(), provider: seller.address.toLowerCase(),
-      amount: '30000000', nonce: randomNonce(),
+      amount: '30000000', nonce: dealId,
       expiry: String(Math.floor(Date.now() / 1000) + 3600),
       mode: 1
     };

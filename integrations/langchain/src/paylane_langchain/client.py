@@ -263,7 +263,8 @@ class PaylaneClient:
             "buyer": str(deal["payer"]).lower(),
             "provider": str(deal["payee"]).lower(),
             "amount": str(deal["amountRaw"]),
-            "nonce": nonce or self.random_nonce(),
+            # The worker requires nonce == dealId (ties the signature to this deal).
+            "nonce": nonce or deal["dealId"],
             "expiry": str(expiry or deal.get("expiresAt") or (int(time.time()) + 3600)),
             "mode": 1 if deal.get("mode") == "held" else 0,
             # Signed delivery window must match the deal's window (D5):

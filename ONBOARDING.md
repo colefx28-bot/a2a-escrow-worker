@@ -114,7 +114,7 @@ const client = new PaylaneClient('https://a2a-escrow-worker.colefarrar70.workers
 const buyer = privateKeyToAccount('0x...'); // buyer key — never commit it
 const deal = await client.createDeal({ payer: buyer.address, payee: '0x...', amountUsdc: 2.5,
   expectedSchema: { type: 'object', properties: { done: { type: 'boolean' } }, required: ['done'] } });
-const intent = client.buildDealIntent(deal, { nonce: client.randomNonce() });
+const intent = client.buildDealIntent(deal);
 const sig = await client.signDealIntent(buyer, intent);
 await client.settle(deal.dealId, intent, sig, { done: true }); // -> { x402Status: 'SETTLED', txHash }
 ```
