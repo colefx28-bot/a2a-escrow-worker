@@ -2,8 +2,8 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.colefx28-bot/paylane",
   "title": "Paylane",
-  "description": "USDC escrow for AI agents on Base: schema-verified settlement, held escrow, x402, ERC-8004.",
-  "version": "0.1.0",
+  "description": "USDC escrow for AI agents on Base: optional Verify-gated release, held escrow, x402.",
+  "version": "0.2.0",
   "websiteUrl": "https://pay-lane.com",
   "repository": {
     "url": "https://github.com/colefx28-bot/a2a-escrow-worker",
