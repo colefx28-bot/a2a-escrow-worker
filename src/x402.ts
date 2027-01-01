@@ -174,29 +174,29 @@ const FEE_SINK = '0x44b28353654bf6E94687aD3af17583263c2d6834';
 const CHAIN_SEPOLIA = 84532;
 const CHAIN_MAINNET = 8453;
 
-// EscrowVaultSigned (Base Sepolia, deployed 2027-01-01, testnet only):
+// EscrowVaultGuarded (Base Sepolia, deployed 2027-01-01, testnet only):
 // the v1 contract plus two rules moved on-chain — fund/fundAndSettle
 // are operator-only, and release(dealId, buyerSignature) verifies the
 // buyer's ReleaseApproval in the contract. NOT on mainnet.
-export const SIGNED_SEPOLIA_VAULT_ADDRESS = '0x34383582F701B4ba756C9Af745579E73346AccC2';
+export const GUARDED_SEPOLIA_VAULT_ADDRESS = '0xe8bF615ebfD714c3D3CA7eef2c2dFD730F26E641';
 
-export function isSignedVaultAddress(vault?: string | null): boolean {
-  return !!vault && vault.toLowerCase() === SIGNED_SEPOLIA_VAULT_ADDRESS.toLowerCase();
+export function isGuardedVaultAddress(vault?: string | null): boolean {
+  return !!vault && vault.toLowerCase() === GUARDED_SEPOLIA_VAULT_ADDRESS.toLowerCase();
 }
 
 function isV1Vault(env: { VAULT_ADDRESS: Address }): boolean {
   const v = (env.VAULT_ADDRESS ?? '').toLowerCase();
-  // The signed vault is v1-family for every WORKER-side decision this
+  // The Guarded vault is v1-family for every WORKER-side decision this
   // helper drives (fee schedule, milestone/split/dispute 501 gates):
   // it charges the v1 schedule and has no v2 functions. Its release
-  // CALL SHAPE is not decided here — that is isSignedVaultAddress's
+  // CALL SHAPE is not decided here — that is isGuardedVaultAddress's
   // job, at the release paths.
-  return v === V1_VAULT_ADDRESS.toLowerCase() || v === V1_MAINNET_VAULT_ADDRESS.toLowerCase() || isSignedVaultAddress(v);
+  return v === V1_VAULT_ADDRESS.toLowerCase() || v === V1_MAINNET_VAULT_ADDRESS.toLowerCase() || isGuardedVaultAddress(v);
 }
 
 export function chainIdForVaultAddress(vault?: string | null): number {
   const v = (vault ?? '').toLowerCase();
-  return v === V1_VAULT_ADDRESS.toLowerCase() || v === V2_VAULT_ADDRESS.toLowerCase() || isSignedVaultAddress(v) ? CHAIN_SEPOLIA : CHAIN_MAINNET;
+  return v === V1_VAULT_ADDRESS.toLowerCase() || v === V2_VAULT_ADDRESS.toLowerCase() || isGuardedVaultAddress(v) ? CHAIN_SEPOLIA : CHAIN_MAINNET;
 }
 
 function chainIdForVault(env: { VAULT_ADDRESS: Address }): number {
@@ -710,7 +710,7 @@ async function requireBuyerReleaseApproval(
   // configured default: the EIP-712 domain separator binds the
   // verifying contract, so an approval signed for one vault can never
   // verify for another — a signature made for the old vault does NOT
-  // carry over to the signed vault; the buyer signs the same KIND of
+  // carry over to the Guarded vault; the buyer signs the same KIND of
   // message, fresh, for the vault the deal actually funded on.
   const domain = escrowDomain(chainIdForVaultAddress(vaultAddress), (vaultAddress ?? c.env.VAULT_ADDRESS) as Address);
   let valid = false;
@@ -850,15 +850,65 @@ async function usdcAllowance(env: Bindings, owner: string): Promise<bigint|null>
  *  2026-12-28). A revert WITHOUT a txHash is a failed simulation: nothing
  *  was broadcast, so trying again cannot fund twice. Any result with a
  *  txHash is returned as is. */
+/** Reverts no retry can fix (2027-01-01): NOT_OPERATOR means the
+ *  relayer key is not the vault's operator, and DEAL_CAP_EXCEEDED /
+ *  DAILY_CAP_EXCEEDED mean the Guarded vault's on-chain caps refuse
+ *  the amount — none of those change in two seconds, and the caps are
+ *  prechecked before the permit step besides. These return as clear
+ *  refusals on the first attempt; the blind TX_REVERTED retry below
+ *  exists only for the stale-RPC simulation race it documents. */
+function isDefinitiveRevert(error: unknown): boolean {
+  const e = String(error ?? '');
+  return e.includes('NOT_OPERATOR') || e.includes('DEAL_CAP_EXCEEDED') || e.includes('DAILY_CAP_EXCEEDED');
+}
+
 async function submitAfterPermit(env: Bindings, payload: RelayerRequest, permitSent: boolean) {
   let out=await submitToRelayer(env,payload);
-  for(let i=0;permitSent&&i<4&&!out.result.ok&&!out.result.txHash&&String(out.result.error).includes('TX_REVERTED');i++){
+  for(let i=0;permitSent&&i<4&&!out.result.ok&&!out.result.txHash&&String(out.result.error).includes('TX_REVERTED')&&!isDefinitiveRevert(out.result.error);i++){
     await new Promise((r)=>setTimeout(r,2000));
     out=await submitToRelayer(env,payload);
   }
   return out;
 }
+const GUARDED_CAPS_ABI = parseAbi([
+  'function maxDealAmount() view returns (uint256)',
+  'function remainingDailyVolume() view returns (uint256)'
+]);
+
+/** Guarded-vault caps precheck (2027-01-01): the Guarded vault
+ *  enforces maxDealAmount and the rolling daily cap ON-CHAIN. Before
+ *  the permit step of any funding path, read both from the DEAL's
+ *  vault and refuse — sending nothing — when the deal does not fit:
+ *  DEAL_CAP_EXCEEDED (amount over the per-deal cap) or
+ *  DAILY_CAP_EXCEEDED (amount over the room left today). A failed read
+ *  fails closed (GUARDED_CAPS_READ_FAILED): the on-chain check would
+ *  revert the fund anyway, after the permit and gas were spent.
+ *  Non-Guarded vaults have no such functions and skip the read. */
+async function guardedCapsPrecheck(env: Bindings, deal: any): Promise<string | null> {
+  const vault = storedVaultAddress(deal, env);
+  if (!isGuardedVaultAddress(vault)) return null;
+  let maxDeal: bigint;
+  let remaining: bigint;
+  try {
+    const client = publicClientForVault(vault);
+    [maxDeal, remaining] = await Promise.all([
+      client.readContract({ address: vault as Address, abi: GUARDED_CAPS_ABI, functionName: 'maxDealAmount' }) as Promise<bigint>,
+      client.readContract({ address: vault as Address, abi: GUARDED_CAPS_ABI, functionName: 'remainingDailyVolume' }) as Promise<bigint>
+    ]);
+  } catch {
+    return 'GUARDED_CAPS_READ_FAILED';
+  }
+  const amount = BigInt(deal.amountRaw);
+  if (amount > maxDeal) return 'DEAL_CAP_EXCEEDED';
+  if (amount > remaining) return 'DAILY_CAP_EXCEEDED';
+  return null;
+}
+
 async function submitPermit(c:any, deal:any, permit:any): Promise<{ok:boolean,error?:string,txHash?:string}> {
+  // Caps first, before any permit or fund submission (see
+  // guardedCapsPrecheck): a refusal here sends nothing at all.
+  const capsError = await guardedCapsPrecheck(c.env, deal);
+  if (capsError) return { ok: false, error: capsError };
   if(!permit) return {ok:true};
   // Already approved (e.g. a retry after funding failed): no permit
   // needed, no gas spent, and an already-used permit is not an error.
@@ -1890,7 +1940,7 @@ app.post('/deals/:id/release', async (c) => {
   // vault stored on THIS deal, never the request and never the
   // worker's current default.
   const dealVault = storedVaultAddress(deal, c.env);
-  const signedVaultDeal = isSignedVaultAddress(dealVault);
+  const signedVaultDeal = isGuardedVaultAddress(dealVault);
 
   const authErr = await requireBuyerReleaseApproval(c, deal, onChainDealId, releaseSignature, undefined, dealVault);
   if (authErr) return authErr;
@@ -1993,7 +2043,7 @@ app.post('/deals/:id/release', async (c) => {
     // string that requireBuyerReleaseApproval just verified for this
     // deal and this vault — passed through, never re-signed, never
     // re-derived. Old vaults get their original release(dealId) call,
-    // untouched; the signed vault gets release(dealId, signature).
+    // untouched; the Guarded vault gets release(dealId, signature).
     const submitted = await submitToRelayer(c.env, {
       fn: 'release',
       params: signedVaultDeal
@@ -3322,6 +3372,12 @@ function hasDeskConsent(deal:any): boolean {
 app.post('/deals/:id/desk/fund', async(c)=>{
   const gate=await deskGate(c); if(gate) return gate;
   const deal=await loadDeal(c.env,c.req.param('id')); if(!deal) return c.json({error:'UNKNOWN_DEAL'},404);
+  // The desk refuses Guarded-vault deals outright (2027-01-01): a
+  // Guarded release needs the buyer's own ReleaseApproval signature,
+  // which the desk never holds, so funding one through the desk would
+  // strand it until refund. Refused before any intent check, lock,
+  // permit or submission.
+  if(isGuardedVaultAddress(storedVaultAddress(deal,c.env))) return c.json({error:'DESK_UNSUPPORTED_ON_GUARDED_VAULT',detail:'This deal settles on EscrowVaultGuarded, whose release requires the buyer\u2019s own signature. The desk cannot release it; use the standard buyer-signed release flow for this deal.'},409);
   if(deal.mode!=='held') return c.json({error:'DESK_FUND_HELD_ONLY_USE_AUTHORIZE_FOR_INSTANT'},400);
   if(deal.status!=='created') return c.json({error:'DEAL_NOT_CREATED',currentStatus:deal.status},409);
   const body=await c.req.json().catch(()=>({}));
@@ -3368,6 +3424,9 @@ app.post('/deals/:id/desk/fund', async(c)=>{
 app.post('/deals/:id/desk/authorize', async(c)=>{
   const gate=await deskGate(c); if(gate) return gate;
   const deal=await loadDeal(c.env,c.req.param('id')); if(!deal) return c.json({error:'UNKNOWN_DEAL'},404);
+  // Same Guarded refusal as desk/fund: the desk never holds the
+  // buyer's ReleaseApproval signature a Guarded release requires.
+  if(isGuardedVaultAddress(storedVaultAddress(deal,c.env))) return c.json({error:'DESK_UNSUPPORTED_ON_GUARDED_VAULT',detail:'This deal settles on EscrowVaultGuarded, whose release requires the buyer\u2019s own signature. The desk cannot release it; use the standard buyer-signed release flow for this deal.'},409);
   if(deal.mode!=='instant') return c.json({error:'DESK_AUTHORIZE_INSTANT_ONLY_USE_FUND_FOR_HELD'},400);
   if(deal.status!=='created') return c.json({error:'DEAL_NOT_CREATED',currentStatus:deal.status},409);
   const body=await c.req.json().catch(()=>({}));
@@ -3399,16 +3458,16 @@ app.post('/deals/:id/desk/deliver', async(c)=>{
     return c.json({error:'DESK_CONSENT_REQUIRED',detail:'No buyer desk authorization on record for this deal/schema. Deals funded outside the desk release only with the buyer ReleaseApproval (POST /deals/:id/release).'},403);
   // Signed vault (2027-01-01): a desk release is authorized by the
   // buyer's desk consent, NOT by a buyer ReleaseApproval signature —
-  // and the signed vault's release REQUIRES the buyer's signature
+  // and the Guarded vault's release REQUIRES the buyer's signature
   // on-chain. There is no desk signature to forward, so a held deal
-  // on the signed vault can never be desk-released. Refuse here —
+  // on the Guarded vault can never be desk-released. Refuse here —
   // before the delivery lock, before any work is stored, before any
   // submission: the explicit early error is the behavior, not a
   // failed on-chain call after the fact. (Instant desk deals settle
   // through fundAndSettle, which the operator submits — unaffected.
   // The desk stays DESK_DISABLED in production regardless.)
-  if(deal.mode==='held' && isSignedVaultAddress(storedVaultAddress(deal,c.env)))
-    return c.json({error:'DESK_RELEASE_UNSUPPORTED_ON_SIGNED_VAULT',detail:'This deal funded on EscrowVaultSigned, whose release requires the buyer ReleaseApproval signature on-chain. Desk delivery carries no buyer signature, so the desk cannot release it — nothing was stored and nothing was submitted. The buyer releases via POST /deals/:id/release; after the delivery window anyone can refund.'},409);
+  if(deal.mode==='held' && isGuardedVaultAddress(storedVaultAddress(deal,c.env)))
+    return c.json({error:'DESK_RELEASE_UNSUPPORTED_ON_GUARDED_VAULT',detail:'This deal funded on EscrowVaultGuarded, whose release requires the buyer ReleaseApproval signature on-chain. Desk delivery carries no buyer signature, so the desk cannot release it — nothing was stored and nothing was submitted. The buyer releases via POST /deals/:id/release; after the delivery window anyone can refund.'},409);
   // E2/E3: one delivery at a time, locked before anything is saved.
   // KV can serve a stale "funded" for ~60s after payment and a second
   // delivery can arrive mid-payment; without this either one could

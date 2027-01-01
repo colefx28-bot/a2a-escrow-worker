@@ -52,10 +52,10 @@ export type RelayerRequest =
       fn: 'release';
       params: {
         dealId: `0x${string}`; // on-chain DERIVED dealId, not the KV id
-        // EscrowVaultSigned (2027-01-01) only: the buyer's ReleaseApproval
+        // EscrowVaultGuarded (2027-01-01) only: the buyer's ReleaseApproval
         // signature, forwarded byte-for-byte as the worker verified it —
         // release(dealId, buyerSignature) checks it on-chain. REQUIRED
-        // when `vault` is the signed vault; must be ABSENT for the old
+        // when `vault` is the Guarded vault; must be ABSENT for the old
         // vaults, whose release(dealId) takes no signature (the relayer
         // refuses the mismatched combinations, fail closed).
         buyerSignature?: `0x${string}`;

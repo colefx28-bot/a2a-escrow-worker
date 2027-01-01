@@ -74,7 +74,7 @@ const VAULT_SEPOLIA = '0xdbe6429d7f436Bded3F1e620c7878afe18fD221f';
 const VAULT_MAINNET = '0xe088BF7A912D546fc250c74535E5Ee66d19b8F2d';
 const VAULT_V2_SEPOLIA = '0xcbd4D168De6eD2B4F65F3B43edc3d11e698F91cb';
 const VAULT_V2_MAINNET = '0x6fd4F9F398A76753F9A4BB3d91Cd1248dda4a1AA';
-const VAULT_SIGNED_SEPOLIA = '0x34383582F701B4ba756C9Af745579E73346AccC2';
+const VAULT_GUARDED_SEPOLIA = '0xe8bF615ebfD714c3D3CA7eef2c2dFD730F26E641';
 const USDC_SEPOLIA = '0x036CbD53842c5426634e7929541eC2318f3dCF7e';
 const USDC_MAINNET = '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913';
 const FEE_SINK = '0x44b28353654bf6E94687aD3af17583263c2d6834';
@@ -700,7 +700,7 @@ $0.015 vs their $0.05 minimum-fee floor; above $5 their 1% beats our
 ## Contracts (Base Sepolia testnet)
 
 - Escrow vault (v1): 0xdbe6429d7f436Bded3F1e620c7878afe18fD221f
-- Escrow vault (signed, testnet): ${VAULT_SIGNED_SEPOLIA} — EscrowVaultSigned: operator-only deal submission, release requires the buyer's ReleaseApproval signature on-chain
+- Escrow vault (signed, testnet): ${VAULT_GUARDED_SEPOLIA} — EscrowVaultGuarded: operator-only deal submission, release requires the buyer's ReleaseApproval signature on-chain
 - USDC: 0x036CbD53842c5426634e7929541eC2318f3dCF7e
 - Explorer: https://sepolia.basescan.org
 

@@ -64,9 +64,9 @@ export const V1_SEPOLIA_VAULT = '0xdbe6429d7f436Bded3F1e620c7878afe18fD221f';
 export const V2_SEPOLIA_VAULT = '0xcbd4D168De6eD2B4F65F3B43edc3d11e698F91cb';
 export const V1_MAINNET_VAULT = '0xe088BF7A912D546fc250c74535E5Ee66d19b8F2d';
 export const V2_MAINNET_VAULT = '0x6fd4F9F398A76753F9A4BB3d91Cd1248dda4a1AA';
-// EscrowVaultSigned, Base Sepolia only (2027-01-01): operator-only
+// EscrowVaultGuarded, Base Sepolia only (2027-01-01): operator-only
 // submission, buyer-signed release. Keep in sync with RelayerQueue.ts.
-export const SIGNED_SEPOLIA_VAULT = '0x34383582F701B4ba756C9Af745579E73346AccC2';
+export const GUARDED_SEPOLIA_VAULT = '0xe8bF615ebfD714c3D3CA7eef2c2dFD730F26E641';
 
 export interface RpcEnv {
   VAULT_ADDRESS?: Address | string;
@@ -91,7 +91,7 @@ export function isRpcUrl(value: string | undefined): boolean {
 export function chainForVault(vaultAddress?: Address | string) {
   if (vaultAddress === undefined) return baseSepolia;
   const v = vaultAddress.toLowerCase();
-  return v === V1_SEPOLIA_VAULT.toLowerCase() || v === V2_SEPOLIA_VAULT.toLowerCase() || v === SIGNED_SEPOLIA_VAULT.toLowerCase()
+  return v === V1_SEPOLIA_VAULT.toLowerCase() || v === V2_SEPOLIA_VAULT.toLowerCase() || v === GUARDED_SEPOLIA_VAULT.toLowerCase()
     ? baseSepolia
     : base;
 }

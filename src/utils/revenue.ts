@@ -77,16 +77,16 @@ type KVEnv = { DEALS_KV: KVNamespace; VAULT_ADDRESS?: string };
 const V1_VAULT_ADDRESSES = [
   '0xdbe6429d7f436Bded3F1e620c7878afe18fD221f', // Sepolia
   '0xe088BF7A912D546fc250c74535E5Ee66d19b8F2d', // Base mainnet
-  // EscrowVaultSigned (Sepolia, 2027-01-01) charges the same base
+  // EscrowVaultGuarded (Sepolia, 2027-01-01) charges the same base
   // schedule as v1 — it is the v1 contract plus the two submission /
   // release rules — so it belongs to the v1 fee family here.
-  '0x34383582F701B4ba756C9Af745579E73346AccC2' // signed Sepolia
+  '0xe8bF615ebfD714c3D3CA7eef2c2dFD730F26E641' // signed Sepolia
 ];
 
 const SEPOLIA_VAULT_ADDRESSES = [
   '0xdbe6429d7f436Bded3F1e620c7878afe18fD221f', // v1 Sepolia
   '0xcbd4D168De6eD2B4F65F3B43edc3d11e698F91cb', // v2 Sepolia
-  '0x34383582F701B4ba756C9Af745579E73346AccC2' // signed Sepolia
+  '0xe8bF615ebfD714c3D3CA7eef2c2dFD730F26E641' // signed Sepolia
 ];
 
 /** Chain id for a record when the caller omits it: follows the
