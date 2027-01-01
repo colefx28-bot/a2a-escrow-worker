@@ -41,6 +41,12 @@ export const VAULT_SEPOLIA = '0xdbe6429d7f436Bded3F1e620c7878afe18fD221f';
 export const VAULT_MAINNET = '0xe088BF7A912D546fc250c74535E5Ee66d19b8F2d';
 export const VAULT_V2_SEPOLIA = '0xcbd4D168De6eD2B4F65F3B43edc3d11e698F91cb';
 export const VAULT_V2_MAINNET = '0x6fd4F9F398A76753F9A4BB3d91Cd1248dda4a1AA';
+// EscrowVaultSigned (Base Sepolia, testnet only, 2027-01-01): deal
+// submission is operator-only and release requires the buyer's
+// ReleaseApproval signature ON-CHAIN. Signatures are vault-bound — a
+// signature made for any other vault address does not verify here;
+// sign fresh for this address.
+export const VAULT_SIGNED_SEPOLIA = '0x34383582F701B4ba756C9Af745579E73346AccC2';
 export const DEFAULT_WORKER_URL = 'https://a2a-escrow-worker.colefarrar70.workers.dev';
 export const CHAIN_MAINNET = 8453;
 export const CHAIN_SEPOLIA = 84532;

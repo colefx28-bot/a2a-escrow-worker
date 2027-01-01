@@ -64,6 +64,9 @@ export const V1_SEPOLIA_VAULT = '0xdbe6429d7f436Bded3F1e620c7878afe18fD221f';
 export const V2_SEPOLIA_VAULT = '0xcbd4D168De6eD2B4F65F3B43edc3d11e698F91cb';
 export const V1_MAINNET_VAULT = '0xe088BF7A912D546fc250c74535E5Ee66d19b8F2d';
 export const V2_MAINNET_VAULT = '0x6fd4F9F398A76753F9A4BB3d91Cd1248dda4a1AA';
+// EscrowVaultSigned, Base Sepolia only (2027-01-01): operator-only
+// submission, buyer-signed release. Keep in sync with RelayerQueue.ts.
+export const SIGNED_SEPOLIA_VAULT = '0x34383582F701B4ba756C9Af745579E73346AccC2';
 
 export interface RpcEnv {
   VAULT_ADDRESS?: Address | string;
@@ -88,7 +91,7 @@ export function isRpcUrl(value: string | undefined): boolean {
 export function chainForVault(vaultAddress?: Address | string) {
   if (vaultAddress === undefined) return baseSepolia;
   const v = vaultAddress.toLowerCase();
-  return v === V1_SEPOLIA_VAULT.toLowerCase() || v === V2_SEPOLIA_VAULT.toLowerCase()
+  return v === V1_SEPOLIA_VAULT.toLowerCase() || v === V2_SEPOLIA_VAULT.toLowerCase() || v === SIGNED_SEPOLIA_VAULT.toLowerCase()
     ? baseSepolia
     : base;
 }
@@ -196,6 +199,21 @@ export function failoverTransport(
  * A mismatched chain+endpoint pair (Sepolia chain on a mainnet RPC) is
  * never constructed.
  */
+/** Read client for a SPECIFIC vault address (the chain follows the
+ *  vault, not the worker's configured env): per-deal reads — e.g. the
+ *  release-retry receipt check — must read the chain the DEAL funded
+ *  on, which is not necessarily the chain of the currently configured
+ *  vault. Built-in endpoints for that chain only; a configured URL is
+ *  deliberately not consulted (it belongs to the configured vault). */
+export function publicClientForVault(vaultAddress: Address | string): PublicClient {
+  const chain: Chain = chainForVault(vaultAddress);
+  const isMainnet = chain.id === base.id;
+  return createPublicClient({
+    chain,
+    transport: failoverTransport(rpcUrlsForChain(isMainnet), RPC_READ_ATTEMPT_TIMEOUT_MS)
+  });
+}
+
 export function publicClientForEnv(env: RpcEnv): PublicClient {
   // `chain` is typed as the abstract Chain (not base | baseSepolia) so
   // createPublicClient returns the generic PublicClient type — the two

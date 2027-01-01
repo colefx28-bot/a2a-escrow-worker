@@ -165,6 +165,7 @@ A second, read-only MCP profile serves Paylane Verify at POST /mcp-verify — va
 - Base mainnet v1 vault: 0xe088BF7A912D546fc250c74535E5Ee66d19b8F2d
 - Base mainnet v2 vault (deployed, not configured): 0x6fd4F9F398A76753F9A4BB3d91Cd1248dda4a1AA
 - Base Sepolia v1 vault (testing): 0xdbe6429d7f436Bded3F1e620c7878afe18fD221f
+- Base Sepolia signed vault (testing): 0x34383582F701B4ba756C9Af745579E73346AccC2 — EscrowVaultSigned: only the operator can submit deals, and release requires the buyer's ReleaseApproval signature on-chain (signatures are bound to this vault address; sign fresh for it)
 - USDC (configured chain): ${ctx.usdc}
 - ERC-8004 identity registry: 0x8004A169FB4a3325136EB29fA0ceB6D2e539a432
 - ERC-8004 reputation registry: ${ERC8004_REPUTATION_REGISTRY}
