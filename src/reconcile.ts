@@ -116,6 +116,24 @@ export async function reconcilePendingConfirmations(env: Env, opts: { fullScan?:
       } catch {
         continue; // one corrupt record must not kill every reconcile run
       }
+      if (deal.paymentAttempt && ['funded', 'desk_authorized'].includes(deal.status)) {
+        // Desk payment attempt with no recorded outcome: only the vault decides.
+        if (Math.floor(Date.now() / 1000) - deal.paymentAttempt.at <= PENDING_DROP_THRESHOLD_SECONDS || !env.VAULT_ADDRESS) continue;
+        let st: number;
+        try {
+          const d = (await publicClient.readContract({ address: env.VAULT_ADDRESS, abi: VAULT_DEALS_ABI, functionName: 'deals', args: [deal.onChainDealId] })) as readonly unknown[];
+          st = Number(d[4]);
+        } catch { continue; }
+        if (st !== 2 && st !== 3) continue; // not settled: the seller may redeliver the same work
+        try { // one failed write must not stop the run; the next run tries again
+        deal.status = st === 2 ? 'released' : 'refunded';
+        deal.healedFromChainAt = Math.floor(Date.now() / 1000);
+        delete deal.paymentAttempt;
+        if (st === 2) await recordRevenue(env, { dealId: deal.dealId, amountRaw: String(deal.amountRaw), mode: deal.mode === 'held' ? 'held' : 'instant', taskType: deal.taskType, payer: deal.payer, payee: deal.payee, referrer: deal.referrer ?? null, txHash: deal.releaseTxHash } as any);
+        await env.DEALS_KV.put(key.name, JSON.stringify(deal), { expirationTtl: dealRecordTtlSeconds(deal) });
+        } catch (e: any) { console.error('desk attempt heal failed:', deal.dealId, e?.message ?? String(e)); }
+        continue;
+      }
       if (deal.status !== 'submitted_pending_confirmation') {
         if (settledDown) await pendingRemove(env, key.name.slice('deal:'.length));
         continue;
@@ -188,6 +206,7 @@ export async function reconcilePendingConfirmations(env: Env, opts: { fullScan?:
           deal.status = deskReleaseRevert ? 'funded' : 'created';
           if (deskReleaseRevert) { delete deal.settlementTxHash; delete deal.releaseTxHash; }
           deal.lastRevertTxHash = txHash;
+          delete deal.paymentAttempt; delete deal.pinnedWorkHash; // proven reverted: corrected work is fine
           await clearSettleLockAndVolume(env, deal.dealId);
           deal.reconciledAt = now;
 

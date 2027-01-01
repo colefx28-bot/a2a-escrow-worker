@@ -72,11 +72,24 @@ export async function verifyPermit(opts: {
 export const deskDeliverMessage = (dealId: string, deliverableHash: string) =>
   `paylane-desk-deliver:${dealId}:${deliverableHash}`;
 export const deskWorkMessage = (dealId: string) => `paylane-desk-work:${dealId}`;
-/** Buyer desk consent: personal_sign over deal id + schema hash. A deal
- *  funded outside the desk has no such consent on record, so the desk
- *  must never release it without the buyer (D1, 2026-12-28). */
-export const deskAuthorizeMessage = (dealId: string, schemaHash: string) =>
-  `paylane-desk-authorize:${dealId}:${schemaHash}`;
+/** Buyer desk consent: personal_sign over deal id + rules hash +
+ *  verifyRequired flag. A deal funded outside the desk has no such
+ *  consent on record, so the desk must never release it without the
+ *  buyer (D1, 2026-12-28).
+ *  DRAFT (verifyRequired, external review 2026-12-31): the hash is the
+ *  Verify RULES hash — canonicalHash({schema, semantic, sourcesPath}),
+ *  the exact value Verify seals into its signed results — NOT the old
+ *  canonicalHash(expectedSchema), which could never match a Verify
+ *  result. verifyRequired is signed as its OWN field of this message:
+ *  it is deliberately NOT folded into the rules hash (that hash covers
+ *  only {schema, semantic, sourcesPath} and must keep matching
+ *  Verify's), and signing it separately means a consent given for an
+ *  ungated deal can never be replayed on a gated one, or vice versa.
+ *  BREAKING: the message format changed, so consents signed under the
+ *  old format stop verifying. Acceptable while the desk is disabled;
+ *  flagged in the draft spec. */
+export const deskAuthorizeMessage = (dealId: string, rulesHash: string, verifyRequired: boolean) =>
+  `paylane-desk-authorize:${dealId}:${rulesHash}:verifyRequired=${verifyRequired ? '1' : '0'}`;
 
 export async function verifyPartyMessage(address: string, message: string, signature?: string): Promise<boolean> {
   if (!signature || !/^0x[a-fA-F0-9]+$/.test(signature)) return false;

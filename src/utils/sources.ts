@@ -15,6 +15,25 @@ export interface SourceInput { url: string; quote?: string }
 export type SourceStatus = 'confirmed' | 'reachable' | 'quote_not_found' | 'unreachable' | 'inconclusive';
 export interface SourceResult { url: string; status: SourceStatus; reason: string; httpStatus?: number }
 
+/** Inconclusive reasons that mean OUR fetch never got an answer from
+ *  the site (timeout / connection failure), as opposed to the site
+ *  answering and the check being unable to judge (403, JS-only page,
+ *  quote only in page source, ...). The distinction matters to
+ *  retrying callers — the worker's Verify gate treats a
+ *  transport-blocked check as "couldn't check" (retryable), never as
+ *  a verdict on the work (round-2 fix #3). */
+export const TRANSPORT_INCONCLUSIVE_REASONS = new Set(['TIMED_OUT', 'NO_RESPONSE']);
+
+/** HTTP statuses that mean the SITE is having a transient failure
+ *  (rate limited / bad gateway / unavailable / gateway timeout), not
+ *  that it judged the citation. A source answering one of these is a
+ *  transport failure for gate purposes — the check produced no
+ *  verdict and must be retryable (round-3 fix #6, probe L). Other
+ *  non-OK statuses (401/403/5xx oddballs like 500) stay genuine
+ *  inconclusive: the site answered, we could not judge. */
+export const TRANSPORT_HTTP_STATUSES = new Set([429, 502, 503, 504]);
+export const TRANSPORT_STATUS_REASON = 'SITE_TEMPORARILY_UNAVAILABLE';
+
 /** Why a URL may not be fetched; null = allowed. */
 export function urlProblem(raw: string, ownHost?: string): string | null {
   let u: URL;
@@ -104,6 +123,10 @@ export async function checkSource(input: SourceInput, ownHost?: string): Promise
       if (!res.ok) {
         await res.body?.cancel().catch(() => {});
         if (res.status === 404 || res.status === 410) return say('unreachable', 'PAGE_NOT_FOUND', res.status);
+        // Transient site failure (429/502/503/504): no verdict was
+        // possible — mark it with the transport reason so retrying
+        // callers park instead of recording needs_review (round-3 #6).
+        if (TRANSPORT_HTTP_STATUSES.has(res.status)) return say('inconclusive', TRANSPORT_STATUS_REASON, res.status);
         // Workers answer 530 for an unresolvable name, but also for outages.
         if (res.status === 530 && (await domainMissing(new URL(url).hostname))) return say('unreachable', 'DOMAIN_DOES_NOT_EXIST');
         return say('inconclusive', 'SITE_REFUSED_OR_FAILED', res.status);

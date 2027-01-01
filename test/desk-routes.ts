@@ -59,7 +59,7 @@ const signed = async (d: any, over: any = {}) => {
   const intent = { ...d.sign.dealIntent.message, ...over };
   return { intent, signature: await buyer.signTypedData({ ...d.sign.dealIntent, message: intent } as any) };
 };
-const consent = async (d: any) => ({ deskAuthorization: await buyer.signMessage({ message: deskAuthorizeMessage(d.dealId, canonicalHash(SCHEMA)) }) });
+const consent = async (d: any) => ({ deskAuthorization: await buyer.signMessage({ message: deskAuthorizeMessage(d.dealId, d.rulesHash, d.verifyRequired === true) }) });
 const fund = async (d: any, over?: any) => call('POST', `/deals/${d.dealId}/desk/fund`, { ...(await signed(d, over)), ...(await consent(d)) });
 const deliver = async (id: string, w: unknown) =>
   call('POST', `/deals/${id}/desk/deliver`, { deliverablePayload: w, providerSignature: await provider.signMessage({ message: deskDeliverMessage(id, canonicalHash(w as any)) }) });

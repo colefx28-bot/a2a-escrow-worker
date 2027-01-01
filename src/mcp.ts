@@ -103,12 +103,12 @@ export const MCP_TOOLS: McpTool[] = [
     name: 'get_fees_quote',
     title: 'Fee quote',
     description:
-      'Exact Paylane fee quote for an amount in atomic USDC (GET /fees/quote). Instant schedule: 1.5% flat, minimum fee 0.001 USDC. Held schedule (held=true): 2% under 100 USDC, 1.5% at or above, minimum fee 0.01 USDC. Fee is charged only at settlement/release and never exceeds the deal amount; refunds are free.',
+      'Exact Paylane fee quote for an amount in atomic USDC (GET /fees/quote). Instant schedule: 1.5% flat, minimum fee 0.001 USDC. Held schedule (held=true): 2% under 100 USDC, 1.5% at or above, minimum fee 0.01 USDC. Fee is charged only at settlement/release and never exceeds the deal amount; refunds are free. Without held=true the quote follows the deal default: instant under 25 USDC, held at 25 USDC and up. The mode field in the answer says which one was quoted.',
     inputSchema: {
       type: 'object',
       properties: {
         amount: { ...ATOMIC, description: ATOMIC.description + ' Must be positive.' },
-        held: { type: 'boolean', default: false, description: 'Quote the held-escrow schedule instead of instant.' },
+        held: { type: 'boolean', description: 'true quotes held escrow at any amount. Omitted or false follows the deal default: instant under 25 USDC, held at 25 USDC and up.' },
         buyer: { ...ADDR, description: 'Optional buyer address; includes buyer volume/premium context when given.' },
         referrer: { ...ADDR, description: 'Optional referrer address (referrer split is v2-vault only; the configured v1 vault pays the full fee to the fee sink).' },
         task_type: { type: 'string', description: 'Optional task-type label recorded for revenue breakdowns.' }
@@ -118,7 +118,7 @@ export const MCP_TOOLS: McpTool[] = [
     },
     annotations: { title: 'Fee quote', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     route: (a) => {
-      const q = new URLSearchParams({ amount: String(a.amount), held: String(!!a.held) });
+      const q = new URLSearchParams({ amount: String(a.amount), ...(a.held === true ? { held: 'true' } : {}) });
       if (a.buyer) q.set('buyer', String(a.buyer));
       if (a.referrer) q.set('referrer', String(a.referrer));
       if (a.task_type) q.set('taskType', String(a.task_type));
@@ -129,7 +129,7 @@ export const MCP_TOOLS: McpTool[] = [
     name: 'create_deal',
     title: 'Create escrow deal',
     description:
-      'Create (pre-register) a Paylane escrow deal: POST /deals. payer is the buyer (the signer), payee is the provider (gets paid). Under 25 USDC defaults to instant (deliverable schema-validated before funds move, atomic settle); 25 USDC and up defaults to held (on-chain hold, release or full refund after expiry); mode:"held" is honored at ANY amount, mode:"instant" is rejected at or above 25 USDC. Caps: 100 USDC/deal, 500 USDC/day. expected_schema is the JSON Schema the deliverable must satisfy — schemas that accept anything are rejected. Returns the dealId, fee quote, and sign.dealIntent (the exact EIP-712 typed data the BUYER signs externally; this server never signs) plus sign.permit when a USDC permit is also required. Creating a deal moves no funds.',
+      'Create (pre-register) a Paylane escrow deal: POST /deals. payer is the buyer (the signer), payee is the provider (gets paid). Under 25 USDC defaults to instant (deliverable schema-validated before funds move, atomic settle); 25 USDC and up defaults to held (on-chain hold, release or full refund after expiry); mode:"held" is honored at ANY amount, mode:"instant" is rejected at or above 25 USDC. Caps: 100 USDC/deal, 500 USDC/day. expected_schema is the JSON Schema the deliverable must satisfy — schemas that accept anything are rejected. verify_required:true gates the release on a passing Paylane Verify check over the rules locked at funding (held mode only; rejected with instant mode or milestones). Returns the dealId, fee quote, and sign.dealIntent (the exact EIP-712 typed data the BUYER signs externally; this server never signs) plus sign.permit when a USDC permit is also required. Creating a deal moves no funds.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -144,7 +144,9 @@ export const MCP_TOOLS: McpTool[] = [
         parent_deal_id: { ...DEAL_ID, description: 'Optional parent dealId for chained deals.' },
         milestones: { type: 'array', items: { type: 'string' }, description: 'Optional milestone amounts (atomic USDC strings); requires held mode and the v2 vault for release.' },
         referrer: { ...ADDR, description: 'Optional referrer address (v2-vault split only; recorded on the deal).' },
-        mode: { type: 'string', enum: ['instant', 'held'], description: 'Optional mode override: "instant" or "held". Omitted = amount-based default.' }
+        mode: { type: 'string', enum: ['instant', 'held'], description: 'Optional mode override: "instant" or "held". Omitted = amount-based default.' },
+        verify_required: { type: 'boolean', description: 'Verify-gated deal: release requires a passing Paylane Verify result over the rules locked at funding (the worker runs Verify itself on desk deliveries). Held mode only — combined with instant mode or milestones the worker rejects creation. The flag is signed into the buyer desk authorization as its own field.' },
+        sources_path: { type: 'string', description: 'Optional JSON path (e.g. "$.sources") to the cited-source list inside the deliverable, checked by Verify on gated deals. Semantic rules belong inside expected_schema as "x-paylane-semantic".' }
       },
       required: ['payer', 'payee', 'expected_schema'],
       additionalProperties: false
@@ -172,6 +174,8 @@ export const MCP_TOOLS: McpTool[] = [
       if (a.milestones !== undefined) body.milestones = a.milestones;
       if (a.referrer !== undefined) body.referrer = a.referrer;
       if (a.mode !== undefined) body.mode = a.mode;
+      if (a.verify_required !== undefined) body.verifyRequired = a.verify_required;
+      if (a.sources_path !== undefined) body.sourcesPath = a.sources_path;
       return { method: 'POST', path: '/deals', body };
     }
   },
@@ -225,13 +229,14 @@ export const MCP_TOOLS: McpTool[] = [
     name: 'release_deal',
     title: 'Release held deal',
     description:
-      'Release a funded HELD deal to the provider: POST /deals/{dealId}/release. The deliverable is validated against the deal expectedSchema first; a mismatch moves nothing. Buyer authorization is required: release_signature is the buyer EIP-712 ReleaseApproval signature over the ON-CHAIN deal id (this server never signs). Without it the worker answers 401 RELEASE_BUYER_SIGNATURE_REQUIRED; a non-buyer signature gets 403 — a provider cannot release its own deal. Held fee schedule applies at release.',
+      'Release a funded HELD deal to the provider: POST /deals/{dealId}/release. The deliverable is validated against the deal expectedSchema first; a mismatch moves nothing. Buyer authorization is required: release_signature is the buyer EIP-712 ReleaseApproval signature over the ON-CHAIN deal id (this server never signs). Without it the worker answers 401 RELEASE_BUYER_SIGNATURE_REQUIRED; a non-buyer signature gets 403 — a provider cannot release its own deal. Verify-GATED deals (create_deal with verify_required) additionally require verify_result: the signed Verify result for THIS deal, obtained from POST /verify/work (or the validate_work tool) with the deal rules, the deliverable, and context {dealId} — a missing, failed, needs-review, unsigned, expired or wrong-deal result is rejected and nothing moves. Held fee schedule applies at release.',
     inputSchema: {
       type: 'object',
       properties: {
         deal_id: DEAL_ID,
         deliverable_payload: { type: 'object', description: 'Provider deliverable JSON; must validate against the deal expectedSchema.' },
-        release_signature: { ...SIG, description: 'Buyer EIP-712 ReleaseApproval signature over the on-chain deal id.' }
+        release_signature: { ...SIG, description: 'Buyer EIP-712 ReleaseApproval signature over the on-chain deal id.' },
+        verify_result: { type: 'object', description: 'Verify-gated deals only: the signed result object returned by POST /verify/work for this deal (pass the whole response or its signed object). Must be a passing, unexpired result bound to this dealId, the locked rules and this deliverable.', additionalProperties: true }
       },
       required: ['deal_id', 'deliverable_payload'],
       additionalProperties: false
@@ -240,6 +245,7 @@ export const MCP_TOOLS: McpTool[] = [
     route: (a) => {
       const body: Record<string, unknown> = { deliverablePayload: a.deliverable_payload };
       if (a.release_signature) body.releaseSignature = a.release_signature;
+      if (a.verify_result) body.verifyResult = a.verify_result;
       return { method: 'POST', path: `/deals/${seg(a.deal_id)}/release`, body };
     }
   },
@@ -373,20 +379,22 @@ export const VERIFY_TOOLS: McpTool[] = [
     name: 'validate_work',
     title: 'Check work against schema and rules',
     description:
-      'Check JSON work against a JSON Schema plus optional fixed rules: citation count, freshness, numeric ranges, cross-field totals, minimum length and required terms. Set sources_path to also open each cited page and confirm it exists and contains the quoted words. Returns valid, needsReview, the exact errors, and a signed result that others can check with verify_result. Rules that would accept anything are refused. Nothing is stored. A pass means the work follows the rules, not that it is true or good.',
+      'Check JSON work against a JSON Schema plus optional fixed rules: citation count, freshness, numeric ranges, cross-field totals, minimum length and required terms. Set sources_path to also open each cited page and confirm it exists and contains the quoted words. Returns valid, needsReview, the exact errors, and a signed result that others can check with verify_result. Rules that would accept anything are refused. Nothing is stored. A pass means the work follows the rules, not that it is true or good. To bind the signed result to one deal, set deal_id: the result then carries that deal id and a finite lifetime inside the signature, so it cannot be replayed for another deal — and a gated deal can require such a bound result, refusing an unbound one.',
     inputSchema: {
       type: 'object',
       properties: {
         schema: { type: 'object', description: 'JSON Schema (draft-07) the work must satisfy, max 16384 characters. Must constrain something, e.g. {"type":"object","required":["answer"]}.' },
         data: { anyOf: [{ type: 'object' }, { type: 'array' }, { type: 'string' }, { type: 'number' }, { type: 'boolean' }, { type: 'null' }], description: 'The JSON work to check: object, array, string, number, boolean or null.' },
         semantic: { type: 'object', description: 'Optional rules: {citations, freshness, numericRanges, crossField, minLength, requiredTerms}. Call validation_info for a worked example.' },
-        sources_path: { type: 'string', description: 'Optional path in the work to its sources, e.g. $.sources: an array of up to 5 URLs or {url, quote} objects. Each page is opened.' }
+        sources_path: { type: 'string', description: 'Optional path in the work to its sources, e.g. $.sources: an array of up to 5 URLs or {url, quote} objects. Each page is opened.' },
+        deal_id: { type: 'string', description: 'Optional: bind the signed result to this deal (a Paylane dealId, or "chainId:escrowContract:jobId" for an external escrow). Required for a Verify-gated release: the result carries the deal id and an expiry inside the signed payload, so it cannot be replayed on another deal.' },
+        ttl_seconds: { type: 'integer', description: 'Optional lifetime of a deal-bound result in seconds, 60..86400 (default 3600). Only meaningful with deal_id.' }
       },
       required: ['schema', 'data'],
       additionalProperties: false
     },
     annotations: RO('Check work against schema and rules', true),
-    route: (a) => ({ method: 'POST', path: '/verify/work', body: { schema: a.schema, data: a.data, ...(a.semantic !== undefined ? { semantic: a.semantic } : {}), ...(a.sources_path !== undefined ? { sourcesPath: a.sources_path } : {}) } })
+    route: (a) => ({ method: 'POST', path: '/verify/work', body: { schema: a.schema, data: a.data, ...(a.semantic !== undefined ? { semantic: a.semantic } : {}), ...(a.sources_path !== undefined ? { sourcesPath: a.sources_path } : {}), ...(a.deal_id !== undefined ? { context: { dealId: a.deal_id, ...(a.ttl_seconds !== undefined ? { ttlSeconds: a.ttl_seconds } : {}) } } : {}) } })
   },
   {
     name: 'check_sources',

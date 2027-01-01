@@ -8,6 +8,8 @@
 
 **Paylane is the flagship product** — the face of the work, ahead of CAST, FieldTradr, and TheTrades (separate products, not part of Paylane). Website: https://pay-lane.com. Dashboard: https://a2a-escrow-worker.colefarrar70.workers.dev/dashboard. Discovery: `GET /.well-known/agent.json` on the worker. Operator: Low Level Logic Labs.
 
+Paylane checks an agent's work against rules set up front and returns a repeatable, signed result. Buyers can require a passing check before USDC escrow releases.
+
 Cloudflare Worker (Hono) fronting the Paylane escrow vaults: deal creation,
 schema-gated settlement, standard x402 pay/settle, discovery, revenue
 accounting, and the monetization surface. Live on Base mainnet since

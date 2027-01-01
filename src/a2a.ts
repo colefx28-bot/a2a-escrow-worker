@@ -66,7 +66,12 @@ class A2aFailure extends Error {
 
 const DEAL_FIELDS = ['payer', 'payee', 'amountRaw', 'expectedSchema'] as const;
 // Optional POST /deals fields a data part may also carry.
-const DEAL_OPTIONAL = ['mode', 'expirySeconds', 'taskType', 'schemaHash', 'parentDealId', 'milestones', 'referrer'] as const;
+// verifyRequired + sourcesPath (round-2 fix #5): round 1 of the
+// verifyRequired draft left both OFF this list, so an A2A caller
+// asking for a Verify-gated deal silently got an UNGATED one. They
+// are forwarded now, and the create-deal path below verifies the
+// stored record actually carries the flag — never a silent drop.
+const DEAL_OPTIONAL = ['mode', 'expirySeconds', 'taskType', 'schemaHash', 'parentDealId', 'milestones', 'referrer', 'sourcesPath', 'verifyRequired'] as const;
 
 function newId(): string {
   return crypto.randomUUID();
@@ -91,7 +96,7 @@ function agentMessage(text: string, data?: Record<string, unknown>, contextId?: 
 const HOW_TO =
   'Paylane is schema-verified USDC escrow on Base mainnet (caps 100 USDC/deal, 500 USDC/day). ' +
   'To open an escrow deal, send a data part {"payer":"0x…(buyer)","payee":"0x…(provider)","amountRaw":"1000000","expectedSchema":{…JSON Schema…}} ' +
-  '(optional: mode "instant"|"held", expirySeconds, taskType). That pre-registers the deal and returns a task whose id is the dealId, ' +
+  '(optional: mode "instant"|"held", expirySeconds, taskType, sourcesPath, verifyRequired — verifyRequired:true makes release require a passing Paylane Verify check over the locked rules; held mode only). That pre-registers the deal and returns a task whose id is the dealId, ' +
   'state TASK_STATE_INPUT_REQUIRED: no funds move until the buyer signs the EIP-712 DealIntent with their own key and settles via POST /v2/x402/settle ' +
   '(signing spec: GET /.well-known/agent.json). Poll the deal with GET /tasks/{dealId}. ' +
   'To validate a deliverable without a deal, send {"action":"validate","schema":{…},"data":{…}}.';
@@ -327,6 +332,22 @@ async function sendMessage(ctx: CallCtx, params: any) {
     // persisted, then attach the exact next step (buyer signature).
     const read = await dispatchJson(ctx, 'GET', `/deals/${json.dealId}`);
     const deal = read.json?.deal ?? { dealId: json.dealId, status: 'created', ...json };
+    // verifyRequired must never be silently dropped (round-2 fix #5):
+    // if the caller asked for the gate and the persisted deal does
+    // not carry it, fail loudly instead of returning an ungated deal
+    // dressed as a gated one. Asking for verifyRequired:true is the
+    // only gated request; false (or absent) IS the ordinary deal —
+    // POST /deals stores the flag only when true, so an absent stored
+    // flag satisfies a false request exactly (round-3 fix #5, probe
+    // K: round 2 compared raw values and errored on a clean create).
+    if (data.verifyRequired === true && deal.verifyRequired !== true) {
+      throw new A2aFailure(
+        400,
+        A2A_ERRORS.invalidParams,
+        `Deal ${json.dealId} was created but does NOT carry verifyRequired=true (stored: ${String(deal.verifyRequired)}). Refusing to present an ungated deal as Verify-gated; the deal record stands as created — treat it as ungated or let it expire unfunded.`,
+        { type: 'InvalidParamsError', upstream: json }
+      );
+    }
     const task: any = dealToTask(deal, contextId);
     task.history = [{ messageId: message.messageId ?? newId(), role: 'ROLE_USER', contextId, parts: (message.parts||[]).map((part:any)=> part?.data!==undefined?{data:part.data}:part?.text!==undefined?{text:part.text}:part) }, task.status.message];
     task.artifacts[0].parts.push({

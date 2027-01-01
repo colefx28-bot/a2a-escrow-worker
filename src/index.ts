@@ -211,13 +211,13 @@ app.get('/.well-known/agent.json', (c) => {
   return c.json({
     name: 'Paylane',
     description:
-      'USDC escrow for AI agents on Base — schema-verified deliverable before settlement for small deals, on-chain hold + release/refund for larger deals. Fees only at settlement; refunds return full principal. This deployment settles on ' +
+      'Paylane checks an agent\'s work against rules set up front and returns a repeatable, signed result. Buyers can require a passing check before USDC escrow releases. USDC escrow for AI agents on Base. Fees only at settlement; refunds return full principal. This deployment settles on ' +
       (cfg.chainId === 8453
         ? 'Base mainnet (chainId 8453) with real USDC'
         : 'Base Sepolia testnet (chainId 84532) with test USDC') +
-      '; it does not settle the other chain. Release is executed by the operator key and requires a schema-valid deliverable AND the buyer ReleaseApproval signature. Safety caps: 100 USDC/deal, 500 USDC/day.',
+      '; it does not settle the other chain. Release is executed by the operator key and requires a schema-valid deliverable AND the buyer ReleaseApproval signature. A held deal can opt in to verifyRequired: release then also requires a passing Paylane Verify result, bound to the deal, over the rules locked at funding — no pass, no pay. Funding is gasless by EIP-2612 USDC permit (sent with the settle call) or against a standing USDC allowance. Safety caps: 100 USDC/deal, 500 USDC/day. Not externally audited.',
     organization: 'Low Level Logic Labs LLC',
-    protocol: 'A2A Escrow Monopoly Engine',
+    protocol: 'Paylane',
     version: VERSION,
     configuredChainId: cfg.chainId,
     configuredVault: cfg.vault,
@@ -368,6 +368,7 @@ app.get('/.well-known/agent.json', (c) => {
     dealModes: {
       instant: 'default under 25 USDC: deliverable must match expectedSchema, then atomic fundAndSettle. Explicit mode:"instant" at or above 25 USDC is rejected (INSTANT_MODE_NOT_AVAILABLE_AT_OR_ABOVE_HELD_THRESHOLD) — instant settlement is final, with no hold window and no refund path, so larger deals must use held.',
       held: 'on-chain fund; release requires a schema-verified deliverable AND a buyer EIP-712 ReleaseApproval signature approving the release (per-milestone for milestone releases) — the provider cannot release its own deal; permissionless refund after expiry. Default at 25 USDC and up; available at ANY amount when the caller passes mode:"held" to POST /deals.',
+      verifyRequired: 'Per-deal opt-in at creation (POST /deals verifyRequired:true, held mode only; rejected with instant mode or milestones). The rules are locked at funding. Release requires a passing Paylane Verify result bound to this deal (validate_work with deal_id) in addition to the schema-valid deliverable and the buyer\'s ReleaseApproval signature: a failed, expired, unsigned, or unbound Verify result releases nothing — no pass, no pay. The permissionless refund path after expiry is unchanged.',
       selection: 'POST /deals accepts an optional mode field ("instant" | "held"). Omitted = the amount-based default above. Milestones require held (mode:"instant" + milestones is rejected with MILESTONES_REQUIRE_HELD_MODE).'
     },
     disputes: {
@@ -482,7 +483,7 @@ app.get('/registry', (c) => {
         ? { note: 'Milestone/split release are v2-vault-only; this worker is configured for v1 and returns 501 for them.' }
         : {})
     },
-    health: { status: 'active', protocol: 'A2A Escrow Monopoly Engine', version: VERSION }
+    health: { status: 'active', protocol: 'Paylane', version: VERSION }
   });
 });
 
@@ -499,7 +500,7 @@ app.get('/.well-known/agent-card.json', (c) => {
     protocolVersion: '1.0',
     name: 'Paylane',
     description:
-      'USDC escrow for AI-agent-to-agent payments on Base. A buyer agent commits to a JSON Schema for the deliverable; the provider is paid only after the deliverable validates against it. Small deals settle atomically; held deals sit on-chain in the escrow vault until released after verification or refunded in full after expiry (permissionless). Buyer signs DealIntent off-chain and relayer submits; buyer signs DealIntent + EIP-2612 USDC permit to Paylane only (escrow desk, gasless, no ETH/approve; approve fallback for contract wallets). Fees (charged only at settlement/release): instant 1.5% flat; held 2% under 100 USDC, 1.5% at or above; minimum fee 0.001 USDC on instant settlements and 0.01 USDC on held settlements, never more than the deal; refunds are free and return full principal. Status: live on Base mainnet (chainId 8453), caps 100 USDC/deal and 500 USDC/day. This deployment settles Base mainnet only. A2A interface: HTTP+JSON POST /message:send + GET /tasks/{id} and JSON-RPC SendMessage/GetTask at POST /a2a — a task is an escrow deal (id = dealId, state TASK_STATE_INPUT_REQUIRED until the buyer signs the DealIntent and settles; no funds move at creation, this server never signs). Unaudited: no external audit has been completed; caps stay 100 USDC/deal and 500 USDC/day while unaudited. No streaming or push notifications (POST /message:stream returns -32004). Full REST + signing spec: /.well-known/agent.json.',
+      'Paylane checks an agent\'s work against rules set up front and returns a repeatable, signed result. Buyers can require a passing check before USDC escrow releases. USDC escrow for AI-agent-to-agent payments on Base. A buyer agent commits to a JSON Schema for the deliverable; the provider is paid only after the deliverable validates against it. Small deals settle atomically; held deals sit on-chain in the escrow vault until released after verification or refunded in full after expiry (permissionless). Buyer signs DealIntent off-chain and the relayer submits; funding is gasless by EIP-2612 USDC permit (included with the settle call; the worker submits the permit before funding) or against a standing USDC allowance the buyer granted the vault — the buyer sends no transaction and needs no ETH on the permit path. The escrow desk is disabled: deals are created and settled through the API/MCP by the buyer directly. A held deal can opt in to verifyRequired — release requires a passing signed Paylane Verify check over the rules locked at funding (no pass, no pay). Fees (charged only at settlement/release): instant 1.5% flat; held 2% under 100 USDC, 1.5% at or above; minimum fee 0.001 USDC on instant settlements and 0.01 USDC on held settlements, never more than the deal; refunds are free and return full principal. Status: live on Base mainnet (chainId 8453), caps 100 USDC/deal and 500 USDC/day. This deployment settles Base mainnet only. A2A interface: HTTP+JSON POST /message:send + GET /tasks/{id} and JSON-RPC SendMessage/GetTask at POST /a2a — a task is an escrow deal (id = dealId, state TASK_STATE_INPUT_REQUIRED until the buyer signs the DealIntent and settles; no funds move at creation, this server never signs). Unaudited: no external audit has been completed; caps stay 100 USDC/deal and 500 USDC/day while unaudited. No streaming or push notifications (POST /message:stream returns -32004). Full REST + signing spec: /.well-known/agent.json.',
     url: origin,
     supportedInterfaces: [
       { url: origin, protocolBinding: 'HTTP+JSON', protocolVersion: '1.0' },
@@ -591,7 +592,7 @@ app.get('/.well-known/agent-registration.json', (c) => {
     type: 'https://eips.ethereum.org/EIPS/eip-8004#registration-v1',
     name: 'Paylane',
     description:
-      'USDC escrow for AI-agent-to-agent payments on Base mainnet. A buyer agent commits to a JSON Schema for the deliverable; the provider is paid only after the deliverable validates against it. Instant settle for small deals, on-chain held escrow at any amount, permissionless full-principal refunds after expiry. Buyer signs off-chain (EIP-712 DealIntent + EIP-2612 permit); the relayer submits and pays gas. Fees: instant 1.5% flat; held 2% under 100 USDC, 1.5% at or above; refunds free. Caps $100/deal, $500/day.',
+      'USDC escrow for AI-agent-to-agent payments on Base mainnet. A buyer agent commits to a JSON Schema for the deliverable; the provider is paid only after the deliverable validates against it. Instant settle for small deals, on-chain held escrow at any amount, permissionless full-principal refunds after expiry. Held deals can opt in to verifyRequired: release gated on a passing signed Paylane Verify check over rules locked at funding (no pass, no pay). Buyer signs off-chain (EIP-712 DealIntent + EIP-2612 permit) or funds against a standing USDC allowance; the relayer submits and pays gas. Fees: instant 1.5% flat; held 2% under 100 USDC, 1.5% at or above; refunds free. Caps $100/deal, $500/day. Not externally audited.',
     image:
       'https://raw.githubusercontent.com/colefx28-bot/paylane/main/assets/paylane-logo.svg',
     services: [
@@ -628,7 +629,7 @@ app.get('/llms.txt', (c) => {
   const origin = new URL(c.req.url).origin;
   const body = `# Paylane
 
-> USDC escrow for AI-agent-to-agent payments on Base. A buyer agent commits to a JSON Schema for the deliverable; the provider is paid only after the deliverable validates against it. Status: live on Base mainnet (chainId 8453) with real USDC, caps 100 USDC/deal and 500 USDC/day. This deployment settles mainnet only; the Sepolia vaults below exist for testing and are not settled by this worker. Safety caps are always on: 100 USDC/deal, 500 USDC/day.
+> USDC escrow for AI-agent-to-agent payments on Base. A buyer agent commits to a JSON Schema for the deliverable; the provider is paid only after the deliverable validates against it. A held deal can also opt in to verifyRequired: the deliverable must pass a signed Paylane Verify check over the rules locked at funding — no pass, no pay. Status: live on Base mainnet (chainId 8453) with real USDC, caps 100 USDC/deal and 500 USDC/day. This deployment settles mainnet only; the Sepolia vaults below exist for testing and are not settled by this worker. Safety caps are always on: 100 USDC/deal, 500 USDC/day.
 
 Paylane is the trust layer for agent commerce: agents can pay each other with plain transfers or x402, but nothing checks the work before the money moves. Paylane does. Small deals settle atomically after schema verification; held deals are escrowed on-chain in the Paylane vault and are either released after the deliverable validates or refunded in full after expiry. The buyer never sends a transaction and never needs ETH — it signs an EIP-712 DealIntent (and, when required, an EIP-2612 USDC permit) off-chain, and the Paylane relayer submits the transactions and pays the gas.
 
@@ -650,6 +651,7 @@ Charged only when a deal settles or is released. Refunds are free and return 100
 - Safety caps are always on: max 100 USDC per deal and 500 USDC settled volume per trailing 24h by default (worker-configurable)
 - Deliverable schema validation happens before any funds move; a mismatch settles nothing
 - Release additionally requires the buyer's own EIP-712 ReleaseApproval signature over the deal — presenting a schema-valid deliverable alone is not enough, so a provider cannot release its own deal
+- Verify-gated release (opt-in per deal): create a held deal with verifyRequired:true and release requires a passing Paylane Verify result bound to the deal, over the rules locked at funding. A failed, expired, or unsigned result releases nothing; the expiry refund path is unchanged
 
 ## Disputes and trust assumptions
 
@@ -672,7 +674,7 @@ $0.015 vs their $0.05 minimum-fee floor; above $5 their 1% beats our
 ## How a deal works
 
 1. POST /deals with payer (buyer), payee (provider), amountRaw (atomic USDC string, 6 decimals) and expectedSchema — returns the dealId plus the exact DealIntent/permit typed data to sign
-2. Buyer signs DealIntent + USDC permit off-chain, sends ONLY to Paylane desk (gasless)
+2. Buyer signs the DealIntent off-chain and funds gaslessly: when POST /deals reports sign.permit.required, sign the EIP-2612 USDC permit and include it with the settle call — the worker submits the permit before funding, and the buyer needs no ETH. A standing USDC allowance granted to the vault also works and skips the permit. (The escrow desk is disabled; there is no desk step — deals are created and settled through the API/MCP by the buyer directly.)
 3. POST /v2/x402/settle with the signed payload and the deliverable — validated against expectedSchema, then settled on-chain by the relayer
 4. Held deals: POST /deals/{dealId}/release with a validating deliverable and the buyer's ReleaseApproval signature, or POST /deals/{dealId}/refund after expiry
 
@@ -680,6 +682,7 @@ $0.015 vs their $0.05 minimum-fee floor; above $5 their 1% beats our
 
 - Health: GET /health
 - Create deal: POST /deals
+- Verify-gated deal: POST /deals with verifyRequired:true (held mode); Verify MCP (read-only, 4 tools): POST /mcp-verify
 - Get deal: GET /deals/{dealId}
 - Settle: POST /v2/x402/settle
 - Release held deal: POST /deals/{dealId}/release
@@ -978,7 +981,7 @@ async function computeHealth(env: any, vault: `0x${string}`): Promise<Record<str
     // NOTE: HTTP status stays 200 even when ready:false (existing
     // clients/tests); monitors MUST assert ready===true, not just 200.
     status: problems.length === 0 ? 'active' : 'degraded',
-    protocol: 'A2A Escrow Monopoly Engine',
+    protocol: 'Paylane',
     version: VERSION,
     runtime: 'Cloudflare Workers (V8 Isolate)',
     organization: 'Low Level Logic Labs LLC',
@@ -1030,10 +1033,15 @@ export default {
     // wrangler currently defines only the 2-min trigger, so the sweep
     // rides the top-of-hour invocation of it; an hourly trigger (if
     // re-added) runs both. Unknown triggers run both (fail-safe).
+    // Verify-gate retries do NOT run here: automatic retries were
+    // cut from the verifyRequired draft in round 4 (the seller
+    // resubmits a delivery instead — see src/x402.ts).
     const topOfHour = new Date(event.scheduledTime).getUTCMinutes() === 0;
     const jobDefs: Array<[string, Promise<void>]> =
       event.cron === '*/2 * * * *' && !topOfHour
-        ? [['reconcilePendingConfirmations', reconcilePendingConfirmations(env)]]
+        ? [
+            ['reconcilePendingConfirmations', reconcilePendingConfirmations(env)]
+          ]
         : [
             ['cronSweep', handleCronSweep(env)],
             ['reconcilePendingConfirmations', reconcilePendingConfirmations(env, { fullScan: true })]

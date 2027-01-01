@@ -72,9 +72,9 @@ export function createDiscoveryApp(ctxForEnv: CtxForEnv): Hono {
     const ctx = ctxForEnv(c.env as any);
     const body = `# Paylane — full document
 
-> USDC escrow for AI-agent-to-agent payments on Base. A buyer agent commits to a JSON Schema for the deliverable; the provider is paid only after the deliverable validates against it. Status: live on Base mainnet (chainId 8453) with real USDC, caps 100 USDC/deal and 500 USDC/day. This deployment settles chainId ${ctx.chainId} only. Safety caps are always on: 100 USDC/deal, 500 USDC/day.
+> Paylane checks an agent's work against rules set up front and returns a repeatable, signed result. Buyers can require a passing check before USDC escrow releases. USDC escrow for AI-agent-to-agent payments on Base. A buyer agent commits to a JSON Schema for the deliverable; the provider is paid only after the deliverable validates against it. Status: live on Base mainnet (chainId 8453) with real USDC, caps 100 USDC/deal and 500 USDC/day. This deployment settles chainId ${ctx.chainId} only. Safety caps are always on: 100 USDC/deal, 500 USDC/day.
 
-Paylane is the trust layer for agent commerce: agents can pay each other with plain transfers or x402, but nothing checks the work before the money moves. Paylane does. Small deals settle atomically after schema verification; held deals are escrowed on-chain in the Paylane vault and are either released after the deliverable validates (plus the buyer's ReleaseApproval signature) or refunded in full after expiry. The buyer never sends a transaction and never needs ETH — it signs an EIP-712 DealIntent (and, when required, an EIP-2612 USDC permit) off-chain, and the Paylane relayer submits and pays gas.
+Paylane is the trust layer for agent commerce: agents can pay each other with plain transfers or x402, but nothing checks the work before the money moves. Paylane does. Small deals settle atomically after schema verification; held deals are escrowed on-chain in the Paylane vault and are either released after the deliverable validates (plus the buyer's ReleaseApproval signature) or refunded in full after expiry. A held deal can opt in to verifyRequired at creation: the rules are locked at funding, and release then also requires a passing Paylane Verify result bound to the deal — no pass, no pay. The buyer never sends a transaction and never needs ETH — it signs an EIP-712 DealIntent (and, when required, an EIP-2612 USDC permit) off-chain, and the Paylane relayer submits and pays gas. A standing USDC allowance granted to the vault works instead of a permit.
 
 ${COMPARISON}
 
@@ -95,6 +95,7 @@ Charged only when a deal settles or is released. Refunds are free and return 100
 - Caps always on: min ${ctx.minDealUsdc} USDC, max ${ctx.maxDealUsdc} USDC per deal, ${ctx.dailyVolumeCapUsdc} USDC settled per trailing 24h
 - Deliverable schema validation before any funds move; mismatch settles nothing (422 DELIVERABLE_SCHEMA_MISMATCH)
 - Release requires BOTH a schema-valid deliverable AND the buyer's EIP-712 ReleaseApproval signature — a provider cannot release its own deal
+- Verify-gated release (opt-in, held deals): verifyRequired:true locks the check rules at funding; release requires a passing, deal-bound Paylane Verify result — a failed or unsigned result releases nothing, and the permissionless expiry refund is unchanged
 - Buyer signatures verified with OpenZeppelin SignatureChecker (EOA + ERC-1271 contract wallets)
 
 ## Validation receipts and ERC-8004
@@ -123,10 +124,12 @@ search_services. The server holds no keys and never signs;
 settle/release take buyer signatures produced externally. A stdio
 package (paylane-mcp) with the same tools ships in the repo under mcp/.
 
+A second, read-only MCP profile serves Paylane Verify at POST /mcp-verify — validate_work, check_sources, verify_result, validation_info. It returns signed check results that any escrow can use and has no deal, wallet, fee, or payment tools. It is also the checker behind verifyRequired deals.
+
 ## How a deal works
 
 1. POST /deals {payer, payee, amountRaw, expectedSchema, mode?} -> dealId + sign.dealIntent typed data (+ sign.permit when required)
-2. Buyer signs DealIntent + USDC permit off-chain, sends ONLY to Paylane desk (gasless). Verify every field first.
+2. Buyer signs the DealIntent (+ USDC permit, when sign.permit.required) off-chain and sends both with the settle call in step 3 — the worker submits the permit before funding (gasless; buyer needs no ETH). A standing USDC allowance granted to the vault also works and skips the permit. The escrow desk is disabled; there is no desk step. Verify every field first.
 3. POST /v2/x402/settle {dealId, intent, signature, deliverablePayload} — validated, then settled/funded by the relayer
 4. Held: POST /deals/{dealId}/release {deliverablePayload, releaseSignature} or POST /deals/{dealId}/refund after the refund window
 5. GET /deals/{dealId}/receipt for the validation receipt
@@ -291,10 +294,10 @@ ${LIMITATIONS.map((l) => `- ${l}`).join('\n')}
     return c.json({
       openapi: '3.1.0',
       info: {
-        title: 'Paylane — schema-verified USDC escrow for AI agents',
+        title: 'Paylane — USDC escrow for AI agents',
         version: ctx.version,
         description:
-          'USDC escrow on Base: buyer commits to a JSON Schema, provider is paid only after the deliverable validates. Instant 1.5%; held 2% under 100 USDC / 1.5% at or above; refunds free. Caps 100 USDC/deal, 500 USDC/day. Full signing spec: /.well-known/agent.json. Remote MCP: POST /mcp.',
+          'Paylane checks an agent\'s work against rules set up front and returns a repeatable, signed result. Buyers can require a passing check before USDC escrow releases. USDC escrow on Base: buyer commits to a JSON Schema, provider is paid only after the deliverable validates. Instant 1.5%; held 2% under 100 USDC / 1.5% at or above; refunds free. Caps 100 USDC/deal, 500 USDC/day. Full signing spec: /.well-known/agent.json. Remote MCP: POST /mcp.',
         contact: { url: 'https://github.com/colefx28-bot/a2a-escrow-worker' }
       },
       servers: [{ url: origin }],
@@ -308,7 +311,8 @@ ${LIMITATIONS.map((l) => `- ${l}`).join('\n')}
             summary: 'Exact fee quote',
             parameters: [
               { name: 'amount', in: 'query', required: true, schema: { type: 'string', pattern: '^[0-9]+$' }, description: 'Atomic USDC (1 USDC = 1000000).' },
-              { name: 'held', in: 'query', schema: { type: 'boolean' }, description: 'Quote held schedule.' },
+              { name: 'mode', in: 'query', schema: { type: 'string', enum: ['instant', 'held'] }, description: 'Omitted = the deal default: instant under 25 USDC, held at 25 USDC and up. instant at 25 USDC or more is rejected (400).' },
+              { name: 'held', in: 'query', schema: { type: 'boolean' }, description: 'true quotes held escrow. false is the same as omitting it.' },
               { name: 'buyer', in: 'query', schema: { type: 'string' } },
               { name: 'referrer', in: 'query', schema: { type: 'string' } },
               { name: 'taskType', in: 'query', schema: { type: 'string' } }
@@ -333,6 +337,8 @@ ${LIMITATIONS.map((l) => `- ${l}`).join('\n')}
                       amountRaw: { type: 'string', pattern: '^[0-9]+$', description: 'Atomic USDC.' },
                       expectedSchema: { type: 'object', description: 'JSON Schema the deliverable must satisfy.' },
                       mode: { type: 'string', enum: ['instant', 'held'] },
+                      verifyRequired: { type: 'boolean', description: 'Held deals only: lock the Verify check rules (expectedSchema + semantic rules + sourcesPath) at funding; release then requires a passing signed Paylane Verify result, presented as verifyResult on the release call. Rejected at creation on instant deals and on milestone deals.' },
+                      sourcesPath: { type: 'string', description: 'Optional path to the cited sources inside the deliverable, e.g. $.sources. On verifyRequired deals Verify opens each cited page. Put semantic rules inside expectedSchema as x-paylane-semantic.' },
                       expirySeconds: { type: 'integer', minimum: 60, maximum: 7776000 },
                       taskType: { type: 'string' },
                       schemaHash: { type: 'string', pattern: '^0x[0-9a-fA-F]{64}$' },
@@ -348,10 +354,10 @@ ${LIMITATIONS.map((l) => `- ${l}`).join('\n')}
           }
         },
         '/deals/{dealId}': { get: { operationId: 'getDeal', summary: 'Deal status', parameters: [dealIdParam], responses: { '200': json('Deal record'), '404': json('UNKNOWN_DEAL') } } },
-        '/deals/{dealId}/desk/fund': { post: { operationId:'deskFund', summary:'Held desk: buyer DealIntent + deskAuthorization + USDC permit ONLY to Paylane; relayer permit+fund (gasless)', parameters:[dealIdParam], responses:{'200':json('DESK_FUNDED'),'401':json('bad sig'),'422':json('permit/terms')} } },
-        '/deals/{dealId}/desk/authorize': { post: { operationId:'deskAuthorize', summary:'Instant desk: DealIntent + deskAuthorization; store buyer authorization at Paylane only; verify-then-settle on deliver', parameters:[dealIdParam], responses:{'200':json('DESK_AUTHORIZED')} } },
-        '/deals/{dealId}/desk/deliver': { post: { operationId:'deskDeliver', summary:'Provider delivers ONLY to Paylane (providerSignature personal_sign); verify schema+semantic, pay, then work released. No buyer approval.', parameters:[dealIdParam], responses:{'200':json('DESK_RELEASED + verdict'),'422':json('DESK_VERIFY_FAILED, work withheld')} } },
-        '/deals/{dealId}/desk/work': { post: { operationId:'deskWork', summary:'Buyer retrieves deliverable after payment (buyerSignature personal_sign)', parameters:[dealIdParam], responses:{'200':json('deliverablePayload'),'409':json('WORK_NOT_RELEASED')} } },
+        '/deals/{dealId}/desk/fund': { post: { operationId:'deskFund', summary:'DISABLED (desk off; answers DESK_DISABLED) — Held desk: buyer DealIntent + deskAuthorization + USDC permit ONLY to Paylane; relayer permit+fund (gasless)', parameters:[dealIdParam], responses:{'200':json('DESK_FUNDED'),'401':json('bad sig'),'422':json('permit/terms')} } },
+        '/deals/{dealId}/desk/authorize': { post: { operationId:'deskAuthorize', summary:'DISABLED (desk off; answers DESK_DISABLED) — Instant desk: DealIntent + deskAuthorization; store buyer authorization at Paylane only; verify-then-settle on deliver', parameters:[dealIdParam], responses:{'200':json('DESK_AUTHORIZED')} } },
+        '/deals/{dealId}/desk/deliver': { post: { operationId:'deskDeliver', summary:'DISABLED (desk off; answers DESK_DISABLED) — Provider delivers ONLY to Paylane (providerSignature personal_sign); verify schema+semantic, pay, then work released. No buyer approval.', parameters:[dealIdParam], responses:{'200':json('DESK_RELEASED + verdict'),'422':json('DESK_VERIFY_FAILED, work withheld')} } },
+        '/deals/{dealId}/desk/work': { post: { operationId:'deskWork', summary:'DISABLED (desk off; answers DESK_DISABLED) — Buyer retrieves deliverable after payment (buyerSignature personal_sign)', parameters:[dealIdParam], responses:{'200':json('deliverablePayload'),'409':json('WORK_NOT_RELEASED')} } },
         '/deals/{dealId}/verdict': { get: { operationId:'getVerdict', summary:'Signed/unsigned validation verdict (hash-anchored)', parameters:[dealIdParam], responses:{'200':json('paylane.verdict/v1'),'409':json('VERDICT_NOT_AVAILABLE')} } },
         '/deals/{dealId}/receipt': {
           get: {
@@ -395,7 +401,7 @@ ${LIMITATIONS.map((l) => `- ${l}`).join('\n')}
         '/deals/{dealId}/release': {
           post: {
             operationId: 'releaseDeal',
-            summary: 'Release held deal: schema-valid deliverable + buyer ReleaseApproval signature',
+            summary: 'Release held deal: schema-valid deliverable + buyer ReleaseApproval signature; verifyRequired deals also require the signed Verify result (verifyResult)',
             parameters: [dealIdParam],
             requestBody: {
               required: true,
@@ -406,13 +412,14 @@ ${LIMITATIONS.map((l) => `- ${l}`).join('\n')}
                     required: ['deliverablePayload'],
                     properties: {
                       deliverablePayload: { type: 'object' },
-                      releaseSignature: { type: 'string', description: 'Buyer EIP-712 ReleaseApproval over on-chain deal id.' }
+                      releaseSignature: { type: 'string', description: 'Buyer EIP-712 ReleaseApproval over on-chain deal id.' },
+                      verifyResult: { type: 'object', description: 'Required only when the deal was created with verifyRequired:true: the signed Paylane Verify result object returned by POST /verify/work for this deal (or that whole response). The worker verifies the signature and that the result is bound to this deal and its locked rules; a failed, unsigned, or mismatched result releases nothing.' }
                     }
                   }
                 }
               }
             },
-            responses: { '200': json('RELEASED'), '401': json('RELEASE_BUYER_SIGNATURE_REQUIRED'), '403': json('Non-buyer signature'), '422': json('DELIVERABLE_SCHEMA_MISMATCH') }
+            responses: { '200': json('RELEASED'), '401': json('RELEASE_BUYER_SIGNATURE_REQUIRED'), '403': json('Non-buyer signature'), '422': json('DELIVERABLE_SCHEMA_MISMATCH / VERIFY_RESULT_REQUIRED / VERIFY_* gate failure on verifyRequired deals') }
           }
         },
         '/deals/{dealId}/refund': {

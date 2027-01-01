@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import { jsonBodyLimit, structuredOnError } from './utils/http';
-import { Address, verifyTypedData } from 'viem';
+import { Address, parseAbi, verifyTypedData } from 'viem';
 import { DealIntent, RelayerRequest } from './types';
 import {
   DEAL_INTENT_TYPES,
@@ -24,6 +24,7 @@ import { semanticErrors, semanticProblem, SEMANTIC_EXAMPLE } from './utils/seman
 import { canonicalHash } from './utils/canonical';
 import { PERMIT_TYPES, permitDomain, permitParts, verifyPermit, buildVerdict, deskDeliverMessage, deskWorkMessage, deskAuthorizeMessage, usdcDomainName, verifyPartyMessage } from './utils/desk';
 import { publicClientForEnv } from './utils/rpc';
+import { checkWork, validateSealedResult } from './verify';
 import { buildReceipt, dealHasReceipt, receiptSignerAddress, signReceipt, verifyReceipt } from './utils/receipt';
 import { getCommittedVolume, getSafetyCaps } from './utils/limits';
 import { pendingAdd } from './utils/pending';
@@ -355,7 +356,186 @@ async function saveDeal(env: Bindings, deal: any): Promise<void> {
     expirationTtl: ttl
   });
   // Every pending deal is indexed here, so no route can forget to.
-  if (deal.status === 'submitted_pending_confirmation') await pendingAdd(env, deal.dealId);
+  if (deal.status === 'submitted_pending_confirmation' || (deal.paymentAttempt && ['funded', 'desk_authorized'].includes(deal.status))) await pendingAdd(env, deal.dealId);
+}
+
+// ---------------------------------------------------------------------------
+// Verify gate (DRAFT — verifyRequired, external review 2026-12-31).
+// NOT DEPLOYED with the rest of this file until Cole approves the draft.
+//
+// One concept: a deal created with verifyRequired:true may release
+// ONLY against a Verify pass over the rules locked at funding. The
+// flag is set at creation, stored on the deal, signed into the buyer's
+// desk authorization as its own field (utils/desk.ts), and cannot be
+// changed afterwards — rules or gate fields sent at settle/release
+// time are a caller-visible 400 (RULES_LOCKED_AT_FUNDING), never a
+// silent ignore.
+//
+// Pitch accuracy (Cole's amendment): Paylane runs the check, signs it,
+// and releases the money. That is "repeatable and signed" — anyone can
+// rerun the fixed rules, though cited pages may have changed since.
+// It is NOT independent and NOT trustless, and nothing here may be
+// described that way.
+// ---------------------------------------------------------------------------
+
+/** Seller-facing disclosure for Verify-gated deals. Returned in the
+ *  POST /deals response when verifyRequired is true, so the terms are
+ *  on the record BEFORE the seller accepts the deal (spec: SPEC.md). */
+export const VERIFY_GATED_DISCLOSURE =
+  'Verify-gated deal: the seller is paid only after Paylane Verify checks the delivered work against the rules locked in at funding. ' +
+  'Paylane runs the check itself, signs the result, and releases the money. The check is repeatable and signed, not independent or trustless: ' +
+  'anyone can rerun the same fixed rules, though cited pages may have changed since the check ran. ' +
+  'If Verify cannot run when the work is delivered (for example an outage, or no signing key bound), nothing is released and the delivery is recorded as "couldn\'t check" (verify_unavailable) — not "failed". ' +
+  'There is NO automatic retry: the seller must deliver the work again once Verify is back, and the new delivery is checked fresh. ' +
+  'Set a delivery window long enough to allow a resubmission before the refund window opens, because once the refund window opens the buyer can refund even if the work was good.';
+
+/** The ONE canonical rules form for a deal. Semantic rules live
+ *  inside expectedSchema as x-paylane-semantic — POST /deals rejects a
+ *  top-level `semantic`, so the same rules can never exist in two
+ *  forms with two hashes. The triple below is exactly what Verify
+ *  hashes into its signed results, so dealRulesHash(deal) is the
+ *  rulesHash a Verify pass for this deal must carry. */
+function dealRules(deal: any): { schema: any; semantic: any; sourcesPath: string | null } {
+  return {
+    schema: deal.expectedSchema,
+    semantic: (deal.expectedSchema as any)?.['x-paylane-semantic'] ?? null,
+    sourcesPath: deal.sourcesPath ?? null
+  };
+}
+function dealRulesHash(deal: any): string {
+  // ROUND-2 FIX #1 (reviewer probes A/A2): NEVER trust the stored
+  // deal.rulesHash in a consent or gate check. The stored field is
+  // written once at creation; if the deal's stored expectedSchema is
+  // weakened afterwards, a stored-hash comparison still matches the
+  // buyer's consent while the desk's own schema check runs against
+  // the weakened rules — junk work gets paid, on gated AND ordinary
+  // deals alike. Recompute from the deal's CURRENT rules triple
+  // everywhere (main already does the equivalent for ordinary deals
+  // by hashing the live expectedSchema at consent time). The stored
+  // field remains on the record as the creation-time value for
+  // display/audit only.
+  return canonicalHash(dealRules(deal));
+}
+
+/** Rules/gate fields a caller may not (re)send once a deal exists.
+ *  Returns a 400 response when one is present, null otherwise. */
+function rulesLockedGuard(c: any, body: any, style: 'error' | 'x402' = 'error'): Response | null {
+  for (const k of ['schema', 'semantic', 'expectedSchema', 'sourcesPath', 'verifyRequired']) {
+    if (body?.[k] !== undefined) {
+      const detail = `"${k}" was locked at deal creation and cannot be sent or changed at settle/release time. Rules are agreed before money moves; neither side can change them later.`;
+      return style === 'x402'
+        ? c.json({ x402Status: 'SETTLEMENT_FAILED', reason: 'RULES_LOCKED_AT_FUNDING', detail }, 400)
+        : c.json({ error: 'RULES_LOCKED_AT_FUNDING', detail }, 400);
+    }
+  }
+  return null;
+}
+
+type PresentedGateOutcome =
+  | { ok: true; resultHash: string }
+  | { ok: false; status: number; error: string; detail: string };
+
+/** Enforce the gate against a caller-PRESENTED sealed Verify result
+ *  (POST /deals/:id/release, /release-split). Fail-closed on every
+ *  defect. The verdict fields are checked, not just authenticity: a
+ *  genuine result that says the work FAILED must not release. */
+async function enforcePresentedVerifyResult(
+  c: any,
+  deal: any,
+  deliverablePayload: unknown,
+  presented: any
+): Promise<PresentedGateOutcome> {
+  const fail = (error: string, detail: string): PresentedGateOutcome => ({ ok: false, status: 422, error, detail });
+  if (presented === undefined || presented === null) {
+    return fail('VERIFY_RESULT_REQUIRED', 'This deal is Verify-gated (verifyRequired, locked at funding): release requires the signed Verify result for this deal, passed as verifyResult. Run POST /verify/work with the deal rules, the deliverable, and context {dealId}.');
+  }
+  const signed = (presented as any).signed ?? presented;
+  if (!signed?.result || typeof signed.result !== 'object') {
+    return fail('VERIFY_RESULT_MALFORMED', 'verifyResult must be the signed object returned by POST /verify/work (or that whole response).');
+  }
+  if (!signed.signature) {
+    return fail('VERIFY_RESULT_UNSIGNED', 'The result carries signature: null — it was issued with no Verify signing key bound, so anyone could have written it. Fail closed: no release.');
+  }
+  const v = await validateSealedResult(c.env, signed);
+  if (!v.authentic) return fail('VERIFY_RESULT_NOT_AUTHENTIC', v.reason);
+  const r = signed.result;
+  if (r.kind !== 'work') return fail('VERIFY_RESULT_WRONG_KIND', 'The result is not a work check (kind !== "work").');
+  if (r.dealId !== deal.dealId) return fail('VERIFY_RESULT_WRONG_DEAL', 'The result is bound to a different dealId. A pass from one deal cannot release another.');
+  if (r.rulesHash !== dealRulesHash(deal)) return fail('VERIFY_RESULT_RULES_MISMATCH', 'The result was computed over different rules than the ones locked at funding for this deal.');
+  if (r.dataHash !== canonicalHash(deliverablePayload ?? null)) return fail('VERIFY_RESULT_WORK_MISMATCH', 'The result was computed over different work than the deliverable presented for release.');
+  if (typeof r.resultExpiresAt !== 'string' || !(Date.parse(r.resultExpiresAt) > Date.now())) {
+    return fail('VERIFY_RESULT_EXPIRED', 'The bound result has expired (or carries no expiry). Run a fresh check.');
+  }
+  if (r.valid !== true) return fail('VERIFY_RESULT_FAILED', 'Verify checked the work against the locked rules and it did not pass.');
+  if (r.needsReview !== false) return fail('VERIFY_RESULT_NEEDS_REVIEW', 'Verify could not fully check the cited sources (needsReview). An inconclusive check never releases a Verify-gated deal.');
+  return { ok: true, resultHash: signed.resultHash };
+}
+
+type RunGateOutcome =
+  | { outcome: 'pass'; resultHash: string }
+  | { outcome: 'failed' | 'needs_review'; errors: unknown; resultHash?: string }
+  | { outcome: 'unavailable'; reason: string };
+
+/** Run Verify IN the worker over the deal's stored rules (desk
+ *  deliveries, dispute resolution). The worker invokes Verify itself
+ *  rather than accepting a seller-submitted result, so the seller
+ *  cannot cherry-pick a favorable run.
+ *  'unavailable' is a state DISTINCT from 'failed': Verify threw,
+ *  the result came back unsigned because no VERIFY_SIGNING_KEY is
+ *  bound, or the check was blocked solely by transport-level source
+ *  failures (round-2 fix #3). Callers save the work and record
+ *  verify_unavailable; the SELLER DELIVERS AGAIN once Verify is back
+ *  (round 4: automatic retries were cut from v1 — no sweep re-runs
+ *  the gate). Never treat 'unavailable' as a failed check, and never
+ *  release on it either (fail closed both ways). */
+async function runDealVerify(c: any, deal: any, deliverablePayload: unknown): Promise<RunGateOutcome> {
+  let res: any;
+  try {
+    const rules = dealRules(deal);
+    // sourcesPath converts null -> undefined for checkWork's input
+    // shape; checkWork hashes it back as null, so the sealed rulesHash
+    // still equals dealRulesHash(deal) exactly.
+    res = await checkWork(c.env, { schema: rules.schema, semantic: rules.semantic, sourcesPath: rules.sourcesPath ?? undefined, data: deliverablePayload, context: { dealId: deal.dealId, ttlSeconds: 3600 } });
+  } catch (e: any) {
+    return { outcome: 'unavailable', reason: `VERIFY_ERROR: ${e?.message ?? String(e)}` };
+  }
+  if (!res?.signed?.signature) return { outcome: 'unavailable', reason: 'VERIFY_UNSIGNED_NO_SIGNING_KEY' };
+  // ROUND-2 FIX #3: a check blocked ONLY by transport-level source
+  // failures (the cited site timed out / never answered) produced no
+  // verdict on the work — that is 'unavailable' (park + retry), NOT
+  // needs_review. Round 1 lumped every inconclusive source into
+  // needs_review, so a real outage during delivery stranded the deal
+  // in needs_review forever with no retry. Genuine inconclusive
+  // results (site answered, check could not judge) stay needs_review.
+  if (res.sourcesUnavailable === true) return { outcome: 'unavailable', reason: 'VERIFY_SOURCES_UNREACHABLE' };
+  if (res.valid === true && res.needsReview === false) return { outcome: 'pass', resultHash: res.signed.resultHash };
+  if (res.needsReview === true) return { outcome: 'needs_review', errors: res.errors, resultHash: res.signed.resultHash };
+  return { outcome: 'failed', errors: res.errors, resultHash: res.signed.resultHash };
+}
+
+const VAULT_DEAL_STATUS_ABI = parseAbi([
+  'function deals(bytes32 dealId) external view returns (address payer, address payee, uint256 amount, uint64 expiry, uint8 status)'
+]);
+
+/** On-chain status of a deal in the vault (0 NONE, 1 HELD, 2 SETTLED,
+ *  3 REFUNDED, 4 DISPUTED on v2), or null when the chain could not be
+ *  read. ROUND-4 FIX #1 (payment ambiguity): this is the arbiter for
+ *  a recorded desk payment attempt — only HELD/NONE proves the
+ *  payment was NOT sent. A null (unreadable) result proves nothing
+ *  and must be treated as "may have been sent". */
+async function vaultDealStatus(env: Bindings, onChainDealId: string): Promise<number | null> {
+  try {
+    const client = publicClientForEnv(env);
+    const r = (await client.readContract({
+      address: env.VAULT_ADDRESS,
+      abi: VAULT_DEAL_STATUS_ABI,
+      functionName: 'deals',
+      args: [onChainDealId as `0x${string}`]
+    } as any)) as readonly unknown[];
+    return Number(r[4]);
+  } catch {
+    return null;
+  }
 }
 
 /** 202 PENDING_CONFIRMATION shape shared by settle/fund paths. */
@@ -868,7 +1048,7 @@ app.post('/receipts/verify', async (c) => {
 // record stores.
 // ---------------------------------------------------------------------------
 app.post('/deals', async (c) => {
-  const { payer, payee, amountRaw, expectedSchema, expirySeconds, deliveryWindowSeconds, taskType, schemaHash, parentDealId, milestones, referrer, mode: requestedMode } =
+  const { payer, payee, amountRaw, expectedSchema, expirySeconds, deliveryWindowSeconds, taskType, schemaHash, parentDealId, milestones, referrer, mode: requestedMode, semantic, sourcesPath, verifyRequired } =
     await c.req.json();
 
   if (!payer || !payee || !amountRaw || expectedSchema === undefined) {
@@ -910,6 +1090,29 @@ app.post('/deals', async (c) => {
     if (problem) {
       return c.json({ error: 'INVALID_SCHEMA', detail: problem }, 400);
     }
+  }
+  // ONE canonical rules form (DRAFT verifyRequired review fix): the
+  // same semantic rules can be written inside expectedSchema as
+  // x-paylane-semantic OR sent as a top-level `semantic` — and the two
+  // forms hash differently in Verify's rulesHash. Deals accept ONLY
+  // the embedded form; a top-level `semantic` is rejected, so a deal's
+  // rules exist in exactly one form with exactly one hash, and that
+  // hash (stored below as rulesHash) is the one Verify seals.
+  if (semantic !== undefined) {
+    return c.json(
+      {
+        error: 'SEMANTIC_MUST_BE_EMBEDDED',
+        detail:
+          'Send semantic rules inside expectedSchema as "x-paylane-semantic". A separate top-level semantic field is not accepted at deal creation: one deal, one canonical rules form, one rules hash.'
+      },
+      400
+    );
+  }
+  if (sourcesPath !== undefined && typeof sourcesPath !== 'string') {
+    return c.json({ error: 'INVALID_SOURCES_PATH', detail: 'sourcesPath is a path such as $.sources.' }, 400);
+  }
+  if (verifyRequired !== undefined && typeof verifyRequired !== 'boolean') {
+    return c.json({ error: 'INVALID_VERIFY_REQUIRED_MUST_BE_BOOLEAN' }, 400);
   }
   // Self-referral earns nothing on-chain (contract treats buyer/provider
   // referrer as no referrer) — normalize it away at creation so the deal,
@@ -1029,6 +1232,42 @@ app.post('/deals', async (c) => {
   const mode: 'instant' | 'held' =
     requestedMode ?? (amountAtomic < HELD_TIER_THRESHOLD ? 'instant' : 'held');
 
+  // verifyRequired policy (DRAFT): held, whole-deal only. Instant
+  // settles atomically — there is no moment at which a gate could run —
+  // and milestones release piecemeal against one deliverable, which a
+  // single bound result cannot cover yet. Both combinations are
+  // REJECTED at creation rather than silently ungated. (The worker
+  // already honors mode:"held" at any amount, so a gated $1 deal is
+  // just verifyRequired + mode:"held".)
+  if (verifyRequired === true && mode === 'instant') {
+    return c.json(
+      {
+        error: 'VERIFY_REQUIRED_REQUIRES_HELD_MODE',
+        detail:
+          'verifyRequired releases only after a Verify pass, and instant settlement is final the moment fundAndSettle lands — no hold window, no release gate. Pass mode:"held" (honored at any amount) or drop verifyRequired.'
+      },
+      400
+    );
+  }
+  if (verifyRequired === true && milestones !== undefined) {
+    return c.json(
+      {
+        error: 'VERIFY_REQUIRED_NO_MILESTONES',
+        detail:
+          'verifyRequired binds ONE signed Verify result to the whole deal. Milestone releases are not covered by the gate yet, so the combination is rejected instead of shipping partially gated releases.'
+      },
+      400
+    );
+  }
+  // The rules hash Verify will seal for this deal's rules — computed
+  // once, stored on the deal, signed into the desk authorization, and
+  // required to match on every gated release path.
+  const rulesHash = canonicalHash({
+    schema: expectedSchema,
+    semantic: (expectedSchema as any)?.['x-paylane-semantic'] ?? null,
+    sourcesPath: sourcesPath ?? null
+  });
+
   // --- Safety caps (always on; defaults in utils/limits.ts) ----------------
   const caps = getSafetyCaps(c.env);
   if (amountAtomic > caps.maxDealAtomic) {
@@ -1084,6 +1323,9 @@ app.post('/deals', async (c) => {
     amountRaw,
     expectedSchema,
     mode,
+    rulesHash,
+    ...(sourcesPath !== undefined ? { sourcesPath } : {}),
+    ...(verifyRequired === true ? { verifyRequired: true, verifyStatus: 'pending' } : {}),
     ...(requestedMode !== undefined ? { modeRequested: requestedMode } : {}),
     status: 'created',
     expirySeconds: expirySecs,
@@ -1145,7 +1387,9 @@ app.post('/deals', async (c) => {
     ...(referrerNorm !== undefined ? { referrer: referrerNorm.toLowerCase() } : {}),
     ...(requestedMode !== undefined ? { modeRequested: requestedMode } : {}),
     deliveryWindowSeconds: deliveryWindowSeconds ?? (mode==='held'?86400:3600),
-    sign:{deskAuthorization:{method:'personal_sign',message:deskAuthorizeMessage(dealId,canonicalHash(expectedSchema)),note:'Buyer signs this and sends it as deskAuthorization to desk/fund (held) or desk/authorize (instant). It lets Paylane pay the provider once work passes this exact schema.'},dealIntent:{domain:escrowDomain(chainIdForVault(c.env),c.env.VAULT_ADDRESS),types:DEAL_INTENT_TYPES,primaryType:'DealIntent',message:{buyer:payer.toLowerCase(),provider:payee.toLowerCase(),amount:amountRaw,nonce:dealId,expiry:String(expiresAt),mode:mode==='held'?1:0,deliveryWindow:String(deliveryWindowSeconds ?? (mode==='held'?86400:3600))}},permit:{required:false,gasless:true,domain:permitDomain(chainIdForVault(c.env),x402Chain(c.env).usdc),types:PERMIT_TYPES,primaryType:'Permit',message:{owner:payer.toLowerCase(),spender:String(c.env.VAULT_ADDRESS).toLowerCase(),value:amountRaw,nonce:'<fetch USDC.nonces(buyer) at signing>',deadline:String(expiresAt)},note:'EIP-2612 permit: sign and send ONLY to Paylane with DealIntent (desk). Relayer submits permit() then fund/fundAndSettle; buyer needs no ETH/approve. Exact amount, spender=vault.'}}
+    rulesHash,
+    ...(verifyRequired === true ? { verifyRequired: true, verifyDisclosure: VERIFY_GATED_DISCLOSURE } : {}),
+    sign:{deskAuthorization:{method:'personal_sign',message:deskAuthorizeMessage(dealId,rulesHash,verifyRequired===true),note:'Buyer signs this and sends it as deskAuthorization to desk/fund (held) or desk/authorize (instant). It binds the deal id, the Verify rules hash (schema + semantic + sourcesPath) and the verifyRequired flag as its own signed field. It lets Paylane pay the provider once work passes these exact rules.'},dealIntent:{domain:escrowDomain(chainIdForVault(c.env),c.env.VAULT_ADDRESS),types:DEAL_INTENT_TYPES,primaryType:'DealIntent',message:{buyer:payer.toLowerCase(),provider:payee.toLowerCase(),amount:amountRaw,nonce:dealId,expiry:String(expiresAt),mode:mode==='held'?1:0,deliveryWindow:String(deliveryWindowSeconds ?? (mode==='held'?86400:3600))}},permit:{required:false,gasless:true,domain:permitDomain(chainIdForVault(c.env),x402Chain(c.env).usdc),types:PERMIT_TYPES,primaryType:'Permit',message:{owner:payer.toLowerCase(),spender:String(c.env.VAULT_ADDRESS).toLowerCase(),value:amountRaw,nonce:'<fetch USDC.nonces(buyer) at signing>',deadline:String(expiresAt)},note:'EIP-2612 permit: sign and send ONLY to Paylane with DealIntent (desk). Relayer submits permit() then fund/fundAndSettle; buyer needs no ETH/approve. Exact amount, spender=vault.'}}
   });
 });
 
@@ -1208,7 +1452,9 @@ app.get('/deals/:id/receipt', async (c) => {
 // ---------------------------------------------------------------------------
 // POST /v2/x402/settle — settle a pre-registered deal with a signed
 // EIP-712 DealIntent. Body: { dealId, intent, signature, deliverablePayload,
-// chainId? }. The intent must match the deal (buyer=payer, provider=payee,
+// permit?, chainId? }. The optional EIP-2612 permit is submitted to the
+// relayer before fund/fundAndSettle (gasless funding); without it the
+// buyer needs a standing USDC allowance to the vault. The intent must match the deal (buyer=payer, provider=payee,
 // amount=amountRaw) and the signature must recover to the buyer under the
 // vault's EIP-712 domain (A2AEscrowMonopolyEngine v6). Instant deals
 // schema-validate the deliverable BEFORE any funds move; a mismatch 422s
@@ -1231,6 +1477,11 @@ app.post('/v2/x402/settle', async (c) => {
       422
     );
   }
+
+  // Rules are locked at funding (DRAFT verifyRequired): a settle body
+  // carrying rules or gate fields is a caller-visible 400.
+  const settleRulesErr = rulesLockedGuard(c, body, 'x402');
+  if (settleRulesErr) return settleRulesErr;
 
   const deal = dealId ? await loadDeal(c.env, dealId) : null;
   if (!deal) {
@@ -1401,10 +1652,26 @@ app.post('/v2/x402/settle', async (c) => {
       );
     }
 
-    const { result } = await submitToRelayer(c.env, {
+    // Gasless funding (EIP-2612): the buyer's permit must reach the
+    // relayer BEFORE fundAndSettle — the vault pulls USDC by
+    // transferFrom and has nothing to draw until the permit (or a
+    // standing approve) creates the allowance. This route silently
+    // ignored body.permit until 2027-01-01, so a permit-only buyer
+    // always reverted in the fund simulation once any earlier standing
+    // allowance was gone (Sepolia practice run, 2026-12-31). A failed
+    // permit fails the settle here: lock and volume are released and
+    // no fund is attempted. Retry is safe — submitPermit skips the
+    // submission when a landed permit already created the allowance.
+    const permit = await submitPermit(c, deal, body.permit);
+    if (!permit.ok) {
+      await settleLockCall(c.env, dealId, 'release');
+      await volumeCall(c.env, 'volume-release', { id: dealId });
+      return c.json({ x402Status: 'SETTLEMENT_FAILED', reason: permit.error }, 422);
+    }
+    const { result } = await submitAfterPermit(c.env, {
       fn: 'fundAndSettle',
       params: { intent: typedIntent, signature: signature as `0x${string}` }
-    });
+    }, !!permit.txHash);
 
     if (!result.ok) {
       if (result.error === 'CONFIRMATION_TIMEOUT_PENDING_UNKNOWN') {
@@ -1415,6 +1682,7 @@ app.post('/v2/x402/settle', async (c) => {
         deal.status = 'submitted_pending_confirmation';
         deal.pendingSince = Math.floor(Date.now() / 1000);
         deal.settlementTxHash = result.txHash;
+        deal.permitTxHash = permit.txHash ?? null;
         await saveDeal(c.env, deal);
         return pendingConfirmation(c, deal, result.txHash);
       }
@@ -1430,6 +1698,7 @@ app.post('/v2/x402/settle', async (c) => {
 
     deal.status = 'released';
     deal.settlementTxHash = result.txHash;
+    deal.permitTxHash = permit.txHash ?? null;
     // Validation receipt anchor (2026-12-27): hash of the canonical
     // deliverable that just validated. The deliverable itself is
     // never stored.
@@ -1471,10 +1740,20 @@ app.post('/v2/x402/settle', async (c) => {
       400
     );
   }
-  const { result } = await submitToRelayer(c.env, {
+  // Gasless funding (EIP-2612): same permit-before-fund step as the
+  // instant branch above — see the comment there. submitPermit is a
+  // no-op when no permit was sent or a standing allowance already
+  // covers the amount.
+  const permit = await submitPermit(c, deal, body.permit);
+  if (!permit.ok) {
+    await settleLockCall(c.env, dealId, 'release');
+    await volumeCall(c.env, 'volume-release', { id: dealId });
+    return c.json({ x402Status: 'SETTLEMENT_FAILED', reason: permit.error }, 422);
+  }
+  const { result } = await submitAfterPermit(c.env, {
     fn: 'fund',
     params: { intent: typedIntent, signature: signature as `0x${string}` }
-  });
+  }, !!permit.txHash);
   if (!result.ok) {
     if (result.error === 'CONFIRMATION_TIMEOUT_PENDING_UNKNOWN') {
       // Submit happened, confirmation unknown — finalize the lock (H2).
@@ -1483,6 +1762,7 @@ app.post('/v2/x402/settle', async (c) => {
       deal.status = 'submitted_pending_confirmation';
       deal.pendingSince = Math.floor(Date.now() / 1000);
       deal.fundTxHash = result.txHash;
+      deal.permitTxHash = permit.txHash ?? null;
       await saveDeal(c.env, deal);
       return pendingConfirmation(c, deal, result.txHash);
     }
@@ -1497,7 +1777,9 @@ app.post('/v2/x402/settle', async (c) => {
 
   const expiresAt = deal.createdAt + deal.expirySeconds;
   deal.status = 'funded';
+  deal.fundedAt = Math.floor(Date.now() / 1000);
   deal.fundTxHash = result.txHash;
+  deal.permitTxHash = permit.txHash ?? null;
   await saveDeal(c.env, deal);
   return c.json({ x402Status: 'FUNDED_PENDING_RELEASE', dealId, onChainDealId, txHash: result.txHash, expiresAt });
 });
@@ -1514,7 +1796,10 @@ app.post('/v2/x402/settle', async (c) => {
 // ---------------------------------------------------------------------------
 app.post('/deals/:id/release', async (c) => {
   const dealId = c.req.param('id') as `0x${string}`;
-  const { deliverablePayload, releaseSignature } = await c.req.json();
+  const body = await c.req.json();
+  const { deliverablePayload, releaseSignature, verifyResult } = body;
+  const rulesErr = rulesLockedGuard(c, body);
+  if (rulesErr) return rulesErr;
 
   const deal = await loadDeal(c.env, dealId);
   if (!deal) return c.json({ error: 'UNKNOWN_DEAL' }, 404);
@@ -1537,6 +1822,17 @@ app.post('/deals/:id/release', async (c) => {
 
   const authErr = await requireBuyerReleaseApproval(c, deal, onChainDealId, releaseSignature);
   if (authErr) return authErr;
+
+  // Verify gate (DRAFT): a gated deal additionally requires a passing
+  // bound Verify result for THIS deal, THESE rules, THIS work, still
+  // inside its attestation lifetime. Non-gated deals skip this block
+  // entirely — behavior unchanged.
+  if (deal.verifyRequired) {
+    const gate = await enforcePresentedVerifyResult(c, deal, deliverablePayload, verifyResult);
+    if (!gate.ok) return c.json({ error: gate.error, detail: gate.detail }, gate.status as any);
+    deal.verifyStatus = 'passed';
+    deal.verifyResultHash = gate.resultHash;
+  }
 
   const schemaErrs = deliverableErrors(deal.expectedSchema, deliverablePayload);
   if (schemaErrs) {
@@ -1588,7 +1884,10 @@ app.post('/deals/:id/release', async (c) => {
 // ---------------------------------------------------------------------------
 app.post('/deals/:id/release-milestone', async (c) => {
   const dealId = c.req.param('id') as `0x${string}`;
-  const { milestoneIndex, deliverablePayload, releaseSignature } = await c.req.json();
+  const msBody = await c.req.json();
+  const { milestoneIndex, deliverablePayload, releaseSignature } = msBody;
+  const msRulesErr = rulesLockedGuard(c, msBody);
+  if (msRulesErr) return msRulesErr;
 
   const deal = await loadDeal(c.env, dealId);
   if (!deal) return c.json({ error: 'UNKNOWN_DEAL' }, 404);
@@ -1598,6 +1897,11 @@ app.post('/deals/:id/release-milestone', async (c) => {
   }
   if (!Array.isArray(deal.milestones)) {
     return c.json({ error: 'DEAL_HAS_NO_MILESTONES' }, 400);
+  }
+  // Unreachable by construction (creation rejects verifyRequired +
+  // milestones); kept as a fail-closed guard, not a silent bypass.
+  if (deal.verifyRequired) {
+    return c.json({ error: 'VERIFY_REQUIRED_NO_MILESTONES', detail: 'Verify-gated deals cannot carry milestones; the gate covers whole-deal releases only.' }, 400);
   }
   if (!Number.isInteger(milestoneIndex) || milestoneIndex < 0 || milestoneIndex >= deal.milestones.length) {
     return c.json({ error: 'INVALID_MILESTONE_INDEX' }, 400);
@@ -1670,7 +1974,10 @@ app.post('/deals/:id/release-milestone', async (c) => {
 
 app.post('/deals/:id/release-split', async (c) => {
   const dealId = c.req.param('id') as `0x${string}`;
-  const { recipients, amounts, deliverablePayload, releaseSignature } = await c.req.json();
+  const splitBody = await c.req.json();
+  const { recipients, amounts, deliverablePayload, releaseSignature, verifyResult } = splitBody;
+  const splitRulesErr = rulesLockedGuard(c, splitBody);
+  if (splitRulesErr) return splitRulesErr;
 
   const deal = await loadDeal(c.env, dealId);
   if (!deal) return c.json({ error: 'UNKNOWN_DEAL' }, 404);
@@ -1711,6 +2018,14 @@ app.post('/deals/:id/release-split', async (c) => {
 
   const authErr = await requireBuyerSplitReleaseApproval(c, deal, onChainDealId, releaseSignature, recipients, amounts);
   if (authErr) return authErr;
+
+  // Verify gate (DRAFT): same presented-result enforcement as /release.
+  if (deal.verifyRequired) {
+    const gate = await enforcePresentedVerifyResult(c, deal, deliverablePayload, verifyResult);
+    if (!gate.ok) return c.json({ error: gate.error, detail: gate.detail }, gate.status as any);
+    deal.verifyStatus = 'passed';
+    deal.verifyResultHash = gate.resultHash;
+  }
 
   const schemaErrs = deliverableErrors(deal.expectedSchema, deliverablePayload);
   if (schemaErrs) {
@@ -1823,7 +2138,35 @@ const feesQuoteHandler = async (c: any) => {
       422
     );
   }
-  const held = heldParam === 'true';
+  // Mode selection mirrors POST /deals exactly (2027-01-01 fix): an
+  // explicit instant request (mode=instant) at or above
+  // the 25 USDC held threshold is rejected with the same code /deals
+  // returns, and with NO mode given the quote follows the deal-creation
+  // default — instant below the threshold, held at or above it. Before
+  // this, a no-mode quote defaulted to instant at any amount, so a $50
+  // quote showed the $0.75 instant fee for a deal that can only ever be
+  // held ($1.00). The threshold is judged on the deal total when one is
+  // passed (milestone slice), else on the amount — the same number
+  // /deals would judge.
+  // held=false is NOT an explicit instant request: the MCP tool and every
+  // published SDK send it by default, so it means "no mode chosen" and gets
+  // the deal-creation default. Only mode=instant asks for instant.
+  const explicitMode: 'instant' | 'held' | undefined =
+    modeParam !== undefined ? (modeParam as 'instant' | 'held') : heldParam === 'true' ? 'held' : undefined;
+  const modeJudgeAmount = dealTotal !== undefined ? BigInt(dealTotal) : BigInt(amount);
+  if (explicitMode === 'instant' && modeJudgeAmount >= HELD_TIER_THRESHOLD) {
+    return c.json(
+      {
+        error: 'INSTANT_MODE_NOT_AVAILABLE_AT_OR_ABOVE_HELD_THRESHOLD',
+        detail:
+          'Instant settlement is final the moment fundAndSettle lands: no hold window, no release gate, no refund path. Deals at or above the 25 USDC held threshold must use the held path so the funds sit in the vault until the deliverable is verified (and stay refundable after expiry). Omit mode or pass mode:"held".',
+        heldThresholdRaw: HELD_TIER_THRESHOLD.toString(),
+        amountRaw: amount
+      },
+      400
+    );
+  }
+  const held = explicitMode !== undefined ? explicitMode === 'held' : modeJudgeAmount >= HELD_TIER_THRESHOLD;
   const buyerVolume = buyer ? await getBuyerVolume(c.env, buyer) : 0n;
   const premium = buyer ? await isPremiumBuyer(c.env, buyer) : false;
   const q = quoteFee(amount, held, buyerVolume, premium, !!referrer, dealTotal, isV1Vault(c.env) ? 'v1' : 'v2');
@@ -2528,7 +2871,10 @@ app.post('/deals/:id/dispute/resolve', async (c) => {
   const adminErr = await requireAdminSecret(c);
   if (adminErr) return adminErr;
   const dealId = c.req.param('id') as `0x${string}`;
-  const { resolution, deliverablePayload } = await c.req.json();
+  const resolveBody = await c.req.json();
+  const { resolution, deliverablePayload, verifyOverride, verifyOverrideReason } = resolveBody;
+  const resolveRulesErr = rulesLockedGuard(c, resolveBody);
+  if (resolveRulesErr) return resolveRulesErr;
   if (resolution !== 'release' && resolution !== 'refund') {
     return c.json({ error: 'INVALID_RESOLUTION_MUST_BE_RELEASE_OR_REFUND', detail: 'resolution must be "release" or "refund".' }, 400);
   }
@@ -2552,6 +2898,41 @@ app.post('/deals/:id/dispute/resolve', async (c) => {
   if (!onChainDealId) return c.json({ error: 'ONCHAIN_DEAL_ID_UNKNOWN' }, 409);
 
   if (resolution === 'release') {
+    // Verify gate (DRAFT): on a gated deal, a dispute release must
+    // either pass a worker-run Verify over a supplied deliverable, or
+    // carry an EXPLICIT, RECORDED owner override. There is no silent
+    // bypass: the override (flag + reason + timestamp) is written
+    // into deal.dispute and returned in the response, so the audit
+    // trail shows the gate was consciously overridden, by the owner,
+    // for a stated reason. Refund resolutions are unaffected (a
+    // refund is the safe direction and never needed the gate).
+    if (deal.verifyRequired) {
+      if (verifyOverride === true && typeof verifyOverrideReason === 'string' && verifyOverrideReason.length > 0) {
+        deal.dispute = {
+          ...(deal.dispute ?? {}),
+          verifyOverride: { by: 'admin', reason: verifyOverrideReason.slice(0, 1000), at: Math.floor(Date.now() / 1000) }
+        };
+      } else {
+        if (deliverablePayload === undefined) {
+          return c.json(
+            {
+              error: 'VERIFY_RESULT_REQUIRED_FOR_DISPUTE_RELEASE',
+              detail: 'This deal is Verify-gated: resolving the dispute in the seller\'s favor requires a deliverable the worker can Verify, or an explicit verifyOverride with a verifyOverrideReason (recorded on the deal).'
+            },
+            422
+          );
+        }
+        const gate = await runDealVerify(c, deal, deliverablePayload);
+        if (gate.outcome === 'unavailable') {
+          return c.json({ error: 'VERIFY_UNAVAILABLE', verifyStatus: 'verify_unavailable', detail: 'Verify could not run, so the gated dispute release is blocked (fail closed). Retry when Verify recovers, or use an explicit recorded verifyOverride.', reason: gate.reason }, 503);
+        }
+        if (gate.outcome !== 'pass') {
+          return c.json({ error: 'VERIFY_GATE_BLOCKED_DISPUTE_RELEASE', verifyStatus: gate.outcome, detail: 'The worker-run Verify check did not pass, so the gated dispute release is blocked. An explicit recorded verifyOverride remains available to the owner.' }, 422);
+        }
+        deal.verifyStatus = 'passed';
+        deal.verifyResultHash = gate.resultHash;
+      }
+    }
     // Owner decision: a deliverable is schema-checked when one is supplied;
     // with no deliverable the owner resolves on their own judgement.
     if (deliverablePayload !== undefined) {
@@ -2724,24 +3105,32 @@ async function checkDeskIntent(c:any, deal:any, intent:any, signature:any){
 }
 /** D1: desk consent is recorded ONLY when the buyer presents their
  *  signed DealIntent to a desk route (fund/authorize). It binds the
- *  deal id + schema hash at that moment. A deal funded outside the
- *  desk (e.g. /v2/x402/settle) has no consent record and the desk
- *  must never release it without the buyer. body.deskAuthorization, the
- *  buyer's personal_sign over deskAuthorizeMessage(dealId, schemaHash),
- *  is REQUIRED (E1): the DealIntent covers neither the desk nor the
- *  schema, so whoever holds one could otherwise consent for the buyer,
+ *  deal id + rules hash + verifyRequired flag at that moment. A deal
+ *  funded outside the desk (e.g. /v2/x402/settle) has no consent
+ *  record and the desk must never release it without the buyer.
+ *  body.deskAuthorization, the buyer's personal_sign over
+ *  deskAuthorizeMessage(dealId, rulesHash, verifyRequired), is
+ *  REQUIRED (E1): the DealIntent covers neither the desk nor the
+ *  rules, so whoever holds one could otherwise consent for the buyer,
  *  or spend it on a look-alike deal with weaker rules. */
 async function recordDeskConsent(c:any, deal:any, body:any, via:string): Promise<{error?:string,status?:number}> {
-  const schemaHash=canonicalHash(deal.expectedSchema);
+  // DRAFT (verifyRequired): consent binds the Verify RULES hash (the
+  // {schema, semantic, sourcesPath} triple — the value Verify seals)
+  // and the verifyRequired flag as its own signed field. The flag is
+  // NOT part of the rules hash; it is covered by this signature
+  // separately, so flipping the flag on the deal record after signing
+  // invalidates the consent (hasDeskConsent re-checks both).
+  const rulesHash=dealRulesHash(deal);
   if(body?.deskAuthorization===undefined) return {error:'DESK_AUTHORIZATION_REQUIRED',status:401};
-  if(!(await verifyPartyMessage(deal.payer,deskAuthorizeMessage(deal.dealId,schemaHash),body.deskAuthorization)))
+  if(!(await verifyPartyMessage(deal.payer,deskAuthorizeMessage(deal.dealId,rulesHash,deal.verifyRequired===true),body.deskAuthorization)))
     return {error:'DESK_AUTHORIZATION_INVALID',status:401};
-  deal.deskConsent={dealId:deal.dealId,schemaHash,via,authorizedAt:Math.floor(Date.now()/1000),explicit:true};
+  deal.deskConsent={dealId:deal.dealId,rulesHash,verifyRequired:deal.verifyRequired===true,via,authorizedAt:Math.floor(Date.now()/1000),explicit:true};
   return {};
 }
 function hasDeskConsent(deal:any): boolean {
   return !!deal.deskConsent && deal.deskConsent.explicit===true && deal.deskConsent.dealId===deal.dealId &&
-    deal.deskConsent.schemaHash===canonicalHash(deal.expectedSchema);
+    deal.deskConsent.rulesHash===dealRulesHash(deal) &&
+    deal.deskConsent.verifyRequired===(deal.verifyRequired===true);
 }
 app.post('/deals/:id/desk/fund', async(c)=>{
   const gate=await deskGate(c); if(gate) return gate;
@@ -2786,7 +3175,7 @@ app.post('/deals/:id/desk/fund', async(c)=>{
   }
   await settleLockCall(c.env,deal.dealId,'finalize',{txHash:result.txHash,onChainDealId:deal.onChainDealId});
   await volumeCall(c.env,'volume-finalize',{id:deal.dealId});
-  deal.status='funded'; deal.fundTxHash=result.txHash; deal.permitTxHash=permit.txHash??null; await saveDeal(c.env,deal);
+  deal.status='funded'; deal.fundedAt=Math.floor(Date.now()/1000); deal.fundTxHash=result.txHash; deal.permitTxHash=permit.txHash??null; await saveDeal(c.env,deal);
   return c.json({status:'DESK_FUNDED',dealId:deal.dealId,onChainDealId:deal.onChainDealId,txHash:result.txHash,permitTxHash:permit.txHash??null,next:'Provider delivers ONLY to POST /deals/:id/desk/deliver'});
 });
 app.post('/deals/:id/desk/authorize', async(c)=>{
@@ -2829,6 +3218,45 @@ app.post('/deals/:id/desk/deliver', async(c)=>{
   if(!deliverLock.body||deliverLock.body.status!=='RESERVED')
     return c.json({error:deliverLock.body?.existing?.status==='COMPLETED'?'DESK_DELIVER_ALREADY_COMPLETED':'DESK_DELIVER_IN_PROGRESS'},409);
   const unlockDelivery=()=>settleLockCall(c.env,deal.dealId,'release',undefined,'desk-deliver');
+  // ROUND-4 FIX #1 (payment ambiguity): a previous delivery may have
+  // submitted a payment whose outcome was never resolved (the relayer
+  // call broke after broadcast, or the lock finalize failed after a
+  // confirmed submit). That attempt is recorded on the deal
+  // (deal.paymentAttempt) BEFORE the submit, in the pay branches
+  // below. Before accepting new work — which would overwrite the
+  // stored deliverable — or paying again, check the VAULT: only an
+  // on-chain HELD/NONE proves the payment was NOT sent and clears
+  // the attempt. SETTLED/REFUNDED heals the record to its terminal
+  // state. Anything else (DISPUTED, or the chain unreadable) refuses
+  // the delivery, fail closed: the paid-for work cannot be replaced
+  // while a payment is unaccounted for.
+  if(deal.paymentAttempt && deal.onChainDealId){
+    const chainStatus=await vaultDealStatus(c.env,deal.onChainDealId);
+    if(chainStatus===2||chainStatus===3){
+      deal.status=chainStatus===2?'released':'refunded';
+      deal.healedFromChainAt=Math.floor(Date.now()/1000);
+      if(deal.paymentAttemptTxHash && !deal.releaseTxHash) deal.releaseTxHash=deal.paymentAttemptTxHash;
+      // Revenue first: if it fails, the attempt stays on the record and reconcile tries again.
+      if(chainStatus===2) await recordRevenue(c.env,{dealId:deal.dealId,amountRaw:String(deal.amountRaw),mode:deal.mode==='held'?'held':'instant',taskType:deal.taskType,payer:deal.payer,payee:deal.payee,referrer:deal.referrer??null,txHash:deal.releaseTxHash} as any);
+      delete deal.paymentAttempt;
+      await saveDeal(c.env,deal);
+      if(deal.releaseTxHash) await settleLockCall(c.env,deal.dealId,'finalize',{txHash:deal.releaseTxHash},'desk-deliver');
+      else await unlockDelivery();
+      return c.json({error:'DEAL_NOT_DELIVERABLE',currentStatus:deal.status,detail:'A previous delivery\'s payment is already settled on-chain; the record was healed from the vault. No new work was accepted.'},409);
+    }
+    if(chainStatus===1||chainStatus===0){
+      // Proven not sent: clear the attempt and let this delivery proceed.
+      delete deal.paymentAttempt; delete deal.paymentAmbiguousAt; delete deal.paymentAmbiguousReason; delete deal.paymentAttemptTxHash;
+      await saveDeal(c.env,deal);
+    } else {
+      await unlockDelivery();
+      return c.json({error:'PAYMENT_OUTCOME_UNRESOLVED',detail:'A previous delivery submitted a payment whose outcome is unresolved, and the vault does not prove it went unsent. New work is refused and nothing will be paid again until the chain state settles it — the paid-for work cannot be replaced meanwhile.',chainStatus},503);
+    }
+  }
+  // Once a payment may have been sent, only the same work is accepted.
+  // The vault saying HELD is not proof: a lagging node says it too.
+  const pinnedBefore=!!deal.pinnedWorkHash;
+  if(deal.pinnedWorkHash && deal.pinnedWorkHash!==hash){ await unlockDelivery(); return c.json({error:'WORK_PINNED_BY_PAYMENT_ATTEMPT'},409); }
   const schemaErrs=deliverableErrors(deal.expectedSchema,body.deliverablePayload)??[];
   const semErrs=semanticErrors((deal.expectedSchema as any)?.['x-paylane-semantic'],body.deliverablePayload);
   const errors=[...schemaErrs,...semErrs];
@@ -2837,6 +3265,53 @@ app.post('/deals/:id/desk/deliver', async(c)=>{
     deal.verdict=await buildVerdict(deal,'fail',c.env.RECEIPT_SIGNING_KEY,c.env.RELAYER_PRIVATE_KEY);
     await saveDeal(c.env,deal); await unlockDelivery();
     return c.json({status:'DESK_VERIFY_FAILED',errors,verdict:deal.verdict,note:'Work withheld. Provider may retry within window.'},422);
+  }
+  // Verify gate (DRAFT): on a gated deal the WORKER runs Verify
+  // itself over the locked rules — the seller never submits a result,
+  // so it cannot cherry-pick a favorable run. ROUND 4: the gate runs
+  // BEFORE the work is stored. Rounds 1–3 stored the work first (the
+  // D2 position below), so a delivery whose work FAILED the gate
+  // still overwrote the previously saved deliverable — after an
+  // ambiguous payment (fix #1) the seller could replace the
+  // paid-for work with garbage that merely had to fail politely
+  // (reviewer probes P/Q). Now: a definitively failing delivery
+  // never touches the stored work or deliverableHash; an
+  // unavailable check saves the work and parks (resubmit model);
+  // a pass saves the work and pays — still stored BEFORE the
+  // payment submit (D2), so a paid deal never has missing work.
+  if(deal.verifyRequired){
+    const gate=await runDealVerify(c,deal,body.deliverablePayload);
+    if(gate.outcome==='unavailable'){
+      // Fail closed WITHOUT failing the work. 'verify_unavailable'
+      // is a state distinct from 'failed'. ROUND 4: automatic
+      // retries are CUT from v1 (Cole's decision) — nothing
+      // re-runs the gate in the background. The work is saved,
+      // nothing is released, and the SELLER DELIVERS AGAIN once
+      // Verify is back; the new delivery is checked fresh. If
+      // Verify never recovers, the buyer refunds at the window
+      // even if the work was good — that rule is in the
+      // seller-facing disclosure (VERIFY_GATED_DISCLOSURE).
+      try{
+        await c.env.DEALS_KV.put(`deskwork:${deal.dealId}`,JSON.stringify(body.deliverablePayload),{expirationTtl:90*86400});
+      }catch{
+        await unlockDelivery();
+        return c.json({error:'WORK_STORAGE_FAILED',detail:'Deliverable could not be stored; no payment submitted. Retry delivery.'},503);
+      }
+      deal.deliverableHash=hash;
+      deal.verifyStatus='verify_unavailable';
+      deal.verifyUnavailableReason=gate.reason;
+      delete deal.verifyUnavailableFinal; delete deal.verifyRetryUntil;
+      await saveDeal(c.env,deal); await unlockDelivery();
+      return c.json({status:'VERIFY_UNAVAILABLE',verifyStatus:'verify_unavailable',detail:'Verify could not run, so nothing was released and the work was NOT marked failed. The work is saved. There is no automatic retry: deliver the work again once Verify is back and it will be checked fresh.',reason:gate.reason},503);
+    }
+    if(gate.outcome!=='pass'){
+      deal.verifyStatus=gate.outcome; // 'failed' | 'needs_review' — neither ever releases
+      if(gate.resultHash) deal.verifyResultHash=gate.resultHash;
+      deal.verdict=await buildVerdict(deal,'fail',c.env.RECEIPT_SIGNING_KEY,c.env.RELAYER_PRIVATE_KEY);
+      await saveDeal(c.env,deal); await unlockDelivery();
+      return c.json({status:'DESK_VERIFY_FAILED',verifyStatus:deal.verifyStatus,errors:gate.errors,verdict:deal.verdict,note:'Work withheld — the previously saved deliverable (if any) was NOT replaced. Provider may deliver corrected work within window.'},422);
+    }
+    deal.verifyStatus='passed'; deal.verifyResultHash=gate.resultHash;
   }
   // D2: store the work BEFORE paying. If storage fails, nobody is
   // paid and the provider can retry; the buyer can never be left
@@ -2854,20 +3329,71 @@ app.post('/deals/:id/desk/deliver', async(c)=>{
   // before the permit — same D3 ordering as desk/fund).
   let txHash:string|undefined;
   if(deal.mode==='held'){
-    const {result}=await submitToRelayer(c.env,{fn:'release',params:{dealId:deal.onChainDealId}});
+    // ROUND-4 FIX #1 (payment ambiguity): record the payment attempt
+    // on the deal BEFORE submitting it — if this write fails, nothing
+    // is submitted. Every ambiguous exit below leaves the attempt in
+    // place; the pre-delivery vault check (top of this handler) then
+    // refuses replacement work until the chain proves the release
+    // was not sent. (The bug is also in public main's desk delivery:
+    // a plain error return used to free the delivery lock
+    // unconditionally, and a finalize failure after a confirmed
+    // submit left the deal 'funded' with no trace of the payment —
+    // once the lock expired the seller could replace the paid work.)
+    deal.paymentAttempt={fn:'release',at:Math.floor(Date.now()/1000),onChainDealId:deal.onChainDealId}; deal.pinnedWorkHash=hash;
+    try{ await saveDeal(c.env,deal); }catch{
+      await unlockDelivery();
+      return c.json({error:'DEAL_STORAGE_FAILED',detail:'The payment attempt could not be recorded; nothing was submitted. Retry delivery.'},503);
+    }
+    let result:RelayerResult|undefined; let submitError:any=null;
+    try{ ({result}=await submitToRelayer(c.env,{fn:'release',params:{dealId:deal.onChainDealId}})); }
+    catch(e){ submitError=e; }
+    if(submitError || !result){
+      // The submit call itself broke — a connection lost after
+      // broadcast is indistinguishable from never sent, so the
+      // outcome is UNKNOWN. Keep the delivery lock RESERVED (it
+      // self-clears via the DO alarm), flag the attempt, and let
+      // the vault check on the next delivery arbitrate. Never
+      // unlock here: freeing the lock would let the seller
+      // overwrite work that may already be paid.
+      deal.paymentAmbiguousAt=Math.floor(Date.now()/1000);
+      deal.paymentAmbiguousReason=String(submitError?.message??submitError??'SUBMIT_FAILED').slice(0,200);
+      await saveDeal(c.env,deal).catch(()=>{});
+      return c.json({error:'RELEASE_OUTCOME_UNKNOWN',detail:'The release submission outcome is unknown (the relayer call broke). The payment attempt is recorded; new work will be refused until the vault proves the release was not sent.'},503);
+    }
     if(!result.ok){
-      if(result.error==='CONFIRMATION_TIMEOUT_PENDING_UNKNOWN'){
+      if(result.error==='CONFIRMATION_TIMEOUT_PENDING_UNKNOWN' || result.txHash){
+        // Submitted, confirmation unknown — or an error carrying a
+        // txHash, which is equally ambiguous. Finalize the lock
+        // with the hash and mark pending; reconcile resolves the
+        // deal from chain state.
+        if(result.txHash) deal.paymentAttemptTxHash=result.txHash;
         await settleLockCall(c.env,deal.dealId,'finalize',{txHash:result.txHash},'desk-deliver');
         deal.status='submitted_pending_confirmation'; deal.pendingSince=Math.floor(Date.now()/1000);
         deal.settlementTxHash=result.txHash; deal.releaseTxHash=result.txHash; deal.desk=true;
         await saveDeal(c.env,deal);
         return pendingConfirmation(c,deal,result.txHash);
       }
+      // Definite not-sent: a clean relayer rejection with no txHash
+      // (pre-broadcast rejection / simulated revert — nothing was
+      // broadcast). Clear the attempt, free the lock, and let the
+      // provider deliver again.
+      delete deal.paymentAttempt; if(!pinnedBefore) delete deal.pinnedWorkHash;
+      await saveDeal(c.env,deal).catch(()=>{});
       await settleLockCall(c.env,deal.dealId,'release',undefined,'desk-deliver');
       return c.json({error:'ON_CHAIN_REVERT',details:publicRelayerError(result.error)},500);
     }
-    await settleLockCall(c.env,deal.dealId,'finalize',{txHash:result.txHash},'desk-deliver');
-    txHash=result.txHash; deal.releaseTxHash=txHash;
+    // Confirmed. Make the outcome durable BEFORE finalizing the
+    // lock: if the finalize write fails, the record already carries
+    // the attempt + txHash and is marked pending below, so the paid
+    // work can never be replaced and reconcile can heal the record.
+    txHash=result.txHash; deal.releaseTxHash=txHash; deal.settlementTxHash=txHash; deal.paymentAttemptTxHash=txHash;
+    try{
+      await settleLockCall(c.env,deal.dealId,'finalize',{txHash},'desk-deliver');
+    }catch{
+      deal.status='submitted_pending_confirmation'; deal.pendingSince=Math.floor(Date.now()/1000); deal.desk=true;
+      await saveDeal(c.env,deal).catch(()=>{});
+      return pendingConfirmation(c,deal,txHash);
+    }
   } else {
     const raw=await c.env.DEALS_KV.get(`deskauth:${deal.dealId}`); if(!raw){ await unlockDelivery(); return c.json({error:'DESK_AUTH_EXPIRED'},409); }
     const auth=JSON.parse(raw);
@@ -2880,9 +3406,28 @@ app.post('/deals/:id/desk/deliver', async(c)=>{
     if(!volume.ok){ await unlockDelivery(); await settleLockCall(c.env,deal.dealId,'release'); return c.json({error:'DAILY_VOLUME_CAP_EXCEEDED'},400); }
     const permit=await submitPermit(c,deal,auth.permit);
     if(!permit.ok){ await unlockDelivery(); await settleLockCall(c.env,deal.dealId,'release'); await volumeCall(c.env,'volume-release',{id:deal.dealId}); return c.json({error:permit.error},422); }
-    const {result}=await submitAfterPermit(c.env,{fn:'fundAndSettle',params:{intent:auth.intent,signature:auth.signature}},!!permit.txHash);
+    // ROUND-4 FIX #1 (payment ambiguity, instant path): the same
+    // discipline as the held path — record the attempt BEFORE the
+    // submit; ambiguous outcomes keep both locks and the attempt;
+    // only a definite not-sent (clean rejection, no txHash) frees
+    // them.
+    deal.paymentAttempt={fn:'fundAndSettle',at:Math.floor(Date.now()/1000),onChainDealId:deal.onChainDealId}; deal.pinnedWorkHash=hash;
+    try{ await saveDeal(c.env,deal); }catch{
+      await unlockDelivery(); await settleLockCall(c.env,deal.dealId,'release'); await volumeCall(c.env,'volume-release',{id:deal.dealId});
+      return c.json({error:'DEAL_STORAGE_FAILED',detail:'The payment attempt could not be recorded; nothing was submitted. Retry delivery.'},503);
+    }
+    let result:RelayerResult|undefined; let submitError:any=null;
+    try{ ({result}=await submitAfterPermit(c.env,{fn:'fundAndSettle',params:{intent:auth.intent,signature:auth.signature}},!!permit.txHash)); }
+    catch(e){ submitError=e; }
+    if(submitError || !result){
+      deal.paymentAmbiguousAt=Math.floor(Date.now()/1000);
+      deal.paymentAmbiguousReason=String(submitError?.message??submitError??'SUBMIT_FAILED').slice(0,200);
+      await saveDeal(c.env,deal).catch(()=>{});
+      return c.json({error:'SETTLE_OUTCOME_UNKNOWN',detail:'The settlement submission outcome is unknown (the relayer call broke). The payment attempt is recorded; new work will be refused until the vault proves the settlement was not sent.'},503);
+    }
     if(!result.ok){
-      if(result.error==='CONFIRMATION_TIMEOUT_PENDING_UNKNOWN'){
+      if(result.error==='CONFIRMATION_TIMEOUT_PENDING_UNKNOWN' || result.txHash){
+        if(result.txHash) deal.paymentAttemptTxHash=result.txHash;
         await settleLockCall(c.env,deal.dealId,'finalize',{txHash:result.txHash,onChainDealId:deal.onChainDealId});
         await settleLockCall(c.env,deal.dealId,'finalize',{txHash:result.txHash},'desk-deliver');
         await volumeCall(c.env,'volume-finalize',{id:deal.dealId});
@@ -2892,13 +3437,26 @@ app.post('/deals/:id/desk/deliver', async(c)=>{
         await c.env.DEALS_KV.delete(`deskauth:${deal.dealId}`);
         return pendingConfirmation(c,deal,result.txHash);
       }
+      delete deal.paymentAttempt; if(!pinnedBefore) delete deal.pinnedWorkHash;
+      await saveDeal(c.env,deal).catch(()=>{});
       await unlockDelivery(); await settleLockCall(c.env,deal.dealId,'release'); await volumeCall(c.env,'volume-release',{id:deal.dealId});
       return c.json({error:'ON_CHAIN_REVERT',details:publicRelayerError(result.error)},500);
     }
-    await settleLockCall(c.env,deal.dealId,'finalize',{txHash:result.txHash,onChainDealId:deal.onChainDealId});
-    await settleLockCall(c.env,deal.dealId,'finalize',{txHash:result.txHash},'desk-deliver');
-    await volumeCall(c.env,'volume-finalize',{id:deal.dealId});
-    txHash=result.txHash; deal.settlementTxHash=txHash; deal.permitTxHash=permit.txHash??null;
+    txHash=result.txHash; deal.settlementTxHash=txHash; deal.permitTxHash=permit.txHash??null; deal.paymentAttemptTxHash=txHash;
+    try{
+      await settleLockCall(c.env,deal.dealId,'finalize',{txHash:result.txHash,onChainDealId:deal.onChainDealId});
+      await settleLockCall(c.env,deal.dealId,'finalize',{txHash:result.txHash},'desk-deliver');
+      await volumeCall(c.env,'volume-finalize',{id:deal.dealId});
+    }catch{
+      // Confirmed on-chain but the lock bookkeeping failed: the
+      // record already carries the attempt + txHash; mark pending
+      // so reconcile heals it. The paid work cannot be replaced —
+      // the deal no longer answers deliveries as desk_authorized.
+      deal.status='submitted_pending_confirmation'; deal.pendingSince=Math.floor(Date.now()/1000); deal.desk=true;
+      await saveDeal(c.env,deal).catch(()=>{});
+      await c.env.DEALS_KV.delete(`deskauth:${deal.dealId}`);
+      return pendingConfirmation(c,deal,txHash);
+    }
     await c.env.DEALS_KV.delete(`deskauth:${deal.dealId}`);
   }
   deal.status='released'; deal.validatedAt=Math.floor(Date.now()/1000); deal.desk=true;
@@ -2922,5 +3480,33 @@ app.get('/deals/:id/verdict', async(c)=>{
   if(!deal.verdict) return c.json({error:'VERDICT_NOT_AVAILABLE',currentStatus:deal.status},409);
   return c.json(deal.verdict);
 });
+
+// ---------------------------------------------------------------------------
+// REMOVED IN ROUND 4 — automatic Verify retries are cut from v1
+// (Cole's decision, 2026-12-31). Rounds 1–3 ran a background sweep
+// (retryVerifyGatedDeals) that re-ran the gate on deals parked in
+// verify_unavailable and paid on recovery; nearly every reviewer
+// probe after round 1 found its bugs in that sweep (work swapped
+// during a retry, stale reads killing reminders, idle KV-list burn,
+// consent skipped on the retry path). v1 has NO automatic retry:
+// when Verify cannot run at delivery, the work is saved, the deal
+// records verify_unavailable, nothing is released, and the SELLER
+// DELIVERS AGAIN once Verify is back — the fresh delivery re-runs
+// the gate in the live delivery path, under the delivery lock,
+// with consent re-checked. Retries are a v2 note in the spec.
+//
+// This inert export remains ONLY because the reviewer's unedited
+// probe files (test/verify-required-probes*.ts) import the name;
+// their retry calls are now no-ops, and the probes whose premise
+// was the retry loop itself are flagged as such in the round-4
+// report. Nothing in the worker calls this function: no cron, no
+// scheduled job, no route. It moves no money and reads no state.
+// Delete it together with the probes' retry calls when the probes
+// are next revised.
+// ---------------------------------------------------------------------------
+export async function retryVerifyGatedDeals(_env: Bindings): Promise<void> {
+  // Intentionally empty — automatic retries were removed in round 4.
+  return;
+}
 
 export default app;

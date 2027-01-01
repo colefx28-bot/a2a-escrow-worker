@@ -87,8 +87,16 @@ must(created.status === 200 && dealId, `deal created ${dealId}`);
 // Sign our own terms, never blindly what the server sent back.
 const m = created.json.sign.dealIntent.message;
 must(m.buyer === buyer.address.toLowerCase() && m.provider === provider.address.toLowerCase() && m.amount === String(AMOUNT) && m.mode === 1 && m.deliveryWindow === '3600', 'server returned the terms we asked for');
-const authMessage = deskAuthorizeMessage(dealId, canonicalHash(SCHEMA));
-must(created.json.sign.deskAuthorization?.message === authMessage, 'desk authorization names this deal and this schema');
+// Consent format (verifyRequired draft): the message binds the
+// deal id, the Verify RULES hash — canonicalHash of the
+// {schema, semantic, sourcesPath} triple — and the verifyRequired
+// flag as its own signed field. Compute the hash from OUR schema
+// (never trust the server's copy blindly), check the server's stored
+// hash against it, then build the message from the local value.
+const rulesHash = canonicalHash({ schema: SCHEMA, semantic: null, sourcesPath: null });
+must(created.json.rulesHash === rulesHash, 'server rules hash matches the schema we sent');
+const authMessage = deskAuthorizeMessage(dealId, rulesHash, false);
+must(created.json.sign.deskAuthorization?.message === authMessage, 'desk authorization names this deal, its rules hash and verifyRequired=false');
 const intent = { buyer: buyer.address, provider: provider.address, amount: String(AMOUNT), nonce: m.nonce, expiry: String(m.expiry), mode: 1, deliveryWindow: '3600' };
 const signature = await buyer.signTypedData({ domain: escrowDomain(8453, VAULT), types: DEAL_INTENT_TYPES, primaryType: 'DealIntent', message: { ...intent, amount: AMOUNT, expiry: BigInt(m.expiry), deliveryWindow: 3600n } as any });
 const nonce = await usdc('nonces', buyer.address);
