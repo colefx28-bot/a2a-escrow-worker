@@ -1,5 +1,5 @@
 import { Address, parseAbi } from 'viem';
-import { publicClientForEnv, type RpcEnv } from './utils/rpc';
+import { envForDeal, publicClientForEnv, storedVaultAddress, type RpcEnv } from './utils/rpc';
 import { deriveDealId, dealRecordTtlSeconds } from './utils/dealIntent';
 import { recordRevenue } from './utils/revenue';
 import { pendingList, pendingRemove } from './utils/pending';
@@ -93,7 +93,7 @@ export async function reconcilePendingConfirmations(env: Env, opts: { fullScan?:
   // Read client built per-run from env: Sepolia by default, mainnet only
   // via a non-Sepolia VAULT_ADDRESS or an explicit BASE_RPC_URL
   // (see utils/rpc.ts). The old code hardcoded Base mainnet here.
-  const publicClient = publicClientForEnv(env);
+  const defaultClient = publicClientForEnv(env);
   let cursor: string | undefined;
 
   do {
@@ -116,12 +116,17 @@ export async function reconcilePendingConfirmations(env: Env, opts: { fullScan?:
       } catch {
         continue; // one corrupt record must not kill every reconcile run
       }
+      // Ask the vault THIS deal is on. Asking the configured default after
+      // it changed read "never seen" and reset a deal that was still held.
+      const dealVault = storedVaultAddress(deal, env) as Address | undefined;
+      const dealEnv = envForDeal(env, deal);
+      const publicClient = dealEnv === env ? defaultClient : publicClientForEnv(dealEnv);
       if (deal.paymentAttempt && ['funded', 'desk_authorized'].includes(deal.status)) {
         // Desk payment attempt with no recorded outcome: only the vault decides.
-        if (Math.floor(Date.now() / 1000) - deal.paymentAttempt.at <= PENDING_DROP_THRESHOLD_SECONDS || !env.VAULT_ADDRESS) continue;
+        if (Math.floor(Date.now() / 1000) - deal.paymentAttempt.at <= PENDING_DROP_THRESHOLD_SECONDS || !dealVault) continue;
         let st: number;
         try {
-          const d = (await publicClient.readContract({ address: env.VAULT_ADDRESS, abi: VAULT_DEALS_ABI, functionName: 'deals', args: [deal.onChainDealId] })) as readonly unknown[];
+          const d = (await publicClient.readContract({ address: dealVault, abi: VAULT_DEALS_ABI, functionName: 'deals', args: [deal.onChainDealId] })) as readonly unknown[];
           st = Number(d[4]);
         } catch { continue; }
         if (st !== 2 && st !== 3) continue; // not settled: the seller may redeliver the same work
@@ -268,10 +273,10 @@ export async function reconcilePendingConfirmations(env: Env, opts: { fullScan?:
           const onChainDealId: string | undefined =
             deal.onChainDealId ?? (deal.intent ? deriveDealId(deal.intent) : undefined);
           let onChainStatus: number | null = null;
-          if (env.VAULT_ADDRESS && onChainDealId) {
+          if (dealVault && onChainDealId) {
             try {
               const onChain = (await publicClient.readContract({
-                address: env.VAULT_ADDRESS,
+                address: dealVault,
                 abi: VAULT_DEALS_ABI,
                 functionName: 'deals',
                 args: [onChainDealId as `0x${string}`]

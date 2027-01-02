@@ -42,19 +42,43 @@ export type RelayerRequest =
   | { fn: 'permit'; params: { owner:`0x${string}`; spender:`0x${string}`; value:string; deadline:string; v:number; r:`0x${string}`; s:`0x${string}` } }
   | {
       fn: 'fundAndSettle';
-      params: { intent: DealIntent; signature: `0x${string}` };
+      // `vault`: the deal's stored vault (see release).
+      params: { intent: DealIntent; signature: `0x${string}`; vault?: `0x${string}` };
     }
   | {
       fn: 'fund';
-      params: { intent: DealIntent; signature: `0x${string}` };
+      // `vault`: the deal's stored vault (see release).
+      params: { intent: DealIntent; signature: `0x${string}`; vault?: `0x${string}` };
     }
   | {
       fn: 'release';
-      params: { dealId: `0x${string}` }; // on-chain DERIVED dealId, not the KV id
+      params: {
+        dealId: `0x${string}`; // on-chain DERIVED dealId, not the KV id
+        // EscrowVaultGuarded (2027-01-01) only: the buyer's ReleaseApproval
+        // signature, forwarded byte-for-byte as the worker verified it —
+        // release(dealId, buyerSignature) checks it on-chain. REQUIRED
+        // when `vault` is the Guarded vault; must be ABSENT for the old
+        // vaults, whose release(dealId) takes no signature (the relayer
+        // refuses the mismatched combinations, fail closed).
+        buyerSignature?: `0x${string}`;
+        // The vault THIS DEAL was funded on, read from the stored deal
+        // record — never from the release request and never from the
+        // worker's current VAULT_ADDRESS default. The relayer submits to
+        // exactly this address and refuses unknown or cross-chain targets.
+        // Absent => the relayer's configured VAULT_ADDRESS (legacy
+        // callers that predate per-deal vault records).
+        vault?: `0x${string}`;
+      };
     }
   | {
       fn: 'refund';
-      params: { dealId: `0x${string}` }; // on-chain DERIVED dealId, not the KV id
+      params: {
+        dealId: `0x${string}`; // on-chain DERIVED dealId, not the KV id
+        // The deal's stored vault (see release). Refund is
+        // permissionless on every vault, but it still has to reach the
+        // vault the deal actually funded on.
+        vault?: `0x${string}`;
+      };
     }
   | {
       // v2 vault only — the live v1 vault has no such function; the worker

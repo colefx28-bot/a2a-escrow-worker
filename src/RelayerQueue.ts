@@ -98,6 +98,20 @@ const VAULT_ABI = [
     stateMutability: 'nonpayable'
   },
   {
+    // EscrowVaultGuarded only: release additionally requires the buyer's
+    // ReleaseApproval signature on-chain. viem picks the overload by
+    // argument count — buildArgs returns [dealId] for the old vaults and
+    // [dealId, buyerSignature] for the Guarded vault.
+    type: 'function',
+    name: 'release',
+    inputs: [
+      { name: 'dealId', type: 'bytes32' },
+      { name: 'buyerSignature', type: 'bytes' }
+    ],
+    outputs: [],
+    stateMutability: 'nonpayable'
+  },
+  {
     type: 'function',
     name: 'refund',
     inputs: [{ name: 'dealId', type: 'bytes32' }],
@@ -174,10 +188,35 @@ export const V1_SEPOLIA_VAULT = '0xdbe6429d7f436Bded3F1e620c7878afe18fD221f';
 export const V2_SEPOLIA_VAULT = '0xcbd4D168De6eD2B4F65F3B43edc3d11e698F91cb';
 export const V1_MAINNET_VAULT = '0xe088BF7A912D546fc250c74535E5Ee66d19b8F2d';
 export const V2_MAINNET_VAULT = '0x6fd4F9F398A76753F9A4BB3d91Cd1248dda4a1AA';
+// EscrowVaultGuarded on Base Sepolia (deployed 2027-01-01, testnet only):
+// fund/fundAndSettle are operator-only and release requires the buyer's
+// ReleaseApproval signature on-chain. NOT deployed on mainnet.
+export const GUARDED_SEPOLIA_VAULT = '0xe8bF615ebfD714c3D3CA7eef2c2dFD730F26E641';
+
+export const KNOWN_VAULTS: readonly string[] = [
+  V1_SEPOLIA_VAULT,
+  V2_SEPOLIA_VAULT,
+  V1_MAINNET_VAULT,
+  V2_MAINNET_VAULT,
+  GUARDED_SEPOLIA_VAULT
+];
+
+export function isGuardedVault(vaultAddress?: string | null): boolean {
+  return !!vaultAddress && vaultAddress.toLowerCase() === GUARDED_SEPOLIA_VAULT.toLowerCase();
+}
+
+function isSepoliaVault(vaultAddress: string): boolean {
+  const v = vaultAddress.toLowerCase();
+  return (
+    v === V1_SEPOLIA_VAULT.toLowerCase() ||
+    v === V2_SEPOLIA_VAULT.toLowerCase() ||
+    v === GUARDED_SEPOLIA_VAULT.toLowerCase()
+  );
+}
 
 function chainForVault(vaultAddress: Address, env: Env) {
   const v = vaultAddress.toLowerCase();
-  if (v === V1_SEPOLIA_VAULT.toLowerCase() || v === V2_SEPOLIA_VAULT.toLowerCase()) {
+  if (isSepoliaVault(v)) {
     return { chain: baseSepolia, rpcUrls: rpcUrlsForChain(false) };
   }
   // Known mainnet vaults (deployed 2026-12-27) and any other explicit
@@ -298,7 +337,11 @@ export class RelayerQueue implements DurableObject {
       }
       case 'permit': { const q=req.params; return [q.owner,q.spender,BigInt(q.value),BigInt(q.deadline),q.v,q.r,q.s]; }
       case 'release':
-        return [req.params.dealId];
+        // Signed vault: [dealId, buyerSignature] selects the
+        // release(bytes32,bytes) overload; old vaults: [dealId].
+        return req.params.buyerSignature
+          ? [req.params.dealId, req.params.buyerSignature]
+          : [req.params.dealId];
       case 'resolveDispute':
         return [req.params.dealId, req.params.releaseToProvider];
       case 'raiseDisputeWithSig':
@@ -329,6 +372,54 @@ export class RelayerQueue implements DurableObject {
         );
       }
       const req = (await request.json()) as RelayerRequest;
+
+      // --- Per-deal vault routing (EscrowVaultGuarded, 2027-01-01) -----
+      // Funding, release and refund carry the deal's own vault (read by
+      // the HTTP layer from the STORED deal record); a permit names it as
+      // the spender, which must be one of our vaults on this chain too. The submission goes
+      // to that address — never silently to the configured default when
+      // the two differ — and every check below runs BEFORE any RPC or
+      // nonce work, so a routing mistake is a clean refusal, never a
+      // broadcast to the wrong contract:
+      //   - target must be a KNOWN vault (no arbitrary addresses);
+      //   - target's chain must be THIS queue's chain (a Sepolia queue
+      //     never submits to a mainnet vault or vice versa);
+      //   - a signed-vault release MUST carry the buyer signature, and
+      //     a buyer signature must NEVER be sent to an old vault (its
+      //     release takes no signature — the pairing itself is wrong).
+      const targetVault: Address =
+        req.fn === 'permit' ? req.params.spender : (((req.params as any)?.vault as Address | undefined) ?? this.env.VAULT_ADDRESS);
+      {
+        if (!KNOWN_VAULTS.some((a) => a.toLowerCase() === targetVault.toLowerCase())) {
+          return new Response(
+            JSON.stringify({ ok: false, error: 'UNKNOWN_VAULT_ADDRESS', detail: `target vault ${targetVault} is not a known Paylane vault — refusing to submit.` }),
+            { status: 500 }
+          );
+        }
+        const targetChainId = isSepoliaVault(targetVault) ? baseSepolia.id : base.id;
+        if (targetChainId !== this.chainId) {
+          return new Response(
+            JSON.stringify({ ok: false, error: 'VAULT_CHAIN_MISMATCH', detail: `target vault ${targetVault} is on chain ${targetChainId} but this relayer is on chain ${this.chainId} — refusing to submit.` }),
+            { status: 500 }
+          );
+        }
+        if (req.fn === 'release') {
+          const sig = (req.params as any)?.buyerSignature as string | undefined;
+          if (isGuardedVault(targetVault) && !sig) {
+            return new Response(
+              JSON.stringify({ ok: false, error: 'BUYER_SIGNATURE_REQUIRED_FOR_GUARDED_VAULT', detail: 'The Guarded vault release(dealId, buyerSignature) cannot be called without the buyer ReleaseApproval signature.' }),
+              { status: 500 }
+            );
+          }
+          if (!isGuardedVault(targetVault) && sig) {
+            return new Response(
+              JSON.stringify({ ok: false, error: 'BUYER_SIGNATURE_NOT_ACCEPTED_BY_VAULT', detail: `target vault ${targetVault} is not the Guarded vault; its release takes no signature — refusing a misrouted signed release.` }),
+              { status: 500 }
+            );
+          }
+        }
+      }
+
       const args = this.buildArgs(req);
 
       if (this.cachedNonce === null) {
@@ -348,13 +439,13 @@ export class RelayerQueue implements DurableObject {
       // and the worker would mark deals funded/released and record
       // revenue for settlements that never happened. (2026-12-23;
       // chainForVault itself now also fails closed — see above.)
-      const vaultCode = await this.publicClient.getBytecode({ address: this.env.VAULT_ADDRESS });
+      const vaultCode = await this.publicClient.getBytecode({ address: targetVault });
       if (!vaultCode || vaultCode === '0x') {
         return new Response(
           JSON.stringify({
             ok: false,
             error: 'VAULT_HAS_NO_CODE_ON_CONFIGURED_CHAIN',
-            detail: `VAULT_ADDRESS ${this.env.VAULT_ADDRESS} has no contract code on chain ${this.publicClient.chain?.id}. Refusing to submit.`
+            detail: `target vault ${targetVault} has no contract code on chain ${this.publicClient.chain?.id}. Refusing to submit.`
           }),
           { status: 500 }
         );
@@ -386,12 +477,12 @@ export class RelayerQueue implements DurableObject {
       // public RPC, while eth_call works; estimate failure was misread
       // as revert). Fixed limits are generous for these known calls;
       // unused gas is refunded, relayer balance check is on-chain.
-      const GAS_LIMITS: Record<string, bigint> = { permit: 150_000n, fund: 300_000n, fundAndSettle: 300_000n, release: 200_000n, refund: 200_000n };
+      const GAS_LIMITS: Record<string, bigint> = { permit: 150_000n, fund: 600_000n, fundAndSettle: 600_000n, release: 300_000n, refund: 200_000n };
       let gasEstimate = GAS_LIMITS[req.fn] ?? 500_000n;
       try {
         await this.publicClient.call({
           account: this.account.address,
-          to: (req.fn==='permit'?USDC_BY_CHAIN[this.chainId]:this.env.VAULT_ADDRESS) as Address,
+          to: (req.fn==='permit'?USDC_BY_CHAIN[this.chainId]:targetVault) as Address,
           data
         });
       } catch (estErr: any) {
@@ -431,7 +522,7 @@ export class RelayerQueue implements DurableObject {
       const serialized = await this.account.signTransaction({
         chainId: this.chainId,
         nonce,
-        to: (req.fn==='permit'?USDC_BY_CHAIN[this.chainId]:this.env.VAULT_ADDRESS) as Address,
+        to: (req.fn==='permit'?USDC_BY_CHAIN[this.chainId]:targetVault) as Address,
         data,
         gas,
         maxFeePerGas,
@@ -509,7 +600,7 @@ export class RelayerQueue implements DurableObject {
         try {
           await this.publicClient.call({
             account: this.account.address,
-            to: (req.fn==='permit'?USDC_BY_CHAIN[this.chainId]:this.env.VAULT_ADDRESS) as Address,
+            to: (req.fn==='permit'?USDC_BY_CHAIN[this.chainId]:targetVault) as Address,
             data
           });
         } catch (callErr: any) {

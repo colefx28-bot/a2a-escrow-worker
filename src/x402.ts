@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import { jsonBodyLimit, structuredOnError } from './utils/http';
-import { Address, parseAbi, verifyTypedData } from 'viem';
+import { Address, keccak256, parseAbi, verifyTypedData } from 'viem';
 import { DealIntent, RelayerRequest } from './types';
 import {
   DEAL_INTENT_TYPES,
@@ -23,7 +23,7 @@ import { deliverableErrors, schemaProblem } from './utils/schema';
 import { semanticErrors, semanticProblem, SEMANTIC_EXAMPLE } from './utils/semantic';
 import { canonicalHash } from './utils/canonical';
 import { PERMIT_TYPES, permitDomain, permitParts, verifyPermit, buildVerdict, deskDeliverMessage, deskWorkMessage, deskAuthorizeMessage, usdcDomainName, verifyPartyMessage } from './utils/desk';
-import { publicClientForEnv } from './utils/rpc';
+import { envForDeal, publicClientForEnv, publicClientForVault, storedVaultAddress } from './utils/rpc';
 import { checkWork, validateSealedResult } from './verify';
 import { buildReceipt, dealHasReceipt, receiptSignerAddress, signReceipt, verifyReceipt } from './utils/receipt';
 import { getCommittedVolume, getSafetyCaps } from './utils/limits';
@@ -40,6 +40,7 @@ import {
 } from './utils/revenue';
 
 type Bindings = {
+  LEGACY_VAULT_ADDRESS?: string;
   IDEMPOTENCY_DO: DurableObjectNamespace;
   RELAYER_QUEUE: DurableObjectNamespace;
   DEAL_EXPIRY: DurableObjectNamespace;
@@ -174,15 +175,37 @@ const FEE_SINK = '0x44b28353654bf6E94687aD3af17583263c2d6834';
 const CHAIN_SEPOLIA = 84532;
 const CHAIN_MAINNET = 8453;
 
+// EscrowVaultGuarded (Base Sepolia, deployed 2027-01-01, testnet only):
+// the v1 contract plus two rules moved on-chain — fund/fundAndSettle
+// are operator-only, and release(dealId, buyerSignature) verifies the
+// buyer's ReleaseApproval in the contract. NOT on mainnet.
+export const GUARDED_SEPOLIA_VAULT_ADDRESS = '0xe8bF615ebfD714c3D3CA7eef2c2dFD730F26E641';
+
+export function isGuardedVaultAddress(vault?: string | null): boolean {
+  return !!vault && vault.toLowerCase() === GUARDED_SEPOLIA_VAULT_ADDRESS.toLowerCase();
+}
+
 function isV1Vault(env: { VAULT_ADDRESS: Address }): boolean {
   const v = (env.VAULT_ADDRESS ?? '').toLowerCase();
-  return v === V1_VAULT_ADDRESS.toLowerCase() || v === V1_MAINNET_VAULT_ADDRESS.toLowerCase();
+  // The Guarded vault is v1-family for every WORKER-side decision this
+  // helper drives (fee schedule, milestone/split/dispute 501 gates):
+  // it charges the v1 schedule and has no v2 functions. Its release
+  // CALL SHAPE is not decided here — that is isGuardedVaultAddress's
+  // job, at the release paths.
+  return v === V1_VAULT_ADDRESS.toLowerCase() || v === V1_MAINNET_VAULT_ADDRESS.toLowerCase() || isGuardedVaultAddress(v);
+}
+
+export function chainIdForVaultAddress(vault?: string | null): number {
+  const v = (vault ?? '').toLowerCase();
+  return v === V1_VAULT_ADDRESS.toLowerCase() || v === V2_VAULT_ADDRESS.toLowerCase() || isGuardedVaultAddress(v) ? CHAIN_SEPOLIA : CHAIN_MAINNET;
 }
 
 function chainIdForVault(env: { VAULT_ADDRESS: Address }): number {
-  const v = (env.VAULT_ADDRESS ?? '').toLowerCase();
-  return v === V1_VAULT_ADDRESS.toLowerCase() || v === V2_VAULT_ADDRESS.toLowerCase() ? CHAIN_SEPOLIA : CHAIN_MAINNET;
+  return chainIdForVaultAddress(env.VAULT_ADDRESS);
 }
+
+// storedVaultAddress (utils/rpc.ts) is the one place a deal's vault is read.
+export { storedVaultAddress };
 
 // x402 exact-scheme chain follows the configured vault, same rule as the
 // deal path: a known Sepolia vault => base-sepolia / Sepolia USDC, any
@@ -659,7 +682,8 @@ async function requireBuyerReleaseApproval(
   deal: any,
   onChainDealId: string,
   releaseSignature: unknown,
-  milestoneIndex?: number
+  milestoneIndex?: number,
+  vaultAddress?: string
 ): Promise<Response | null> {
   if (typeof releaseSignature !== 'string' || !HEX_SIGNATURE.test(releaseSignature)) {
     return c.json(
@@ -671,7 +695,13 @@ async function requireBuyerReleaseApproval(
       401
     );
   }
-  const domain = escrowDomain(chainIdForVault(c.env), c.env.VAULT_ADDRESS);
+  // The domain is the DEAL's vault (from the stored record), not the
+  // configured default: the EIP-712 domain separator binds the
+  // verifying contract, so an approval signed for one vault can never
+  // verify for another — a signature made for the old vault does NOT
+  // carry over to the Guarded vault; the buyer signs the same KIND of
+  // message, fresh, for the vault the deal actually funded on.
+  const domain = escrowDomain(chainIdForVaultAddress(vaultAddress), (vaultAddress ?? c.env.VAULT_ADDRESS) as Address);
   let valid = false;
   try {
     if (milestoneIndex === undefined) {
@@ -736,7 +766,8 @@ async function requireBuyerSplitReleaseApproval(
       401
     );
   }
-  const domain = escrowDomain(chainIdForVault(c.env), c.env.VAULT_ADDRESS);
+  const splitVault = storedVaultAddress(deal, c.env);
+  const domain = escrowDomain(chainIdForVaultAddress(splitVault), splitVault as Address);
   let valid = false;
   try {
     valid = await verifyTypedData({
@@ -808,39 +839,91 @@ async function usdcAllowance(env: Bindings, owner: string): Promise<bigint|null>
  *  2026-12-28). A revert WITHOUT a txHash is a failed simulation: nothing
  *  was broadcast, so trying again cannot fund twice. Any result with a
  *  txHash is returned as is. */
+/** Reverts no retry can fix (2027-01-01): NOT_OPERATOR means the
+ *  relayer key is not the vault's operator, and DEAL_CAP_EXCEEDED /
+ *  DAILY_CAP_EXCEEDED mean the Guarded vault's on-chain caps refuse
+ *  the amount — none of those change in two seconds, and the caps are
+ *  prechecked before the permit step besides. These return as clear
+ *  refusals on the first attempt; the blind TX_REVERTED retry below
+ *  exists only for the stale-RPC simulation race it documents. */
+function isDefinitiveRevert(error: unknown): boolean {
+  const e = String(error ?? '');
+  return e.includes('NOT_OPERATOR') || e.includes('DEAL_CAP_EXCEEDED') || e.includes('DAILY_CAP_EXCEEDED');
+}
+
 async function submitAfterPermit(env: Bindings, payload: RelayerRequest, permitSent: boolean) {
   let out=await submitToRelayer(env,payload);
-  for(let i=0;permitSent&&i<4&&!out.result.ok&&!out.result.txHash&&String(out.result.error).includes('TX_REVERTED');i++){
+  for(let i=0;permitSent&&i<4&&!out.result.ok&&!out.result.txHash&&String(out.result.error).includes('TX_REVERTED')&&!isDefinitiveRevert(out.result.error);i++){
     await new Promise((r)=>setTimeout(r,2000));
     out=await submitToRelayer(env,payload);
   }
   return out;
 }
+const GUARDED_CAPS_ABI = parseAbi([
+  'function maxDealAmount() view returns (uint256)',
+  'function remainingDailyVolume() view returns (uint256)'
+]);
+
+/** Guarded-vault caps precheck (2027-01-01): the Guarded vault
+ *  enforces maxDealAmount and the rolling daily cap ON-CHAIN. Before
+ *  the permit step of any funding path, read both from the DEAL's
+ *  vault and refuse — sending nothing — when the deal does not fit:
+ *  DEAL_CAP_EXCEEDED (amount over the per-deal cap) or
+ *  DAILY_CAP_EXCEEDED (amount over the room left today). A failed read
+ *  fails closed (GUARDED_CAPS_READ_FAILED): the on-chain check would
+ *  revert the fund anyway, after the permit and gas were spent.
+ *  Non-Guarded vaults have no such functions and skip the read. */
+async function guardedCapsPrecheck(env: Bindings, deal: any): Promise<string | null> {
+  const vault = storedVaultAddress(deal, env);
+  if (!isGuardedVaultAddress(vault)) return null;
+  let maxDeal: bigint;
+  let remaining: bigint;
+  try {
+    const client = publicClientForVault(vault);
+    [maxDeal, remaining] = await Promise.all([
+      client.readContract({ address: vault as Address, abi: GUARDED_CAPS_ABI, functionName: 'maxDealAmount' }) as Promise<bigint>,
+      client.readContract({ address: vault as Address, abi: GUARDED_CAPS_ABI, functionName: 'remainingDailyVolume' }) as Promise<bigint>
+    ]);
+  } catch {
+    return 'GUARDED_CAPS_READ_FAILED';
+  }
+  const amount = BigInt(deal.amountRaw);
+  if (amount > maxDeal) return 'DEAL_CAP_EXCEEDED';
+  if (amount > remaining) return 'DAILY_CAP_EXCEEDED';
+  return null;
+}
+
 async function submitPermit(c:any, deal:any, permit:any): Promise<{ok:boolean,error?:string,txHash?:string}> {
+  // Caps first, before any permit or fund submission (see
+  // guardedCapsPrecheck): a refusal here sends nothing at all.
+  const capsError = await guardedCapsPrecheck(c.env, deal);
+  if (capsError) return { ok: false, error: capsError };
   if(!permit) return {ok:true};
+  // Allowance, signature and spender all concern the DEAL's vault.
+  const env:Bindings=envForDeal(c.env,deal);
   // Already approved (e.g. a retry after funding failed): no permit
   // needed, no gas spent, and an already-used permit is not an error.
-  const allowed=await usdcAllowance(c.env,deal.payer);
+  const allowed=await usdcAllowance(env,deal.payer);
   if(allowed!==null&&allowed>=BigInt(deal.amountRaw)) return {ok:true};
   const parts=permitParts(permit); if(!parts||!permit.deadline) return {ok:false,error:'INVALID_PERMIT'};
-  const nonce=permit.nonce ?? await usdcNonce(c.env, deal.payer);
+  const nonce=permit.nonce ?? await usdcNonce(env, deal.payer);
   if(nonce===null||nonce===undefined) return {ok:false,error:'PERMIT_NONCE_UNAVAILABLE'};
-  const xc=x402Chain(c.env);
-  const valid=await verifyPermit({chainId:xc.chainId,usdc:xc.usdc,owner:deal.payer,spender:String(c.env.VAULT_ADDRESS),value:deal.amountRaw,nonce:String(nonce),permit});
+  const xc=x402Chain(env);
+  const valid=await verifyPermit({chainId:xc.chainId,usdc:xc.usdc,owner:deal.payer,spender:String(env.VAULT_ADDRESS),value:deal.amountRaw,nonce:String(nonce),permit});
   if(!valid) return {ok:false,error:'PERMIT_SIGNATURE_INVALID'};
   // Gas-drain guard (2026-12-28): a valid permit from an empty wallet
   // still costs the relayer a permit() tx that then cannot fund.
   // Check the buyer's balance BEFORE submitting anything; fail closed
   // when the balance cannot be read.
-  const balance=await usdcBalance(c.env, deal.payer);
+  const balance=await usdcBalance(env, deal.payer);
   if(balance===null) return {ok:false,error:'PERMIT_BALANCE_UNAVAILABLE'};
   if(BigInt(balance)<BigInt(deal.amountRaw)) return {ok:false,error:'INSUFFICIENT_USDC_BALANCE'};
-  const {result}=await submitToRelayer(c.env,{fn:'permit',params:{owner:deal.payer,spender:String(c.env.VAULT_ADDRESS).toLowerCase() as any,value:deal.amountRaw,deadline:String(permit.deadline),...parts}});
+  const {result}=await submitToRelayer(env,{fn:'permit',params:{owner:deal.payer,spender:String(env.VAULT_ADDRESS).toLowerCase() as any,value:deal.amountRaw,deadline:String(permit.deadline),...parts}});
   // Permit front-run: revert is success ONLY if allowance is proven
   // on-chain (2026-12-28 live test: RPC estimate failure was misread
   // as revert, allowance was 0, fund reverted). Otherwise fail here.
   if(!result.ok && String(result.error).includes('TX_REVERTED')){
-    const allowance=await usdcAllowance(c.env,deal.payer);
+    const allowance=await usdcAllowance(env,deal.payer);
     if(allowance!==null && allowance>=BigInt(deal.amountRaw)) return {ok:true,txHash:result.txHash};
     return {ok:false,error:'PERMIT_REVERTED_NO_ALLOWANCE',txHash:result.txHash};
   }
@@ -1324,6 +1407,14 @@ app.post('/deals', async (c) => {
     expectedSchema,
     mode,
     rulesHash,
+    // The vault this deal will fund on (2027-01-01): stamped from the
+    // configuration AT CREATION and never rewritten from a later
+    // default. Signature domains, release/refund routing and the
+    // relayer target all read the vault from the record
+    // (storedVaultAddress), so flipping VAULT_ADDRESS while the deal
+    // is open cannot reroute it to a vault its signatures were not
+    // made for.
+    vaultAddress: c.env.VAULT_ADDRESS,
     ...(sourcesPath !== undefined ? { sourcesPath } : {}),
     ...(verifyRequired === true ? { verifyRequired: true, verifyStatus: 'pending' } : {}),
     ...(requestedMode !== undefined ? { modeRequested: requestedMode } : {}),
@@ -1586,11 +1677,16 @@ app.post('/v2/x402/settle', async (c) => {
   // poison the books with records labeled 8453 for Sepolia settlements.
   // It is deliberately ignored now.
   const chainId = chainIdForVault(c.env);
+  // The intent's EIP-712 domain names the vault the DEAL was created
+  // for (stored on the record), not whatever vault is configured
+  // today: the buyer signed for that vault at creation, and a
+  // signature made for one vault never verifies for another.
+  const settleVault = storedVaultAddress(deal, c.env);
   let sigValid = false;
   try {
     sigValid = await verifyTypedData({
       address: typedIntent.buyer,
-      domain: escrowDomain(chainId, c.env.VAULT_ADDRESS),
+      domain: escrowDomain(chainIdForVaultAddress(settleVault), settleVault as Address),
       types: DEAL_INTENT_TYPES,
       primaryType: 'DealIntent',
       message: intentMessage(typedIntent),
@@ -1606,6 +1702,9 @@ app.post('/v2/x402/settle', async (c) => {
   const onChainDealId = deriveDealId(typedIntent);
   deal.intent = typedIntent;
   deal.onChainDealId = onChainDealId;
+  // Stamp the vault at funding too (records created before stamping
+  // get their vault fixed by the funding that actually happened).
+  if (!deal.vaultAddress) deal.vaultAddress = settleVault;
   // Surface the signed delivery window on the deal record itself (it
   // was previously only implicit inside deal.intent): refundOpensAt on
   // the vault is fundedAt + max(this window, 1h), and support/debugging
@@ -1677,7 +1776,7 @@ app.post('/v2/x402/settle', async (c) => {
     }
     const { result } = await submitAfterPermit(c.env, {
       fn: 'fundAndSettle',
-      params: { intent: typedIntent, signature: signature as `0x${string}` }
+      params: { intent: typedIntent, signature: signature as `0x${string}`, vault: settleVault as Address }
     }, !!permit.txHash);
 
     if (!result.ok) {
@@ -1759,7 +1858,7 @@ app.post('/v2/x402/settle', async (c) => {
   }
   const { result } = await submitAfterPermit(c.env, {
     fn: 'fund',
-    params: { intent: typedIntent, signature: signature as `0x${string}` }
+    params: { intent: typedIntent, signature: signature as `0x${string}`, vault: settleVault as Address }
   }, !!permit.txHash);
   if (!result.ok) {
     if (result.error === 'CONFIRMATION_TIMEOUT_PENDING_UNKNOWN') {
@@ -1791,6 +1890,10 @@ app.post('/v2/x402/settle', async (c) => {
   return c.json({ x402Status: 'FUNDED_PENDING_RELEASE', dealId, onChainDealId, txHash: result.txHash, expiresAt });
 });
 
+/** How long an unconfirmed release is left alone before a retry may submit
+ *  again. The vault pays a deal once, so a repeat can cost gas, not money. */
+const RELEASE_RESUBMIT_AFTER_SECONDS = 120;
+
 // ---------------------------------------------------------------------------
 // POST /deals/:id/release — release a funded held deal. Requires BOTH a
 // schema-valid deliverable AND the buyer's ReleaseApproval signature
@@ -1808,7 +1911,7 @@ app.post('/deals/:id/release', async (c) => {
   const rulesErr = rulesLockedGuard(c, body);
   if (rulesErr) return rulesErr;
 
-  const deal = await loadDeal(c.env, dealId);
+  let deal = await loadDeal(c.env, dealId);
   if (!deal) return c.json({ error: 'UNKNOWN_DEAL' }, 404);
   if (deal.mode !== 'held') return c.json({ error: 'NOT_A_HELD_DEAL' }, 400);
   if (deal.status !== 'funded') {
@@ -1827,58 +1930,250 @@ app.post('/deals/:id/release', async (c) => {
     );
   }
 
-  const authErr = await requireBuyerReleaseApproval(c, deal, onChainDealId, releaseSignature);
+  // Vault routing (2027-01-01): everything below — the signature
+  // domain, the relayer target, the release call shape — follows the
+  // vault stored on THIS deal, never the request and never the
+  // worker's current default.
+  const dealVault = storedVaultAddress(deal, c.env);
+  const signedVaultDeal = isGuardedVaultAddress(dealVault);
+
+  const authErr = await requireBuyerReleaseApproval(c, deal, onChainDealId, releaseSignature, undefined, dealVault);
   if (authErr) return authErr;
 
-  // Verify gate (DRAFT): a gated deal additionally requires a passing
-  // bound Verify result for THIS deal, THESE rules, THIS work, still
-  // inside its attestation lifetime. Non-gated deals skip this block
-  // entirely — behavior unchanged.
-  if (deal.verifyRequired) {
-    const gate = await enforcePresentedVerifyResult(c, deal, deliverablePayload, verifyResult);
-    if (!gate.ok) return c.json({ error: gate.error, detail: gate.detail }, gate.status as any);
-    deal.verifyStatus = 'passed';
-    deal.verifyResultHash = gate.resultHash;
+  // --- One release at a time per deal --------------------------------
+  // Two overlapping requests used to let the slower one write its stale
+  // copy of the deal over a finished release. The record is re-read once
+  // the lock is held. A finished release keeps the lock COMPLETED, so a
+  // late request reading an old KV copy is turned away as well.
+  const lock = await settleLockCall(c.env, dealId, 'reserve', undefined, 'release');
+  if (lock.body?.status !== 'RESERVED') {
+    const existing = lock.body?.existing;
+    return existing?.status === 'COMPLETED'
+      ? c.json({ error: 'RELEASE_ALREADY_COMPLETED', txHash: existing.receipt?.txHash }, 409)
+      : c.json({ error: 'RELEASE_IN_PROGRESS', detail: 'Another release request for this deal is running. Nothing was submitted by this one.' }, 409);
   }
+  let released = false;
+  try {
+    deal = (await loadDeal(c.env, dealId)) ?? deal;
+    if (deal.status !== 'funded') {
+      return c.json({ error: 'DEAL_NOT_IN_FUNDED_STATE', currentStatus: deal.status }, 409);
+    }
 
-  const schemaErrs = deliverableErrors(deal.expectedSchema, deliverablePayload);
-  if (schemaErrs) {
-    return c.json({ error: 'DELIVERABLE_SCHEMA_MISMATCH', errors: schemaErrs }, 422);
+    // --- Retrying an earlier attempt ---------------------------------
+    // Every attempt is recorded BEFORE it is submitted. A retry settles
+    // what happened to it from the chain:
+    //   - paid (receipt, or the vault says SETTLED): finish the record,
+    //     submit nothing;
+    //   - refunded: say so;
+    //   - reverted, or never broadcast: submit again;
+    //   - no receipt and the vault still HOLDS the deal: wait out
+    //     RELEASE_RESUBMIT_AFTER_SECONDS, then submit again. A dropped
+    //     transaction never gets a receipt, so waiting for one forever
+    //     left the provider unpaid until the refund opened. If both
+    //     transactions land, the vault rejects the second (NOT_HELD).
+    const now = Math.floor(Date.now() / 1000);
+    const signatureHash = keccak256(releaseSignature as `0x${string}`);
+    const dealEnv = envForDeal(c.env, deal);
+    const prior = deal.releaseAttempt as
+      | { at?: number; vault?: string; signatureHash?: string; txHash?: string; deliverableHash?: string }
+      | undefined;
+    // Set once the deal is known to be paid. txHash stays undefined when
+    // only the vault proves it: an unconfirmed hash is never reported.
+    let paid: { txHash?: string; deliverableHash?: string } | null = null;
+    // The earlier attempt, while it could still land (not proven reverted).
+    let unresolved = prior;
+    const alreadyRefunded = async () => {
+      deal.status = 'refunded';
+      deal.healedFromChainAt = now;
+      delete deal.releaseAttempt;
+      await saveDeal(c.env, deal);
+      return c.json({ error: 'DEAL_ALREADY_REFUNDED', detail: 'The vault already refunded this deal to the buyer. Nothing was released.' }, 409);
+    };
+
+    if (prior) {
+      const waited = now - (prior.at ?? 0);
+      const outstanding = !!prior.txHash && waited < RELEASE_RESUBMIT_AFTER_SECONDS;
+      // While a submission is outstanding, only the signature it carried
+      // is accepted. Afterwards any valid buyer approval will do (some
+      // wallets cannot reproduce the same signature).
+      if (outstanding && prior.signatureHash && prior.signatureHash !== signatureHash) {
+        return c.json(
+          {
+            error: 'RELEASE_SIGNATURE_CHANGED',
+            retryAfterSeconds: RELEASE_RESUBMIT_AFTER_SECONDS - waited,
+            detail: 'A release for this deal was just submitted with a different buyer signature and is not confirmed yet. Retry with the SAME signature, or wait.'
+          },
+          409
+        );
+      }
+      let receipt: any = null;
+      if (prior.txHash) {
+        try {
+          receipt = await publicClientForEnv(dealEnv).getTransactionReceipt({ hash: prior.txHash as `0x${string}` });
+        } catch {
+          receipt = null; // not found / unreadable: proves nothing
+        }
+      }
+      if (receipt?.status === 'reverted') unresolved = undefined;
+      if (receipt?.status === 'success') {
+        paid = { txHash: prior.txHash, deliverableHash: prior.deliverableHash };
+      } else if (receipt?.status !== 'reverted') {
+        const onChain = await vaultDealStatus(dealEnv, onChainDealId);
+        if (onChain === 2) paid = { deliverableHash: prior.deliverableHash };
+        else if (onChain === 3) return await alreadyRefunded();
+        else if (prior.txHash && (onChain !== 1 || outstanding)) {
+          return c.json(
+            {
+              error: 'RELEASE_CONFIRMATION_PENDING',
+              txHash: prior.txHash,
+              retryAfterSeconds: Math.max(RELEASE_RESUBMIT_AFTER_SECONDS - waited, 15),
+              detail:
+                'A release transaction for this deal was submitted but is not confirmed yet. Nothing was resubmitted. Retry shortly: once it confirms the record is finished, and if the vault still holds the deal after the wait the release is submitted again.'
+            },
+            409
+          );
+        }
+      }
+    }
+
+    if (!paid) {
+      // Verify gate (DRAFT): a gated deal additionally requires a passing
+      // bound Verify result for THIS deal, THESE rules, THIS work, still
+      // inside its attestation lifetime. Non-gated deals skip this block
+      // entirely — behavior unchanged.
+      if (deal.verifyRequired) {
+        const gate = await enforcePresentedVerifyResult(c, deal, deliverablePayload, verifyResult);
+        if (!gate.ok) return c.json({ error: gate.error, detail: gate.detail }, gate.status as any);
+        deal.verifyStatus = 'passed';
+        deal.verifyResultHash = gate.resultHash;
+      }
+
+      const schemaErrs = deliverableErrors(deal.expectedSchema, deliverablePayload);
+      if (schemaErrs) {
+        return c.json({ error: 'DELIVERABLE_SCHEMA_MISMATCH', errors: schemaErrs }, 422);
+      }
+
+      // Record the attempt BEFORE submitting: if it cannot be saved,
+      // nothing is submitted.
+      const deliverableHash = canonicalHash(deliverablePayload ?? null);
+      // An earlier release may still land, and it paid for THAT work. Two
+      // live attempts for different work would leave no way to tell which
+      // one the payment was for, so the work is fixed until then.
+      if (unresolved?.deliverableHash && unresolved.deliverableHash !== deliverableHash) {
+        return c.json(
+          {
+            error: 'RELEASE_WORK_CHANGED',
+            txHash: unresolved.txHash,
+            detail: 'An earlier release of this deal was submitted for different work and could still confirm. Nothing was submitted. Retry with the SAME deliverable.'
+          },
+          409
+        );
+      }
+      deal.releaseAttempt = { at: now, vault: dealVault, signatureHash, deliverableHash };
+      try {
+        await saveDeal(c.env, deal);
+      } catch {
+        return c.json(
+          { error: 'DEAL_STORAGE_FAILED', detail: 'The release attempt could not be recorded; nothing was submitted. Retry the release.' },
+          503
+        );
+      }
+
+      // The signature forwarded on-chain is the SAME releaseSignature
+      // string that requireBuyerReleaseApproval just verified for this
+      // deal and this vault — passed through, never re-signed, never
+      // re-derived. Old vaults get their original release(dealId) call,
+      // untouched; the Guarded vault gets release(dealId, signature).
+      const { result } = await submitToRelayer(c.env, {
+        fn: 'release',
+        params: signedVaultDeal
+          ? { dealId: onChainDealId as `0x${string}`, buyerSignature: releaseSignature as `0x${string}`, vault: dealVault as `0x${string}` }
+          : { dealId: onChainDealId as `0x${string}`, vault: dealVault as `0x${string}` }
+      });
+      if (result.ok) {
+        paid = { txHash: result.txHash, deliverableHash };
+      } else {
+        const error = String(result.error ?? '');
+        // A rejected or reverted transaction also carries a hash. It is
+        // NOT pending: waiting for its receipt would wait forever.
+        const definitive = error.startsWith('TX_REJECTED') || error.startsWith('TX_REVERTED_ON_CHAIN');
+        if (error.includes('CONFIRMATION_TIMEOUT_PENDING_UNKNOWN') || (result.txHash && !definitive)) {
+          if (result.txHash) deal.releaseAttempt.txHash = result.txHash;
+          await saveDeal(c.env, deal).catch(() => {});
+          return c.json(
+            {
+              status: 'RELEASE_PENDING_CONFIRMATION',
+              dealId,
+              onChainDealId,
+              txHash: result.txHash,
+              retryAfterSeconds: RELEASE_RESUBMIT_AFTER_SECONDS,
+              detail:
+                'The release was submitted but its confirmation is outstanding. Retry the release: a confirmed transaction finishes the record without resubmitting, and a dropped one is submitted again.'
+            },
+            202
+          );
+        }
+        // Refused. An earlier submission may be the reason (NOT_HELD), so
+        // ask the vault before reporting a failure.
+        const onChain = await vaultDealStatus(dealEnv, onChainDealId);
+        if (onChain === 2) paid = { deliverableHash: prior?.deliverableHash ?? deliverableHash };
+        else if (onChain === 3) return await alreadyRefunded();
+        else {
+          // Unreadable vault: keep the attempt, so the next retry asks.
+          // Otherwise this one was not sent; an earlier one that could
+          // still land stays on record.
+          if (onChain !== null) {
+            if (unresolved) deal.releaseAttempt = unresolved;
+            else delete deal.releaseAttempt;
+            await saveDeal(c.env, deal).catch(() => {});
+          }
+          return c.json({ error: 'ON_CHAIN_REVERT', details: publicRelayerError(result.error) }, 500);
+        }
+      }
+    }
+
+    if (!paid.txHash) {
+      // Proven by the vault alone. If the request that did pay has already
+      // finished the record (the lock expires after 10 minutes), keep its hash.
+      const latest = await loadDeal(c.env, dealId).catch(() => null);
+      if (latest?.status === 'released') {
+        paid = { txHash: latest.releaseTxHash, deliverableHash: latest.deliverableHash ?? paid.deliverableHash };
+      }
+    }
+    delete deal.releaseAttempt;
+    deal.status = 'released';
+    deal.releaseTxHash = paid.txHash;
+    deal.deliverableHash = paid.deliverableHash ?? canonicalHash(deliverablePayload ?? null);
+    deal.validatedAt = Math.floor(Date.now() / 1000);
+    await saveDeal(c.env, deal);
+    released = true;
+    await settleLockCall(c.env, dealId, 'finalize', { txHash: paid.txHash }, 'release').catch(() => {});
+    // Held fee (200/150 schedule, tier on the deal total) is taken at release, not at fund time.
+    const revenue = await recordRevenue(c.env, {
+      dealId,
+      amountRaw: deal.amountRaw,
+      mode: 'held',
+      taskType: deal.taskType,
+      payer: deal.payer,
+      payee: deal.payee,
+      referrer: deal.referrer ?? null,
+      chainId: chainIdForRevenue(c.env),
+      txHash: paid.txHash
+    });
+    return c.json({
+      status: 'RELEASED',
+      dealId,
+      onChainDealId,
+      txHash: paid.txHash,
+      fee: { feeRaw: revenue.feeRaw, feeSinkShare: revenue.feeSinkShare, referrerShare: revenue.referrerShare, bpsCharged: revenue.bpsCharged }
+    });
+  } finally {
+    // Safe to unlock after a crash too: the recorded attempt makes the
+    // next request ask the vault first.
+    if (!released) await settleLockCall(c.env, dealId, 'release', undefined, 'release').catch(() => {});
   }
-
-  const { result } = await submitToRelayer(c.env, {
-    fn: 'release',
-    params: { dealId: onChainDealId as `0x${string}` }
-  });
-  if (!result.ok) {
-    return c.json({ error: 'ON_CHAIN_REVERT', details: publicRelayerError(result.error) }, 500);
-  }
-
-  deal.status = 'released';
-  deal.releaseTxHash = result.txHash;
-  deal.deliverableHash = canonicalHash(deliverablePayload ?? null);
-  deal.validatedAt = Math.floor(Date.now() / 1000);
-  await saveDeal(c.env, deal);
-  // Held fee (200/150 schedule, tier on the deal total) is taken at release, not at fund time.
-  const revenue = await recordRevenue(c.env, {
-    dealId,
-    amountRaw: deal.amountRaw,
-    mode: 'held',
-    taskType: deal.taskType,
-    payer: deal.payer,
-    payee: deal.payee,
-    referrer: deal.referrer ?? null,
-    chainId: chainIdForRevenue(c.env),
-    txHash: result.txHash
-  });
-  return c.json({
-    status: 'RELEASED',
-    dealId,
-    onChainDealId,
-    txHash: result.txHash,
-    fee: { feeRaw: revenue.feeRaw, feeSinkShare: revenue.feeSinkShare, referrerShare: revenue.referrerShare, bpsCharged: revenue.bpsCharged }
-  });
 });
+
 
 // ---------------------------------------------------------------------------
 // Milestone / split release — v2 vault only. The live v1 vault has no
@@ -1933,7 +2228,7 @@ app.post('/deals/:id/release-milestone', async (c) => {
   if (!onChainDealId) return c.json({ error: 'ONCHAIN_DEAL_ID_UNKNOWN' }, 409);
 
   // Per-milestone buyer approval (H1): the signature covers THIS index.
-  const authErr = await requireBuyerReleaseApproval(c, deal, onChainDealId, releaseSignature, milestoneIndex);
+  const authErr = await requireBuyerReleaseApproval(c, deal, onChainDealId, releaseSignature, milestoneIndex, storedVaultAddress(deal, c.env));
   if (authErr) return authErr;
 
   const schemaErrs = deliverableErrors(deal.expectedSchema, deliverablePayload);
@@ -2648,7 +2943,7 @@ app.post('/deals/:id/refund', async (c) => {
     // 409 instead of an on-chain revert.
     const { result } = await submitToRelayer(c.env, {
       fn: 'refund',
-      params: { dealId: disputedOnChainId as `0x${string}` }
+      params: { dealId: disputedOnChainId as `0x${string}`, vault: storedVaultAddress(deal, c.env) as `0x${string}` }
     });
     if (!result.ok) {
       return c.json({ error: 'ON_CHAIN_REVERT', details: publicRelayerError(result.error) }, 500);
@@ -2692,7 +2987,7 @@ app.post('/deals/:id/refund', async (c) => {
 
   const { result } = await submitToRelayer(c.env, {
     fn: 'refund',
-    params: { dealId: onChainDealId as `0x${string}` }
+    params: { dealId: onChainDealId as `0x${string}`, vault: storedVaultAddress(deal, c.env) as `0x${string}` }
   });
   if (!result.ok) {
     // Delivery window (2026-12-24, it44 fix 2; formula corrected
@@ -3111,7 +3406,7 @@ async function checkDeskIntent(c:any, deal:any, intent:any, signature:any){
   if(typed.mode!==(deal.mode==='held'?1:0)) return {error:'INTENT_MODE_MISMATCH',status:422};
   if(typed.deliveryWindow!==expectedDeliveryWindow(deal)) return {error:'DELIVERY_WINDOW_MISMATCH',status:422};
   if(BigInt(typed.expiry)<=BigInt(Math.floor(Date.now()/1000))) return {error:'INTENT_EXPIRED',status:422};
-  let ok=false; try{ ok=await verifyTypedData({address:typed.buyer,domain:escrowDomain(chainIdForVault(c.env),c.env.VAULT_ADDRESS),types:DEAL_INTENT_TYPES,primaryType:'DealIntent',message:intentMessage(typed),signature:signature as `0x${string}`}); }catch{}
+  let ok=false; const deskVault=storedVaultAddress(deal,c.env); try{ ok=await verifyTypedData({address:typed.buyer,domain:escrowDomain(chainIdForVaultAddress(deskVault),deskVault as Address),types:DEAL_INTENT_TYPES,primaryType:'DealIntent',message:intentMessage(typed),signature:signature as `0x${string}`}); }catch{}
   if(!ok) return {error:'SIGNATURE_VERIFICATION_FAILED',status:422};
   return {typed};
 }
@@ -3147,6 +3442,12 @@ function hasDeskConsent(deal:any): boolean {
 app.post('/deals/:id/desk/fund', async(c)=>{
   const gate=await deskGate(c); if(gate) return gate;
   const deal=await loadDeal(c.env,c.req.param('id')); if(!deal) return c.json({error:'UNKNOWN_DEAL'},404);
+  // The desk refuses Guarded-vault deals outright (2027-01-01): a
+  // Guarded release needs the buyer's own ReleaseApproval signature,
+  // which the desk never holds, so funding one through the desk would
+  // strand it until refund. Refused before any intent check, lock,
+  // permit or submission.
+  if(isGuardedVaultAddress(storedVaultAddress(deal,c.env))) return c.json({error:'DESK_UNSUPPORTED_ON_GUARDED_VAULT',detail:'This deal settles on EscrowVaultGuarded, whose release requires the buyer\u2019s own signature. The desk cannot release it; use the standard buyer-signed release flow for this deal.'},409);
   if(deal.mode!=='held') return c.json({error:'DESK_FUND_HELD_ONLY_USE_AUTHORIZE_FOR_INSTANT'},400);
   if(deal.status!=='created') return c.json({error:'DEAL_NOT_CREATED',currentStatus:deal.status},409);
   const body=await c.req.json().catch(()=>({}));
@@ -3169,7 +3470,7 @@ app.post('/deals/:id/desk/fund', async(c)=>{
     await settleLockCall(c.env,deal.dealId,'release'); await volumeCall(c.env,'volume-release',{id:deal.dealId});
     return c.json({error:'DEAL_STORAGE_FAILED',detail:'Deal could not be recorded; nothing was funded. Retry.'},503);
   }
-  const {result}=await submitAfterPermit(c.env,{fn:'fund',params:{intent:chk.typed,signature:body.signature}},!!permit.txHash);
+  const {result}=await submitAfterPermit(c.env,{fn:'fund',params:{intent:chk.typed,signature:body.signature,vault:storedVaultAddress(deal,c.env) as Address}},!!permit.txHash);
   if(!result.ok){
     if(result.error==='CONFIRMATION_TIMEOUT_PENDING_UNKNOWN'){
       // D3a: submit happened, confirmation unknown. Finalize lock +
@@ -3193,6 +3494,9 @@ app.post('/deals/:id/desk/fund', async(c)=>{
 app.post('/deals/:id/desk/authorize', async(c)=>{
   const gate=await deskGate(c); if(gate) return gate;
   const deal=await loadDeal(c.env,c.req.param('id')); if(!deal) return c.json({error:'UNKNOWN_DEAL'},404);
+  // Same Guarded refusal as desk/fund: the desk never holds the
+  // buyer's ReleaseApproval signature a Guarded release requires.
+  if(isGuardedVaultAddress(storedVaultAddress(deal,c.env))) return c.json({error:'DESK_UNSUPPORTED_ON_GUARDED_VAULT',detail:'This deal settles on EscrowVaultGuarded, whose release requires the buyer\u2019s own signature. The desk cannot release it; use the standard buyer-signed release flow for this deal.'},409);
   if(deal.mode!=='instant') return c.json({error:'DESK_AUTHORIZE_INSTANT_ONLY_USE_FUND_FOR_HELD'},400);
   if(deal.status!=='created') return c.json({error:'DEAL_NOT_CREATED',currentStatus:deal.status},409);
   const body=await c.req.json().catch(()=>({}));
@@ -3222,6 +3526,18 @@ app.post('/deals/:id/desk/deliver', async(c)=>{
     return c.json({error:'DEAL_NOT_DELIVERABLE',currentStatus:deal.status},409);
   if(!hasDeskConsent(deal))
     return c.json({error:'DESK_CONSENT_REQUIRED',detail:'No buyer desk authorization on record for this deal/schema. Deals funded outside the desk release only with the buyer ReleaseApproval (POST /deals/:id/release).'},403);
+  // Signed vault (2027-01-01): a desk release is authorized by the
+  // buyer's desk consent, NOT by a buyer ReleaseApproval signature —
+  // and the Guarded vault's release REQUIRES the buyer's signature
+  // on-chain. There is no desk signature to forward, so a held deal
+  // on the Guarded vault can never be desk-released. Refuse here —
+  // before the delivery lock, before any work is stored, before any
+  // submission: the explicit early error is the behavior, not a
+  // failed on-chain call after the fact. (Instant desk deals settle
+  // through fundAndSettle, which the operator submits — unaffected.
+  // The desk stays DESK_DISABLED in production regardless.)
+  if(deal.mode==='held' && isGuardedVaultAddress(storedVaultAddress(deal,c.env)))
+    return c.json({error:'DESK_RELEASE_UNSUPPORTED_ON_GUARDED_VAULT',detail:'This deal funded on EscrowVaultGuarded, whose release requires the buyer ReleaseApproval signature on-chain. Desk delivery carries no buyer signature, so the desk cannot release it — nothing was stored and nothing was submitted. The buyer releases via POST /deals/:id/release; after the delivery window anyone can refund.'},409);
   // E2/E3: one delivery at a time, locked before anything is saved.
   // KV can serve a stale "funded" for ~60s after payment and a second
   // delivery can arrive mid-payment; without this either one could
@@ -3243,7 +3559,7 @@ app.post('/deals/:id/desk/deliver', async(c)=>{
   // the delivery, fail closed: the paid-for work cannot be replaced
   // while a payment is unaccounted for.
   if(deal.paymentAttempt && deal.onChainDealId){
-    const chainStatus=await vaultDealStatus(c.env,deal.onChainDealId);
+    const chainStatus=await vaultDealStatus(envForDeal(c.env,deal),deal.onChainDealId);
     if(chainStatus===2||chainStatus===3){
       deal.status=chainStatus===2?'released':'refunded';
       deal.healedFromChainAt=Math.floor(Date.now()/1000);
@@ -3357,7 +3673,7 @@ app.post('/deals/:id/desk/deliver', async(c)=>{
       return c.json({error:'DEAL_STORAGE_FAILED',detail:'The payment attempt could not be recorded; nothing was submitted. Retry delivery.'},503);
     }
     let result:RelayerResult|undefined; let submitError:any=null;
-    try{ ({result}=await submitToRelayer(c.env,{fn:'release',params:{dealId:deal.onChainDealId}})); }
+    try{ ({result}=await submitToRelayer(c.env,{fn:'release',params:{dealId:deal.onChainDealId,vault:storedVaultAddress(deal,c.env) as `0x${string}`}})); }
     catch(e){ submitError=e; }
     if(submitError || !result){
       // The submit call itself broke — a connection lost after
@@ -3429,7 +3745,7 @@ app.post('/deals/:id/desk/deliver', async(c)=>{
       return c.json({error:'DEAL_STORAGE_FAILED',detail:'The payment attempt could not be recorded; nothing was submitted. Retry delivery.'},503);
     }
     let result:RelayerResult|undefined; let submitError:any=null;
-    try{ ({result}=await submitAfterPermit(c.env,{fn:'fundAndSettle',params:{intent:auth.intent,signature:auth.signature}},!!permit.txHash)); }
+    try{ ({result}=await submitAfterPermit(c.env,{fn:'fundAndSettle',params:{intent:auth.intent,signature:auth.signature,vault:storedVaultAddress(deal,c.env) as Address}},!!permit.txHash)); }
     catch(e){ submitError=e; }
     if(submitError || !result){
       deal.paymentAmbiguousAt=Math.floor(Date.now()/1000);

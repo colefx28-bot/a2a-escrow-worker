@@ -1,8 +1,8 @@
 import { parseAbi, Address } from 'viem';
 import { RelayerRequest } from './types';
 import { deriveDealId, dealRecordTtlSeconds } from './utils/dealIntent';
-import { publicClientForEnv, type RpcEnv } from './utils/rpc';
-import { recordZeroFeeRefund } from './utils/revenue';
+import { envForDeal, publicClientForEnv, storedVaultAddress, type RpcEnv } from './utils/rpc';
+import { recordRevenue, recordZeroFeeRefund } from './utils/revenue';
 
 interface Env extends RpcEnv {
   DEALS_KV: KVNamespace;
@@ -19,7 +19,7 @@ export async function handleCronSweep(env: Env): Promise<void> {
   // Read client built per-run from env: Sepolia by default, mainnet only
   // via a non-Sepolia VAULT_ADDRESS or an explicit BASE_RPC_URL
   // (see utils/rpc.ts). The old code hardcoded Base mainnet here.
-  const publicClient = publicClientForEnv(env);
+  const defaultClient = publicClientForEnv(env);
   let cursor: string | undefined = undefined;
   const now = Math.floor(Date.now() / 1000);
   const relayerId = env.RELAYER_QUEUE.idFromName('primary');
@@ -67,8 +67,13 @@ export async function handleCronSweep(env: Env): Promise<void> {
             continue;
           }
           try {
+            // Read and refund on the vault THIS deal funded on. Using the
+            // configured default stranded every open deal when it changed.
+            const dealVault = storedVaultAddress(deal, env) as Address;
+            const dealEnv = envForDeal(env, deal);
+            const publicClient = dealEnv === env ? defaultClient : publicClientForEnv(dealEnv);
             const onChainDeal = (await publicClient.readContract({
-              address: env.VAULT_ADDRESS,
+              address: dealVault,
               abi: VAULT_ABI,
               functionName: 'deals',
               args: [onChainDealId as `0x${string}`]
@@ -91,6 +96,25 @@ export async function handleCronSweep(env: Env): Promise<void> {
               // being swept forever (security review 2026-12-27).
               deal.status = onChainDeal[4] === 2 ? 'released' : 'refunded';
               deal.healedFromChainAt = now;
+              // A release submitted here that nobody retried: it did pay,
+              // so book its fee (idempotent per deal) before the attempt
+              // is dropped.
+              if (deal.releaseAttempt) {
+                if (onChainDeal[4] === 2) {
+                  deal.deliverableHash = deal.releaseAttempt.deliverableHash;
+                  await recordRevenue(env, {
+                    dealId: deal.dealId,
+                    amountRaw: String(deal.amountRaw),
+                    mode: 'held',
+                    taskType: deal.taskType,
+                    payer: deal.payer,
+                    payee: deal.payee,
+                    referrer: deal.referrer ?? null,
+                    txHash: deal.releaseAttempt.txHash
+                  });
+                }
+                delete deal.releaseAttempt;
+              }
               await env.DEALS_KV.put(key.name, JSON.stringify(deal), {
                 expirationTtl: dealRecordTtlSeconds(deal)
               });
@@ -105,7 +129,7 @@ export async function handleCronSweep(env: Env): Promise<void> {
               // refund every run (every ~2 minutes) for the whole
               // window. Skip quietly until the window opens.
               const opensAt = (await publicClient.readContract({
-                address: env.VAULT_ADDRESS,
+                address: dealVault,
                 abi: VAULT_ABI,
                 functionName: 'refundOpensAt',
                 args: [onChainDealId as `0x${string}`]
@@ -116,7 +140,7 @@ export async function handleCronSweep(env: Env): Promise<void> {
 
               const payload: RelayerRequest = {
                 fn: 'refund',
-                params: { dealId: onChainDealId as `0x${string}` }
+                params: { dealId: onChainDealId as `0x${string}`, vault: dealVault }
               };
 
               const res = await relayer.fetch('https://relayer.internal/submit', {

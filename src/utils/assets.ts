@@ -53,8 +53,10 @@ export interface ChainConfig {
   network: string;
   name: string;
   assets: AssetConfig[];
-  /** Deployed vault addresses on this chain, by version. */
-  vaults: { v1?: `0x${string}`; v2?: `0x${string}` };
+  /** Deployed vault addresses on this chain, by version. `signed` is
+   *  EscrowVaultGuarded (operator-only submission, buyer-signed
+   *  release) — a v1-family variant, not a third fee schedule. */
+  vaults: { v1?: `0x${string}`; v2?: `0x${string}`; guarded?: `0x${string}` };
   status: 'live' | 'testnet' | 'candidate';
 }
 
@@ -94,7 +96,8 @@ export const CHAINS: ChainConfig[] = [
     status: 'testnet',
     vaults: {
       v1: '0xdbe6429d7f436Bded3F1e620c7878afe18fD221f',
-      v2: '0xcbd4D168De6eD2B4F65F3b43edc3d11e698F91cb'
+      v2: '0xcbd4D168De6eD2B4F65F3b43edc3d11e698F91cb',
+      guarded: '0xe8bF615ebfD714c3D3CA7eef2c2dFD730F26E641',
     },
     assets: [
       {
