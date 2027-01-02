@@ -42,11 +42,13 @@ export type RelayerRequest =
   | { fn: 'permit'; params: { owner:`0x${string}`; spender:`0x${string}`; value:string; deadline:string; v:number; r:`0x${string}`; s:`0x${string}` } }
   | {
       fn: 'fundAndSettle';
-      params: { intent: DealIntent; signature: `0x${string}` };
+      // `vault`: the deal's stored vault (see release).
+      params: { intent: DealIntent; signature: `0x${string}`; vault?: `0x${string}` };
     }
   | {
       fn: 'fund';
-      params: { intent: DealIntent; signature: `0x${string}` };
+      // `vault`: the deal's stored vault (see release).
+      params: { intent: DealIntent; signature: `0x${string}`; vault?: `0x${string}` };
     }
   | {
       fn: 'release';

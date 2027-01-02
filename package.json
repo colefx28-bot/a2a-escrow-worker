@@ -27,7 +27,8 @@
     "test:mcp-verify": "tsx test/mcp-verify.ts",
     "test:paid": "tsx test/paid.ts",
     "get-listed": "tsx scripts/get-listed.ts",
-    "test:vault-routing": "tsx test/vault-routing.ts"
+    "test:vault-routing": "tsx test/vault-routing.ts",
+    "test:release-and-switch": "tsx test/release-and-switch.ts"
   },
   "dependencies": {
     "@cfworker/json-schema": "^4.2.0",

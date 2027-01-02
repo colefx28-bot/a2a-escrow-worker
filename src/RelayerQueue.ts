@@ -374,8 +374,9 @@ export class RelayerQueue implements DurableObject {
       const req = (await request.json()) as RelayerRequest;
 
       // --- Per-deal vault routing (EscrowVaultGuarded, 2027-01-01) -----
-      // A release/refund may carry the vault its deal funded on (read by
-      // the HTTP layer from the STORED deal record). The submission goes
+      // Funding, release and refund carry the deal's own vault (read by
+      // the HTTP layer from the STORED deal record); a permit names it as
+      // the spender, which must be one of our vaults on this chain too. The submission goes
       // to that address — never silently to the configured default when
       // the two differ — and every check below runs BEFORE any RPC or
       // nonce work, so a routing mistake is a clean refusal, never a
@@ -387,8 +388,8 @@ export class RelayerQueue implements DurableObject {
       //     a buyer signature must NEVER be sent to an old vault (its
       //     release takes no signature — the pairing itself is wrong).
       const targetVault: Address =
-        req.fn === 'permit' ? this.env.VAULT_ADDRESS : (((req.params as any)?.vault as Address | undefined) ?? this.env.VAULT_ADDRESS);
-      if (req.fn !== 'permit') {
+        req.fn === 'permit' ? req.params.spender : (((req.params as any)?.vault as Address | undefined) ?? this.env.VAULT_ADDRESS);
+      {
         if (!KNOWN_VAULTS.some((a) => a.toLowerCase() === targetVault.toLowerCase())) {
           return new Response(
             JSON.stringify({ ok: false, error: 'UNKNOWN_VAULT_ADDRESS', detail: `target vault ${targetVault} is not a known Paylane vault — refusing to submit.` }),

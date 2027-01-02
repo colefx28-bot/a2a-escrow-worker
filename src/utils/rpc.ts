@@ -69,6 +69,8 @@ export const V2_MAINNET_VAULT = '0x6fd4F9F398A76753F9A4BB3d91Cd1248dda4a1AA';
 export const GUARDED_SEPOLIA_VAULT = '0xe8bF615ebfD714c3D3CA7eef2c2dFD730F26E641';
 
 export interface RpcEnv {
+  /** Vault of deals recorded before vaultAddress was stamped on them. */
+  LEGACY_VAULT_ADDRESS?: Address | string;
   VAULT_ADDRESS?: Address | string;
   BASE_RPC_URL?: string;
   BASE_RPC_SECRET_URL?: string;
@@ -212,6 +214,31 @@ export function publicClientForVault(vaultAddress: Address | string): PublicClie
     chain,
     transport: failoverTransport(rpcUrlsForChain(isMainnet), RPC_READ_ATTEMPT_TIMEOUT_MS)
   });
+}
+
+/** The vault a deal lives on, from its STORED record — never from a
+ *  request, never from today's VAULT_ADDRESS. Records created before
+ *  stamping carry no vaultAddress. They belong to whichever vault was
+ *  configured back then, so set LEGACY_VAULT_ADDRESS to that vault in the
+ *  same deploy that changes VAULT_ADDRESS; until then they fall back to
+ *  VAULT_ADDRESS, which is still the right one. */
+export function storedVaultAddress(deal: any, env: RpcEnv): string {
+  return (typeof deal?.vaultAddress === 'string' && deal.vaultAddress) || env.LEGACY_VAULT_ADDRESS || (env.VAULT_ADDRESS as string);
+}
+
+/** `env` as seen by ONE deal: VAULT_ADDRESS is the deal's own vault. Use it
+ *  for every chain read or permit about an existing deal. Configured RPC
+ *  endpoints are kept only when that vault is on the same chain as the
+ *  configured one; otherwise the built-in endpoints for its chain apply. */
+export function envForDeal<E extends RpcEnv>(env: E, deal: any): E {
+  const vault = storedVaultAddress(deal, env);
+  if (!vault || vault.toLowerCase() === String(env.VAULT_ADDRESS ?? '').toLowerCase()) return env;
+  const scoped: E = { ...env, VAULT_ADDRESS: vault };
+  if (chainForVault(vault).id !== chainForVault(env.VAULT_ADDRESS).id) {
+    delete (scoped as RpcEnv).BASE_RPC_URL;
+    delete (scoped as RpcEnv).BASE_RPC_SECRET_URL;
+  }
+  return scoped;
 }
 
 export function publicClientForEnv(env: RpcEnv): PublicClient {

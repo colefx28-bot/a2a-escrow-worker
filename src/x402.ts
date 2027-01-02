@@ -23,7 +23,7 @@ import { deliverableErrors, schemaProblem } from './utils/schema';
 import { semanticErrors, semanticProblem, SEMANTIC_EXAMPLE } from './utils/semantic';
 import { canonicalHash } from './utils/canonical';
 import { PERMIT_TYPES, permitDomain, permitParts, verifyPermit, buildVerdict, deskDeliverMessage, deskWorkMessage, deskAuthorizeMessage, usdcDomainName, verifyPartyMessage } from './utils/desk';
-import { publicClientForEnv, publicClientForVault } from './utils/rpc';
+import { envForDeal, publicClientForEnv, publicClientForVault, storedVaultAddress } from './utils/rpc';
 import { checkWork, validateSealedResult } from './verify';
 import { buildReceipt, dealHasReceipt, receiptSignerAddress, signReceipt, verifyReceipt } from './utils/receipt';
 import { getCommittedVolume, getSafetyCaps } from './utils/limits';
@@ -40,6 +40,7 @@ import {
 } from './utils/revenue';
 
 type Bindings = {
+  LEGACY_VAULT_ADDRESS?: string;
   IDEMPOTENCY_DO: DurableObjectNamespace;
   RELAYER_QUEUE: DurableObjectNamespace;
   DEAL_EXPIRY: DurableObjectNamespace;
@@ -203,20 +204,8 @@ function chainIdForVault(env: { VAULT_ADDRESS: Address }): number {
   return chainIdForVaultAddress(env.VAULT_ADDRESS);
 }
 
-/** The vault a deal lives on, read from the STORED DEAL RECORD —
- *  stamped at creation (POST /deals) and again at funding. Release and
- *  refund routing, and every signature domain computed for an existing
- *  deal, use this — never the vault named in a request, and never the
- *  worker's current VAULT_ADDRESS default: changing the configured
- *  vault while a deal is open must not reroute that deal (a signature
- *  is bound to one vault's EIP-712 domain, so a rerouted release can
- *  only fail, and the deal would sit until it refunds).
- *  Records created before stamping carry no vaultAddress; every such
- *  record was created against the then-configured vault, so the
- *  configured address is the only honest fallback for them. */
-export function storedVaultAddress(deal: any, env: { VAULT_ADDRESS: Address }): string {
-  return (typeof deal?.vaultAddress === 'string' && deal.vaultAddress) || env.VAULT_ADDRESS;
-}
+// storedVaultAddress (utils/rpc.ts) is the one place a deal's vault is read.
+export { storedVaultAddress };
 
 // x402 exact-scheme chain follows the configured vault, same rule as the
 // deal path: a known Sepolia vault => base-sepolia / Sepolia USDC, any
@@ -910,29 +899,31 @@ async function submitPermit(c:any, deal:any, permit:any): Promise<{ok:boolean,er
   const capsError = await guardedCapsPrecheck(c.env, deal);
   if (capsError) return { ok: false, error: capsError };
   if(!permit) return {ok:true};
+  // Allowance, signature and spender all concern the DEAL's vault.
+  const env:Bindings=envForDeal(c.env,deal);
   // Already approved (e.g. a retry after funding failed): no permit
   // needed, no gas spent, and an already-used permit is not an error.
-  const allowed=await usdcAllowance(c.env,deal.payer);
+  const allowed=await usdcAllowance(env,deal.payer);
   if(allowed!==null&&allowed>=BigInt(deal.amountRaw)) return {ok:true};
   const parts=permitParts(permit); if(!parts||!permit.deadline) return {ok:false,error:'INVALID_PERMIT'};
-  const nonce=permit.nonce ?? await usdcNonce(c.env, deal.payer);
+  const nonce=permit.nonce ?? await usdcNonce(env, deal.payer);
   if(nonce===null||nonce===undefined) return {ok:false,error:'PERMIT_NONCE_UNAVAILABLE'};
-  const xc=x402Chain(c.env);
-  const valid=await verifyPermit({chainId:xc.chainId,usdc:xc.usdc,owner:deal.payer,spender:String(c.env.VAULT_ADDRESS),value:deal.amountRaw,nonce:String(nonce),permit});
+  const xc=x402Chain(env);
+  const valid=await verifyPermit({chainId:xc.chainId,usdc:xc.usdc,owner:deal.payer,spender:String(env.VAULT_ADDRESS),value:deal.amountRaw,nonce:String(nonce),permit});
   if(!valid) return {ok:false,error:'PERMIT_SIGNATURE_INVALID'};
   // Gas-drain guard (2026-12-28): a valid permit from an empty wallet
   // still costs the relayer a permit() tx that then cannot fund.
   // Check the buyer's balance BEFORE submitting anything; fail closed
   // when the balance cannot be read.
-  const balance=await usdcBalance(c.env, deal.payer);
+  const balance=await usdcBalance(env, deal.payer);
   if(balance===null) return {ok:false,error:'PERMIT_BALANCE_UNAVAILABLE'};
   if(BigInt(balance)<BigInt(deal.amountRaw)) return {ok:false,error:'INSUFFICIENT_USDC_BALANCE'};
-  const {result}=await submitToRelayer(c.env,{fn:'permit',params:{owner:deal.payer,spender:String(c.env.VAULT_ADDRESS).toLowerCase() as any,value:deal.amountRaw,deadline:String(permit.deadline),...parts}});
+  const {result}=await submitToRelayer(env,{fn:'permit',params:{owner:deal.payer,spender:String(env.VAULT_ADDRESS).toLowerCase() as any,value:deal.amountRaw,deadline:String(permit.deadline),...parts}});
   // Permit front-run: revert is success ONLY if allowance is proven
   // on-chain (2026-12-28 live test: RPC estimate failure was misread
   // as revert, allowance was 0, fund reverted). Otherwise fail here.
   if(!result.ok && String(result.error).includes('TX_REVERTED')){
-    const allowance=await usdcAllowance(c.env,deal.payer);
+    const allowance=await usdcAllowance(env,deal.payer);
     if(allowance!==null && allowance>=BigInt(deal.amountRaw)) return {ok:true,txHash:result.txHash};
     return {ok:false,error:'PERMIT_REVERTED_NO_ALLOWANCE',txHash:result.txHash};
   }
@@ -1785,7 +1776,7 @@ app.post('/v2/x402/settle', async (c) => {
     }
     const { result } = await submitAfterPermit(c.env, {
       fn: 'fundAndSettle',
-      params: { intent: typedIntent, signature: signature as `0x${string}` }
+      params: { intent: typedIntent, signature: signature as `0x${string}`, vault: settleVault as Address }
     }, !!permit.txHash);
 
     if (!result.ok) {
@@ -1867,7 +1858,7 @@ app.post('/v2/x402/settle', async (c) => {
   }
   const { result } = await submitAfterPermit(c.env, {
     fn: 'fund',
-    params: { intent: typedIntent, signature: signature as `0x${string}` }
+    params: { intent: typedIntent, signature: signature as `0x${string}`, vault: settleVault as Address }
   }, !!permit.txHash);
   if (!result.ok) {
     if (result.error === 'CONFIRMATION_TIMEOUT_PENDING_UNKNOWN') {
@@ -1899,6 +1890,10 @@ app.post('/v2/x402/settle', async (c) => {
   return c.json({ x402Status: 'FUNDED_PENDING_RELEASE', dealId, onChainDealId, txHash: result.txHash, expiresAt });
 });
 
+/** How long an unconfirmed release is left alone before a retry may submit
+ *  again. The vault pays a deal once, so a repeat can cost gas, not money. */
+const RELEASE_RESUBMIT_AFTER_SECONDS = 120;
+
 // ---------------------------------------------------------------------------
 // POST /deals/:id/release — release a funded held deal. Requires BOTH a
 // schema-valid deliverable AND the buyer's ReleaseApproval signature
@@ -1916,7 +1911,7 @@ app.post('/deals/:id/release', async (c) => {
   const rulesErr = rulesLockedGuard(c, body);
   if (rulesErr) return rulesErr;
 
-  const deal = await loadDeal(c.env, dealId);
+  let deal = await loadDeal(c.env, dealId);
   if (!deal) return c.json({ error: 'UNKNOWN_DEAL' }, 404);
   if (deal.mode !== 'held') return c.json({ error: 'NOT_A_HELD_DEAL' }, 400);
   if (deal.status !== 'funded') {
@@ -1945,165 +1940,240 @@ app.post('/deals/:id/release', async (c) => {
   const authErr = await requireBuyerReleaseApproval(c, deal, onChainDealId, releaseSignature, undefined, dealVault);
   if (authErr) return authErr;
 
-  // --- Release retry discipline --------------------------------------
-  // A previous attempt may have broadcast a release whose confirmation
-  // never came back. That attempt was recorded on the deal BEFORE
-  // submitting (below), with the hash of the exact buyer signature
-  // that was verified and forwarded. On a retry:
-  //   - a DIFFERENT signature than the recorded one is refused
-  //     (RELEASE_SIGNATURE_CHANGED): the signature that reaches the
-  //     chain is always the one verified for this deal — no
-  //     substitution between the check and the submit, ever;
-  //   - if the recorded tx is confirmed on-chain, the record is
-  //     finalized WITHOUT resubmitting (a second release cannot pay:
-  //     the vault is no longer HELD — but it must not be attempted);
-  //   - if it provably reverted, the attempt is cleared and the
-  //     release is submitted fresh, with the same verified signature;
-  //   - if its fate is still unknown, the retry is refused
-  //     (RELEASE_CONFIRMATION_PENDING) rather than risk a duplicate
-  //     submission racing the first.
-  let result: RelayerResult | null = null;
-  let finalizedDeliverableHash: string | undefined;
-  const priorAttempt = deal.releaseAttempt as
-    | { at?: number; vault?: string; signatureHash?: string; txHash?: string; deliverableHash?: string }
-    | undefined;
-  if (priorAttempt?.txHash) {
-    if (priorAttempt.signatureHash && priorAttempt.signatureHash !== keccak256(releaseSignature as `0x${string}`)) {
-      return c.json(
-        {
-          error: 'RELEASE_SIGNATURE_CHANGED',
-          detail:
-            'A release for this deal was already submitted with a buyer signature whose confirmation is outstanding. A retry must present the SAME signature — a different one is refused, so the signature verified for this deal is the only one that can ever be forwarded for it.'
-        },
-        409
-      );
-    }
-    let receipt: any = null;
-    try {
-      receipt = await publicClientForVault(dealVault).getTransactionReceipt({ hash: priorAttempt.txHash as `0x${string}` });
-    } catch {
-      receipt = null; // not found / unreadable — fate unknown, proves nothing
-    }
-    if (receipt?.status === 'success') {
-      result = { ok: true, txHash: priorAttempt.txHash };
-      finalizedDeliverableHash = priorAttempt.deliverableHash;
-    } else if (receipt?.status === 'reverted') {
-      delete deal.releaseAttempt; // proven not paid — fall through to a fresh submit
-    } else {
-      return c.json(
-        {
-          error: 'RELEASE_CONFIRMATION_PENDING',
-          txHash: priorAttempt.txHash,
-          detail:
-            'A release transaction for this deal was submitted but is not confirmed yet. Nothing was resubmitted. Retry once it confirms (the record then finalizes without a second submission) or after it provably reverts.'
-        },
-        409
-      );
-    }
+  // --- One release at a time per deal --------------------------------
+  // Two overlapping requests used to let the slower one write its stale
+  // copy of the deal over a finished release. The record is re-read once
+  // the lock is held. A finished release keeps the lock COMPLETED, so a
+  // late request reading an old KV copy is turned away as well.
+  const lock = await settleLockCall(c.env, dealId, 'reserve', undefined, 'release');
+  if (lock.body?.status !== 'RESERVED') {
+    const existing = lock.body?.existing;
+    return existing?.status === 'COMPLETED'
+      ? c.json({ error: 'RELEASE_ALREADY_COMPLETED', txHash: existing.receipt?.txHash }, 409)
+      : c.json({ error: 'RELEASE_IN_PROGRESS', detail: 'Another release request for this deal is running. Nothing was submitted by this one.' }, 409);
   }
-
-  if (!result) {
-    // Verify gate (DRAFT): a gated deal additionally requires a passing
-    // bound Verify result for THIS deal, THESE rules, THIS work, still
-    // inside its attestation lifetime. Non-gated deals skip this block
-    // entirely — behavior unchanged.
-    if (deal.verifyRequired) {
-      const gate = await enforcePresentedVerifyResult(c, deal, deliverablePayload, verifyResult);
-      if (!gate.ok) return c.json({ error: gate.error, detail: gate.detail }, gate.status as any);
-      deal.verifyStatus = 'passed';
-      deal.verifyResultHash = gate.resultHash;
+  let released = false;
+  try {
+    deal = (await loadDeal(c.env, dealId)) ?? deal;
+    if (deal.status !== 'funded') {
+      return c.json({ error: 'DEAL_NOT_IN_FUNDED_STATE', currentStatus: deal.status }, 409);
     }
 
-    const schemaErrs = deliverableErrors(deal.expectedSchema, deliverablePayload);
-    if (schemaErrs) {
-      return c.json({ error: 'DELIVERABLE_SCHEMA_MISMATCH', errors: schemaErrs }, 422);
-    }
-
-    // Record the attempt BEFORE submitting (same discipline as the
-    // desk round-4 fix): if the record cannot be saved, nothing is
-    // submitted. The recorded signature hash pins the retry rules
-    // above to the exact signature verified a moment ago.
-    deal.releaseAttempt = {
-      at: Math.floor(Date.now() / 1000),
-      vault: dealVault,
-      signatureHash: keccak256(releaseSignature as `0x${string}`),
-      deliverableHash: canonicalHash(deliverablePayload ?? null)
-    };
-    try {
-      await saveDeal(c.env, deal);
-    } catch {
+    // --- Retrying an earlier attempt ---------------------------------
+    // Every attempt is recorded BEFORE it is submitted. A retry settles
+    // what happened to it from the chain:
+    //   - paid (receipt, or the vault says SETTLED): finish the record,
+    //     submit nothing;
+    //   - refunded: say so;
+    //   - reverted, or never broadcast: submit again;
+    //   - no receipt and the vault still HOLDS the deal: wait out
+    //     RELEASE_RESUBMIT_AFTER_SECONDS, then submit again. A dropped
+    //     transaction never gets a receipt, so waiting for one forever
+    //     left the provider unpaid until the refund opened. If both
+    //     transactions land, the vault rejects the second (NOT_HELD).
+    const now = Math.floor(Date.now() / 1000);
+    const signatureHash = keccak256(releaseSignature as `0x${string}`);
+    const dealEnv = envForDeal(c.env, deal);
+    const prior = deal.releaseAttempt as
+      | { at?: number; vault?: string; signatureHash?: string; txHash?: string; deliverableHash?: string }
+      | undefined;
+    // Set once the deal is known to be paid. txHash stays undefined when
+    // only the vault proves it: an unconfirmed hash is never reported.
+    let paid: { txHash?: string; deliverableHash?: string } | null = null;
+    // The earlier attempt, while it could still land (not proven reverted).
+    let unresolved = prior;
+    const alreadyRefunded = async () => {
+      deal.status = 'refunded';
+      deal.healedFromChainAt = now;
       delete deal.releaseAttempt;
-      return c.json(
-        { error: 'DEAL_STORAGE_FAILED', detail: 'The release attempt could not be recorded; nothing was submitted. Retry the release.' },
-        503
-      );
-    }
+      await saveDeal(c.env, deal);
+      return c.json({ error: 'DEAL_ALREADY_REFUNDED', detail: 'The vault already refunded this deal to the buyer. Nothing was released.' }, 409);
+    };
 
-    // The signature forwarded on-chain is the SAME releaseSignature
-    // string that requireBuyerReleaseApproval just verified for this
-    // deal and this vault — passed through, never re-signed, never
-    // re-derived. Old vaults get their original release(dealId) call,
-    // untouched; the Guarded vault gets release(dealId, signature).
-    const submitted = await submitToRelayer(c.env, {
-      fn: 'release',
-      params: signedVaultDeal
-        ? { dealId: onChainDealId as `0x${string}`, buyerSignature: releaseSignature as `0x${string}`, vault: dealVault as `0x${string}` }
-        : { dealId: onChainDealId as `0x${string}`, vault: dealVault as `0x${string}` }
-    });
-    result = submitted.result;
-    if (!result.ok) {
-      if (result.txHash || (result.error ?? '').includes('CONFIRMATION_TIMEOUT_PENDING_UNKNOWN')) {
-        // Broadcast happened (or may have): keep the attempt with the
-        // hash and let the retry rules above resolve it from chain
-        // state. The deal stays 'funded'; nothing is resubmitted here.
-        if (result.txHash) deal.releaseAttempt.txHash = result.txHash;
-        await saveDeal(c.env, deal).catch(() => {});
+    if (prior) {
+      const waited = now - (prior.at ?? 0);
+      const outstanding = !!prior.txHash && waited < RELEASE_RESUBMIT_AFTER_SECONDS;
+      // While a submission is outstanding, only the signature it carried
+      // is accepted. Afterwards any valid buyer approval will do (some
+      // wallets cannot reproduce the same signature).
+      if (outstanding && prior.signatureHash && prior.signatureHash !== signatureHash) {
         return c.json(
           {
-            status: 'RELEASE_PENDING_CONFIRMATION',
-            dealId,
-            onChainDealId,
-            txHash: result.txHash,
-            detail:
-              'The release was submitted but its confirmation is outstanding. Retry the release with the SAME buyer signature: a confirmed transaction finalizes the record without resubmitting.'
+            error: 'RELEASE_SIGNATURE_CHANGED',
+            retryAfterSeconds: RELEASE_RESUBMIT_AFTER_SECONDS - waited,
+            detail: 'A release for this deal was just submitted with a different buyer signature and is not confirmed yet. Retry with the SAME signature, or wait.'
           },
-          202
+          409
         );
       }
-      // Definite not-sent (clean relayer rejection, no hash): clear
-      // the attempt so a later retry starts fresh.
-      delete deal.releaseAttempt;
-      await saveDeal(c.env, deal).catch(() => {});
-      return c.json({ error: 'ON_CHAIN_REVERT', details: publicRelayerError(result.error) }, 500);
+      let receipt: any = null;
+      if (prior.txHash) {
+        try {
+          receipt = await publicClientForEnv(dealEnv).getTransactionReceipt({ hash: prior.txHash as `0x${string}` });
+        } catch {
+          receipt = null; // not found / unreadable: proves nothing
+        }
+      }
+      if (receipt?.status === 'reverted') unresolved = undefined;
+      if (receipt?.status === 'success') {
+        paid = { txHash: prior.txHash, deliverableHash: prior.deliverableHash };
+      } else if (receipt?.status !== 'reverted') {
+        const onChain = await vaultDealStatus(dealEnv, onChainDealId);
+        if (onChain === 2) paid = { deliverableHash: prior.deliverableHash };
+        else if (onChain === 3) return await alreadyRefunded();
+        else if (prior.txHash && (onChain !== 1 || outstanding)) {
+          return c.json(
+            {
+              error: 'RELEASE_CONFIRMATION_PENDING',
+              txHash: prior.txHash,
+              retryAfterSeconds: Math.max(RELEASE_RESUBMIT_AFTER_SECONDS - waited, 15),
+              detail:
+                'A release transaction for this deal was submitted but is not confirmed yet. Nothing was resubmitted. Retry shortly: once it confirms the record is finished, and if the vault still holds the deal after the wait the release is submitted again.'
+            },
+            409
+          );
+        }
+      }
     }
-  }
 
-  delete deal.releaseAttempt;
-  deal.status = 'released';
-  deal.releaseTxHash = result.txHash;
-  deal.deliverableHash = finalizedDeliverableHash ?? canonicalHash(deliverablePayload ?? null);
-  deal.validatedAt = Math.floor(Date.now() / 1000);
-  await saveDeal(c.env, deal);
-  // Held fee (200/150 schedule, tier on the deal total) is taken at release, not at fund time.
-  const revenue = await recordRevenue(c.env, {
-    dealId,
-    amountRaw: deal.amountRaw,
-    mode: 'held',
-    taskType: deal.taskType,
-    payer: deal.payer,
-    payee: deal.payee,
-    referrer: deal.referrer ?? null,
-    chainId: chainIdForRevenue(c.env),
-    txHash: result.txHash
-  });
-  return c.json({
-    status: 'RELEASED',
-    dealId,
-    onChainDealId,
-    txHash: result.txHash,
-    fee: { feeRaw: revenue.feeRaw, feeSinkShare: revenue.feeSinkShare, referrerShare: revenue.referrerShare, bpsCharged: revenue.bpsCharged }
-  });
+    if (!paid) {
+      // Verify gate (DRAFT): a gated deal additionally requires a passing
+      // bound Verify result for THIS deal, THESE rules, THIS work, still
+      // inside its attestation lifetime. Non-gated deals skip this block
+      // entirely — behavior unchanged.
+      if (deal.verifyRequired) {
+        const gate = await enforcePresentedVerifyResult(c, deal, deliverablePayload, verifyResult);
+        if (!gate.ok) return c.json({ error: gate.error, detail: gate.detail }, gate.status as any);
+        deal.verifyStatus = 'passed';
+        deal.verifyResultHash = gate.resultHash;
+      }
+
+      const schemaErrs = deliverableErrors(deal.expectedSchema, deliverablePayload);
+      if (schemaErrs) {
+        return c.json({ error: 'DELIVERABLE_SCHEMA_MISMATCH', errors: schemaErrs }, 422);
+      }
+
+      // Record the attempt BEFORE submitting: if it cannot be saved,
+      // nothing is submitted.
+      const deliverableHash = canonicalHash(deliverablePayload ?? null);
+      // An earlier release may still land, and it paid for THAT work. Two
+      // live attempts for different work would leave no way to tell which
+      // one the payment was for, so the work is fixed until then.
+      if (unresolved?.deliverableHash && unresolved.deliverableHash !== deliverableHash) {
+        return c.json(
+          {
+            error: 'RELEASE_WORK_CHANGED',
+            txHash: unresolved.txHash,
+            detail: 'An earlier release of this deal was submitted for different work and could still confirm. Nothing was submitted. Retry with the SAME deliverable.'
+          },
+          409
+        );
+      }
+      deal.releaseAttempt = { at: now, vault: dealVault, signatureHash, deliverableHash };
+      try {
+        await saveDeal(c.env, deal);
+      } catch {
+        return c.json(
+          { error: 'DEAL_STORAGE_FAILED', detail: 'The release attempt could not be recorded; nothing was submitted. Retry the release.' },
+          503
+        );
+      }
+
+      // The signature forwarded on-chain is the SAME releaseSignature
+      // string that requireBuyerReleaseApproval just verified for this
+      // deal and this vault — passed through, never re-signed, never
+      // re-derived. Old vaults get their original release(dealId) call,
+      // untouched; the Guarded vault gets release(dealId, signature).
+      const { result } = await submitToRelayer(c.env, {
+        fn: 'release',
+        params: signedVaultDeal
+          ? { dealId: onChainDealId as `0x${string}`, buyerSignature: releaseSignature as `0x${string}`, vault: dealVault as `0x${string}` }
+          : { dealId: onChainDealId as `0x${string}`, vault: dealVault as `0x${string}` }
+      });
+      if (result.ok) {
+        paid = { txHash: result.txHash, deliverableHash };
+      } else {
+        const error = String(result.error ?? '');
+        // A rejected or reverted transaction also carries a hash. It is
+        // NOT pending: waiting for its receipt would wait forever.
+        const definitive = error.startsWith('TX_REJECTED') || error.startsWith('TX_REVERTED_ON_CHAIN');
+        if (error.includes('CONFIRMATION_TIMEOUT_PENDING_UNKNOWN') || (result.txHash && !definitive)) {
+          if (result.txHash) deal.releaseAttempt.txHash = result.txHash;
+          await saveDeal(c.env, deal).catch(() => {});
+          return c.json(
+            {
+              status: 'RELEASE_PENDING_CONFIRMATION',
+              dealId,
+              onChainDealId,
+              txHash: result.txHash,
+              retryAfterSeconds: RELEASE_RESUBMIT_AFTER_SECONDS,
+              detail:
+                'The release was submitted but its confirmation is outstanding. Retry the release: a confirmed transaction finishes the record without resubmitting, and a dropped one is submitted again.'
+            },
+            202
+          );
+        }
+        // Refused. An earlier submission may be the reason (NOT_HELD), so
+        // ask the vault before reporting a failure.
+        const onChain = await vaultDealStatus(dealEnv, onChainDealId);
+        if (onChain === 2) paid = { deliverableHash: prior?.deliverableHash ?? deliverableHash };
+        else if (onChain === 3) return await alreadyRefunded();
+        else {
+          // Unreadable vault: keep the attempt, so the next retry asks.
+          // Otherwise this one was not sent; an earlier one that could
+          // still land stays on record.
+          if (onChain !== null) {
+            if (unresolved) deal.releaseAttempt = unresolved;
+            else delete deal.releaseAttempt;
+            await saveDeal(c.env, deal).catch(() => {});
+          }
+          return c.json({ error: 'ON_CHAIN_REVERT', details: publicRelayerError(result.error) }, 500);
+        }
+      }
+    }
+
+    if (!paid.txHash) {
+      // Proven by the vault alone. If the request that did pay has already
+      // finished the record (the lock expires after 10 minutes), keep its hash.
+      const latest = await loadDeal(c.env, dealId).catch(() => null);
+      if (latest?.status === 'released') {
+        paid = { txHash: latest.releaseTxHash, deliverableHash: latest.deliverableHash ?? paid.deliverableHash };
+      }
+    }
+    delete deal.releaseAttempt;
+    deal.status = 'released';
+    deal.releaseTxHash = paid.txHash;
+    deal.deliverableHash = paid.deliverableHash ?? canonicalHash(deliverablePayload ?? null);
+    deal.validatedAt = Math.floor(Date.now() / 1000);
+    await saveDeal(c.env, deal);
+    released = true;
+    await settleLockCall(c.env, dealId, 'finalize', { txHash: paid.txHash }, 'release').catch(() => {});
+    // Held fee (200/150 schedule, tier on the deal total) is taken at release, not at fund time.
+    const revenue = await recordRevenue(c.env, {
+      dealId,
+      amountRaw: deal.amountRaw,
+      mode: 'held',
+      taskType: deal.taskType,
+      payer: deal.payer,
+      payee: deal.payee,
+      referrer: deal.referrer ?? null,
+      chainId: chainIdForRevenue(c.env),
+      txHash: paid.txHash
+    });
+    return c.json({
+      status: 'RELEASED',
+      dealId,
+      onChainDealId,
+      txHash: paid.txHash,
+      fee: { feeRaw: revenue.feeRaw, feeSinkShare: revenue.feeSinkShare, referrerShare: revenue.referrerShare, bpsCharged: revenue.bpsCharged }
+    });
+  } finally {
+    // Safe to unlock after a crash too: the recorded attempt makes the
+    // next request ask the vault first.
+    if (!released) await settleLockCall(c.env, dealId, 'release', undefined, 'release').catch(() => {});
+  }
 });
+
 
 // ---------------------------------------------------------------------------
 // Milestone / split release — v2 vault only. The live v1 vault has no
@@ -3400,7 +3470,7 @@ app.post('/deals/:id/desk/fund', async(c)=>{
     await settleLockCall(c.env,deal.dealId,'release'); await volumeCall(c.env,'volume-release',{id:deal.dealId});
     return c.json({error:'DEAL_STORAGE_FAILED',detail:'Deal could not be recorded; nothing was funded. Retry.'},503);
   }
-  const {result}=await submitAfterPermit(c.env,{fn:'fund',params:{intent:chk.typed,signature:body.signature}},!!permit.txHash);
+  const {result}=await submitAfterPermit(c.env,{fn:'fund',params:{intent:chk.typed,signature:body.signature,vault:storedVaultAddress(deal,c.env) as Address}},!!permit.txHash);
   if(!result.ok){
     if(result.error==='CONFIRMATION_TIMEOUT_PENDING_UNKNOWN'){
       // D3a: submit happened, confirmation unknown. Finalize lock +
@@ -3489,7 +3559,7 @@ app.post('/deals/:id/desk/deliver', async(c)=>{
   // the delivery, fail closed: the paid-for work cannot be replaced
   // while a payment is unaccounted for.
   if(deal.paymentAttempt && deal.onChainDealId){
-    const chainStatus=await vaultDealStatus(c.env,deal.onChainDealId);
+    const chainStatus=await vaultDealStatus(envForDeal(c.env,deal),deal.onChainDealId);
     if(chainStatus===2||chainStatus===3){
       deal.status=chainStatus===2?'released':'refunded';
       deal.healedFromChainAt=Math.floor(Date.now()/1000);
@@ -3675,7 +3745,7 @@ app.post('/deals/:id/desk/deliver', async(c)=>{
       return c.json({error:'DEAL_STORAGE_FAILED',detail:'The payment attempt could not be recorded; nothing was submitted. Retry delivery.'},503);
     }
     let result:RelayerResult|undefined; let submitError:any=null;
-    try{ ({result}=await submitAfterPermit(c.env,{fn:'fundAndSettle',params:{intent:auth.intent,signature:auth.signature}},!!permit.txHash)); }
+    try{ ({result}=await submitAfterPermit(c.env,{fn:'fundAndSettle',params:{intent:auth.intent,signature:auth.signature,vault:storedVaultAddress(deal,c.env) as Address}},!!permit.txHash)); }
     catch(e){ submitError=e; }
     if(submitError || !result){
       deal.paymentAmbiguousAt=Math.floor(Date.now()/1000);

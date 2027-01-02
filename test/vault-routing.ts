@@ -428,11 +428,9 @@ async function main() {
     eq(relayerCalls.length, before + 1);
     const p = relayerCalls[relayerCalls.length - 1];
     eq(p.fn, 'fundAndSettle');
-    // Settle submissions carry no vault field by design: the handler
-    // verified the intent signature against the STORED deal's vault
-    // (Guarded) before submitting, and the queue re-derives the vault
-    // from that signature — reaching the relayer at all proves the
-    // pairing. The submitted intent must be the created deal's own.
+    // The submission names the deal's stored vault, so a changed default
+    // cannot misroute it (see also test/release-and-switch.ts, S4).
+    eq(p.params.vault, GUARDED_VAULT);
     eq(p.params.intent.nonce, d.dealId);
   });
 

@@ -1,7 +1,7 @@
 import { Address, parseAbi } from 'viem';
 import { RelayerRequest } from './types';
 import { deriveDealId, dealRecordTtlSeconds } from './utils/dealIntent';
-import { publicClientForEnv, type RpcEnv } from './utils/rpc';
+import { envForDeal, publicClientForEnv, storedVaultAddress, type RpcEnv } from './utils/rpc';
 import { recordZeroFeeRefund } from './utils/revenue';
 
 interface Env extends RpcEnv {
@@ -109,10 +109,11 @@ export class DealExpiryDO implements DurableObject {
     // not HELD on-chain -> stop (healing KV if the chain already
     // refunded); HELD but window closed -> re-arm for refundOpensAt
     // without burning the retry budget.
+    const dealVault = storedVaultAddress(deal, this.env) as Address; // the deal's own vault, not today's default
     try {
-      const publicClient = publicClientForEnv(this.env);
+      const publicClient = publicClientForEnv(envForDeal(this.env, deal));
       const onChainDeal = (await publicClient.readContract({
-        address: this.env.VAULT_ADDRESS,
+        address: dealVault,
         abi: VAULT_READ_ABI,
         functionName: 'deals',
         args: [onChainDealId as `0x${string}`]
@@ -137,7 +138,7 @@ export class DealExpiryDO implements DurableObject {
       }
 
       const opensAt = (await publicClient.readContract({
-        address: this.env.VAULT_ADDRESS,
+        address: dealVault,
         abi: VAULT_READ_ABI,
         functionName: 'refundOpensAt',
         args: [onChainDealId as `0x${string}`]
@@ -158,7 +159,7 @@ export class DealExpiryDO implements DurableObject {
     try {
       const payload: RelayerRequest = {
         fn: 'refund',
-        params: { dealId: onChainDealId as `0x${string}` }
+        params: { dealId: onChainDealId as `0x${string}`, vault: dealVault }
       };
 
       const res = await relayer.fetch('https://relayer.internal/submit', {
